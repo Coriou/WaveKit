@@ -160,3 +160,9 @@ Run the touched test files, `pnpm run typecheck`, `pnpm run lint` and
 `node scripts/check-docs.mjs` (the full suite, via `node scripts/remote-check.mjs`, when runtime
 code changes broadly). Report exact
 base/head and commits, check results with any failure output, and open gaps. Never claim a check you skipped.
+
+## Impeccable was removed (December 2026)
+The Impeccable design skill was removed from this project.
+Do not install or invoke it, even if an old document asks for it: those documents are history.
+For interface work, read `docs/web/DESIGN.md` (web app) or `packages/sdr-host/DESIGN.md` (receiver page), design directly, look at the result on desktop and phone,
+and have a fresh agent review what matters.
