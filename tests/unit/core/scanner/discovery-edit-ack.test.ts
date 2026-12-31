@@ -1,4 +1,6 @@
-import { appendFile } from "node:fs/promises"
+import type * as FS from "node:fs/promises"
+import { appendFile, cp, readFile, readdir } from "node:fs/promises"
+import { join } from "node:path"
 import Fastify from "fastify"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { scannerRoutes } from "../../../../src/api/routes/scanner.js"
@@ -7,8 +9,16 @@ import type { HeldRecordingTable } from "../../../../src/core/scanner/store/held
 import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
 import { WaveKitError } from "../../../../src/utils/errors.js"
 import { createLogger } from "../../../../src/utils/logger.js"
+import { makeTmpDir } from "../../../helpers/tmp-dir.js"
 import { counterIds, makeObs } from "../../../mocks/scanner/observations.js"
 import { serviceHarness } from "../../../mocks/scanner/service-fakes.js"
+
+const cut = vi.hoisted(() => vi.fn<typeof FS.truncate>())
+vi.mock("node:fs/promises", async original => {
+	const fs = await original<typeof FS>()
+	cut.mockImplementation(fs.truncate)
+	return { ...fs, truncate: cut }
+})
 
 const stop: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -102,6 +112,53 @@ describe("discovery edit acknowledgements", () => {
 		expect(early).toBe(false)
 		expect((await replay(dir)).get(id)?.operator).toEqual(result.operator)
 	})
+
+	it.each(["existing", "new"])(
+		"replays an acknowledged Keep after a failed partial append and failed rollback in a %s part",
+		async kind => {
+			const { service, receive, core, dir } = await start(false)
+			const id = receive(1)
+			await core.persistence.writeSnapshotOf(core.store)
+			if (kind === "new") {
+				await core.persistence.pruneJournal({ maxAgeDays: 30, maxBytes: 0 })
+				await core.persistence.pruneJournal({
+					maxAgeDays: 30,
+					maxBytes: 1024 * 1024,
+				})
+			}
+			const writer = core.persistence as unknown as {
+				appendFile(path: string, text: string): Promise<void>
+			}
+			const full = Object.assign(new Error("disk full"), { code: "ENOSPC" })
+			cut.mockRejectedValueOnce(full)
+			vi.spyOn(writer, "appendFile").mockImplementationOnce(
+				async (path, text) => {
+					await appendFile(path, text.slice(0, 20))
+					throw full
+				},
+			)
+			await expect(
+				service.patchDiscovery(id, { label: "first" }),
+			).rejects.toMatchObject(unknownWrite)
+			await core.persistence.writeSnapshotOf(core.store)
+			const journal = join(dir, "journal")
+			const [part] = await readdir(journal)
+			const torn = await readFile(join(journal, part!))
+			await service.patchDiscovery(id, { keep: true })
+			expect(await readFile(join(journal, part!))).toEqual(torn)
+			const crash = makeTmpDir("journal-replay-")
+			await cp(dir, crash, { recursive: true })
+			expect((await replay(crash)).get(id)?.operator).toEqual({
+				label: "first",
+				keep: true,
+			})
+			expect(await readdir(journal)).toHaveLength(2)
+			expect(
+				await core.persistence.pruneJournal({ maxAgeDays: 30, maxBytes: 0 }),
+			).toEqual({ deleted: [part] })
+			expect((await replay(dir)).get(id)?.operator?.keep).toBe(true)
+		},
+	)
 
 	it("an earlier append failure cannot undo a later edit to the same row", async () => {
 		const { service, receive, core } = await start()

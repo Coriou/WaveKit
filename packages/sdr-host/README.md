@@ -294,6 +294,9 @@ docker load -i /tmp/wavekit-sdr-host-arm64.tar
 rm /tmp/wavekit-sdr-host-arm64.tar
 ```
 
+The receiver and core share base image pins and the s6-overlay checksum
+checks. See [refreshing image and CI pins](../../docs/DOCKER-SETUP.md#refreshing-image-and-ci-pins).
+
 Alternatively, build directly on a 64-bit Linux host with
 `docker build -f packages/sdr-host/Dockerfile -t wavekit-sdr-host:local .` from
 the repository root. Use `up` for a locally built image; `update` attempts a

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # =============================================================================
 # WaveKit Multi-Stage Dockerfile
 #
@@ -16,10 +16,9 @@
 # =============================================================================
 
 # ============================================================================
-# Pinned upstream refs (SHA or tag). Bumping any of these invalidates ONLY
+# Pinned upstream refs (commit IDs). Bumping any of these invalidates ONLY
 # the corresponding decoder build stage.
 # ============================================================================
-ARG S6_OVERLAY_VERSION=3.1.6.2
 ARG SDRPP_REF=052167962dbf9adc2a02825f2f428e7613255d50
 ARG MBELIB_REF=9a04ed5c78176a9965f3d43f7aa1b1f5330e771f
 ARG DSDFME_REF=ed1d1d630ce79db890bbf4b890317341bc5aa580
@@ -34,6 +33,9 @@ ARG READSB_REF=b499ecbd18dc4a2ec6098c31de31508017fa6190
 ARG SOAPY_RTLTCP_REF=75a53aa251b1ef63850abea81b7617ef6978a15e
 ARG CSDR_REF=1f15b8c5177cb348602da19e82bf0d62426ab8eb
 ARG GR_LORA_SDR_REF=862746dd1cf635c9c8a4bfbaa2c3a0ec3a5306c9
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+
 # Rust toolchain for chan-build, pinned by version and index digest (bookworm
 # so the binary's glibc matches runtime-base). Must satisfy the crate's
 # rust-version in native/wavekit-chan/Cargo.toml.
@@ -44,7 +46,7 @@ ARG RUST_IMAGE=rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f809
 # Purpose: Thin toolchain image shared by every *-build stage. No
 #          decoder-specific or signal-processing apt deps.
 # ============================================================================
-FROM debian:bookworm-slim AS base-build
+FROM ${DEBIAN_IMAGE} AS base-build
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -63,7 +65,7 @@ WORKDIR /build
 # Purpose: Minimal runtime (no build tools) + s6-overlay supervisor. All
 #          shared dynamic libs the decoders link against at runtime.
 # ============================================================================
-FROM debian:bookworm-slim AS runtime-base
+FROM ${DEBIAN_IMAGE} AS runtime-base
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -113,21 +115,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         netcat-openbsd \
     && rm -rf /var/lib/apt/lists/*
 
-# Install s6-overlay (PID 1 init system + service supervisor).
-# Use TARGETARCH (per sdr-host pattern) so cross-arch builds get the right
-# binaries; BUILDPLATFORM would point at the build host, not the target.
-ARG S6_OVERLAY_VERSION
+# The shared installer checks the publisher's hashes for the target platform.
 ARG TARGETARCH
-
-RUN case "${TARGETARCH}" in \
-        "amd64") S6_ARCH="x86_64" ;; \
-        "arm64") S6_ARCH="aarch64" ;; \
-        *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
-    esac && \
-    curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" \
-        | tar -xJ -C / && \
-    curl -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${S6_ARCH}.tar.xz" \
-        | tar -xJ -C /
+RUN --mount=type=bind,source=docker/scripts/install-s6.sh,target=/tmp/install-s6.sh \
+    sh /tmp/install-s6.sh "${TARGETARCH}"
 
 # Prepare s6-overlay runtime dirs
 RUN mkdir -p /run/service /etc/s6-overlay/s6-rc.d /etc/s6-overlay/scripts && \
@@ -527,7 +518,7 @@ RUN git clone --no-checkout https://github.com/tapparelj/gr-lora_sdr.git repo &&
 # Purpose: Compile the WaveKit TypeScript app. Single pnpm install honoring
 #          the project's .npmrc node-linker=isolated. No double install.
 # ============================================================================
-FROM node:24-bookworm-slim AS node-build
+FROM ${NODE_IMAGE} AS node-build
 
 WORKDIR /app
 
@@ -780,6 +771,12 @@ COPY --from=node-build /app/packages/api-types/package.json /app/packages/api-ty
 COPY --from=node-build /app/packages/api-types/dist /app/packages/api-types/dist
 COPY --from=node-build /app/config /app/config
 COPY --from=node-build /app/package.json /app/
+
+# Node keeps the mounted state. Decoder pipelines get this unprivileged
+# identity, including a writable HOME for GNU Radio's caches.
+RUN groupadd -g 61031 decoder && useradd -u 61031 -g decoder -m \
+    -d /var/lib/wavekit-decoder -s /usr/sbin/nologin decoder
+ENV WAVEKIT_CONTAINER_DECODERS=1
 
 # Shipped helper scripts (sdrpp-specific scripts deferred to `final`)
 COPY docker/scripts/init-system.sh /usr/local/bin/

@@ -8,6 +8,7 @@ import {
 	readFile,
 	rm,
 	stat,
+	symlink,
 	writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -29,13 +30,15 @@ import {
 	STATE_FORMAT_FILE,
 } from "../../../src/core/state-backup.js"
 import type { StateFormat, StatFsLike } from "../../../src/core/state-backup.js"
+import { snapshotTemp } from "../../../src/core/scanner/store/snapshot-output.js"
 import { ScannerPersistence } from "../../../src/core/scanner/store/persistence.js"
 import { createLogger } from "../../../src/utils/logger.js"
 
 const logger = createLogger({ level: "fatal" })
 const NOW = 1_800_000_000_000
 const JOBS = '{"version":1,"jobs":[]}\n'
-const JOURNAL = '{"seq":1}\n'
+const JOURNAL =
+	'{"seq":1,"at":"2026-01-01T00:00:00.000Z","op":"observation","payload":{"discoveries":[],"observations":[],"deleted":[]}}\n'
 const AUDIO = "RIFF-audio-bytes"
 const CURRENT = formatLabel(CURRENT_SCANNER_STATE_FORMAT)
 
@@ -173,6 +176,81 @@ describe("pre-migration backup of scanner state", () => {
 		},
 	)
 
+	it("omits abandoned snapshot files from backups and sweeps only after an owned clean load", async () => {
+		await writeMarker({ ...CURRENT_SCANNER_STATE_FORMAT, revision: 0 })
+		const snapshot = join(dir, "discoveries.json")
+		const good = JSON.stringify({
+			version: 1,
+			savedAt: "now",
+			lastSeq: 0,
+			discoveries: [],
+			observations: [],
+		})
+		await writeFile(snapshot, good)
+		let id = 0
+		const temp = () => snapshotTemp("discoveries.json", ++id)
+		const abandoned = [
+			snapshotTemp("discoveries.json"),
+			temp(),
+			"discoveries.json.123.00000000-0000-4000-8000-000000000001.tmp",
+			"discoveries.json.123.tmp",
+			"discoveries.json.123.worker-1.tmp",
+		]
+		const keep = [
+			temp() + ".bak",
+			"discoveries.json.123.unknown.tmp",
+			"discoveries.json.123.worker-0.tmp",
+			"discoveries.json.0123.tmp",
+			"discoveries.json.invalid-123",
+		]
+		for (const name of [...abandoned, ...keep])
+			await writeFile(join(dir, name), "data")
+		const folder = temp()
+		const link = temp()
+		await mkdir(join(dir, folder))
+		await writeFile(join(dir, folder, abandoned[0]!), "nested")
+		await symlink(snapshot, join(dir, link))
+		const outcome = await backUp({ dir, logger, now: () => NOW, statfs: roomy })
+		expect(outcome.kind).toBe("taken")
+		if (outcome.kind !== "taken") return
+		const copied = await readdir(join(dir, outcome.path))
+		for (const name of abandoned) expect.soft(copied).not.toContain(name)
+		for (const name of [...keep, folder]) expect(copied).toContain(name)
+		expect(
+			await readFile(join(dir, outcome.path, folder, abandoned[0]!), "utf8"),
+		).toBe("nested")
+		const open = (owned: boolean, exclusive = true) =>
+			new ScannerPersistence({
+				dir,
+				logger,
+				now: () => NOW,
+				canPrune: () => owned,
+				exclusive,
+			})
+		await open(true, false).load()
+		expect(await readdir(dir)).toEqual(expect.arrayContaining(abandoned))
+		await open(false).load()
+		expect(await readdir(dir)).toEqual(expect.arrayContaining(abandoned))
+		await writeFile(snapshot, "{")
+		await expect(open(true).load()).rejects.toThrow()
+		expect(await readdir(dir)).toEqual(expect.arrayContaining(abandoned))
+		await writeFile(snapshot, good)
+		let checks = 0
+		await new ScannerPersistence({
+			dir,
+			logger,
+			now: () => NOW,
+			exclusive: true,
+			canPublish: () => ++checks === 1,
+		}).load()
+		expect(await readdir(dir)).toEqual(expect.arrayContaining(abandoned))
+		await open(true).load()
+		const names = await readdir(dir)
+		for (const name of abandoned) expect.soft(names).not.toContain(name)
+		expect(names).toEqual(expect.arrayContaining([...keep, folder, link]))
+		expect(await readFile(snapshot, "utf8")).toBe(good)
+	})
+
 	it("a fresh directory needs no backup and gets this build's marker", async () => {
 		const out = await backUp({
 			dir,
@@ -294,7 +372,11 @@ describe("pre-migration backup of scanner state", () => {
 			JSON.parse(await readFile(join(firstRoot, STATE_FORMAT_FILE), "utf8")),
 		).toEqual({ fileVersion: 1, heldJournalFormat: 2, revision: 1 })
 
-		const next = { fileVersion: 2, heldJournalFormat: 9, revision: 1 }
+		const next = {
+			fileVersion: 2,
+			heldJournalFormat: 9,
+			revision: CURRENT_SCANNER_STATE_FORMAT.revision,
+		}
 		const second = await backUp({
 			dir,
 			logger,
@@ -305,7 +387,7 @@ describe("pre-migration backup of scanner state", () => {
 		expect(second).toMatchObject({
 			kind: "taken",
 			fromFormat: CURRENT,
-			toFormat: "f2-h9-r1",
+			toFormat: formatLabel(next),
 		})
 		expect(await backups()).toEqual(
 			[`pre-${CURRENT}.${NOW + 1}`, `pre-f1-h2-r1.${NOW}`].sort(),

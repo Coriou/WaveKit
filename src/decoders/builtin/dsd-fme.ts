@@ -1753,9 +1753,13 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		return undefined
 	}
 
+	/** Index and operand offset in the filtered argv, for both -Gfile and -G file. */
+	private readonly csvOperands = new Map<number, number>()
+
 	/** WaveKit owns mode (-f), audio (-o, -y) and per-call files (-7, -P). */
 	private parseExtraArgs(value: unknown): string[] | undefined {
 		// Strings only, entry count and UTF-8 bytes bounded (WG7 HW fix).
+		this.csvOperands.clear()
 		const capped = readExtraArgsOption(value, this.optionWarn)
 		if (capped === undefined) return undefined
 		const kept: string[] = []
@@ -1778,6 +1782,12 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				if (reserved) dropped++
 				else group += flag
 				if (!DSD_OPTIONS_WITH_VALUE.includes(flag)) continue
+				if (flag === "C" || flag === "G") {
+					if (j + 1 < arg.length)
+						this.csvOperands.set(kept.length, group.length)
+					else if (i + 1 < capped.length)
+						this.csvOperands.set(kept.length + 1, 0)
+				}
 				// The rest is an operand, even when it contains f, 7 or P.
 				if (!reserved) group += arg.slice(j + 1)
 				if (j + 1 === arg.length && i + 1 < capped.length) {
@@ -1868,6 +1878,8 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		this.stopEnded = []
 
 		await super.start()
+		// stop() can run while the base awaits the spawn acknowledgement.
+		if (this.stopping) return
 
 		// Start periodic call timeout check timer
 		this.callTimeoutTimer = setInterval(() => {
@@ -3071,7 +3083,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		// DEBUG: Record raw audio at demod rate before sox processing (so also
 		// before the receive filter, which runs in sox)
 		if (debugFile && this.debugRecording) {
-			pipelineStr += ` | ${shellCommand("tee", [debugFile])}`
+			pipelineStr += ` | ${shellCommand("tee", [this.debugTarget(debugFile)])}`
 			this.logger.warn(
 				{ rate: actualDemodRate },
 				"DEBUG: Recording raw audio BEFORE sox",
@@ -3100,13 +3112,17 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		pipelineStr += ` | ${soxCommand}`
 
 		// Build dsd-fme command
+		const dir = this.recordingDir()
+		if (this.childFiles && dir) {
+			if (!this.nativeRecordingDir()) fs.mkdirSync(dir, { recursive: true })
+			this.childFiles.cwd = dir
+		}
 		const dsdFmeArgs = this.getDecoderArgs()
 		let dsdFmeCommand = shellCommand("dsd-fme", dsdFmeArgs)
 
 		// Every mode runs in the configured directory: relative extraArgs files resolve there, and
 		// Recordings lists it. Only nativeRecordingDir() decides whether dsd-fme writes into it.
-		const dir = this.recordingDir()
-		if (dir !== null) {
+		if (dir !== null && !this.childFiles) {
 			// We ensure directory exists and cd into it
 			dsdFmeCommand = `(mkdir -p ${shellArg(dir)} && cd ${shellArg(dir)} && ${dsdFmeCommand})`
 		}
@@ -3156,7 +3172,11 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 
 		// -7 <dir> must precede -P (-w is one static file).
 		const recordingDir = this.nativeRecordingDir()
-		if (recordingDir !== null) args.push("-7", recordingDir, "-P")
+		if (recordingDir !== null) {
+			const output =
+				this.childFiles?.recordingDirectory(recordingDir) ?? recordingDir
+			args.push("-7", output, "-P")
+		}
 
 		// Set decoder mode with explicit flag
 		switch (this.options.mode) {
@@ -3223,7 +3243,15 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 
 		// Add any extra arguments
 		if (this.options.extraArgs) {
-			args.push(...this.options.extraArgs)
+			const extra = [...this.options.extraArgs]
+			if (this.childFiles) {
+				for (const [index, offset] of this.csvOperands) {
+					const value = extra[index]!
+					extra[index] =
+						value.slice(0, offset) + this.childFiles.csv(value.slice(offset))
+				}
+			}
+			args.push(...extra)
 		}
 
 		return args

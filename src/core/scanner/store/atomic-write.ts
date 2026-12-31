@@ -1,7 +1,6 @@
 /**
  * Tmp file + fsync + rename, as in BandOverrideStore.write. Shared by ScannerPersistence (which
- * re-exports it) and the EvidenceStore (Task 17); the snapshot worker (WG11 req 3.5) uses only
- * `writeChunksSynced`, so its bundle does not pull in the persistence module.
+ * re-exports it) and the EvidenceStore (Task 17).
  */
 import { mkdir, open, rename, rm } from "node:fs/promises"
 import { dirname } from "node:path"
@@ -16,8 +15,8 @@ export async function atomicWrite(
 
 /**
  * `atomicWrite` of the concatenation of `chunks`, written piece by piece; resolves to the bytes
- * written. `tmpTag` keeps a writer on another thread of this process (the snapshot worker) off
- * the main thread's `<file>.<pid>.tmp`, so a late worker write or rename never touches it.
+ * written. `tmpTag` keeps a caller on another thread of this process off
+ * the main thread's `<file>.<pid>.tmp`.
  */
 export async function atomicWriteChunks(
 	file: string,
@@ -45,9 +44,7 @@ export async function atomicWriteChunks(
 
 /**
  * Writes `chunks` to `tmp` (created or truncated, parent made) and fsyncs it; resolves to the
- * bytes written. No rename: the snapshot worker writes only its own tmp file and the main thread
- * publishes it (review m3), so an abandoned worker can never replace the target. On failure the
- * tmp file is removed and the error rethrown.
+ * bytes written. The caller publishes the completed file. On failure the temporary file is removed.
  */
 export async function writeChunksSynced(
 	tmp: string,

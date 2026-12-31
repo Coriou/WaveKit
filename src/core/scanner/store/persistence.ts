@@ -68,32 +68,36 @@ import { TRIAL_MEMORY_VERSION } from "../../state-versions.js"
 import { TRIAL_MEMORY_FILE } from "../trial-memory.js"
 import { DEFAULT_CAPTURE } from "../evidence/capture-spec.js"
 import {
-	PreparedRecordingOperationsSchema,
 	MAX_RECOVERY_OPERATIONS,
 	samePreparedRecording,
 } from "./recording-operation.js"
 import type { PreparedRecordingMetadata } from "./recording-operation.js"
 import type { StoreMutation } from "./schemas.js"
-import {
-	HeldOverflowSchema,
-	HeldRecordingsSchema,
-	heldPayloadWithinBounds,
-} from "./held-recordings.js"
+import { heldPayloadWithinBounds } from "./held-recordings.js"
 import type {
 	HeldOverflowState,
 	HeldRecordingEntry,
 } from "./held-recordings.js"
 import type { JournalEntry, StoreSnapshot } from "./discovery-store.js"
 import { atomicWrite } from "./atomic-write.js"
-import { snapshotHeadOf } from "./snapshot-mirror.js"
+import { readSnapshotParts, readSnapshotVersion } from "./snapshot-reader.js"
 import { mainSnapshotRestMs } from "./snapshot-cadence.js"
-import type { MirrorCounts, SnapshotParts } from "./snapshot-mirror.js"
-import { SnapshotWriter } from "./snapshot-writer.js"
+import type { MirrorCounts } from "./snapshot-mirror.js"
 import {
-	deadlineSliceClock,
-	parseInSlices,
-	yieldToEventLoop,
-} from "./slices.js"
+	syncSnapshotDirectory,
+	snapshotHeadOf,
+	captureSnapshot,
+	stageSnapshot,
+	publishSnapshot,
+	snapshotTemp,
+	SNAPSHOT_TEMP_NAME,
+	headUnits,
+	rowUnits,
+	type SnapshotParts,
+	type CapturedSnapshot,
+} from "./snapshot-output.js"
+import { SnapshotWriter } from "./snapshot-writer.js"
+import { deadlineSliceClock, yieldToEventLoop } from "./slices.js"
 import type { SliceClock, YieldTurn } from "./slices.js"
 import type {
 	SnapshotWorkerFactory,
@@ -103,15 +107,12 @@ import { OccupancyStateSchema } from "../../spectrum/occupancy.js"
 import { pathSegment } from "../../receiver-identity.js"
 import type { OccupancyState } from "../../spectrum/occupancy.js"
 import {
-	DiscoverySchema,
-	ObservationSchema,
 	ScannerClassSchema,
 	ScannerProtocolSchema,
 	StoreMutationSchema,
-	DiscoveryAliasEntrySchema,
 } from "./schemas.js"
 
-/** state-backup.ts owns the number so its format marker follows every version bump. */
+/** The snapshot, small state files and backup marker share one version. */
 const FILE_VERSION = SCANNER_STATE_FILE_VERSION
 const SNAPSHOT_FILE = "discoveries.json"
 const JOBS_FILE = "jobs.json"
@@ -155,11 +156,11 @@ export async function startupStateIssue(
 
 // Bound stalled reads, not the total CPU time needed by a large healthy store.
 // The losing read can only fill memory. Repair and writer admission require success.
-async function boundedRead(
-	read: (progress: () => void) => Promise<StateIssue | undefined>,
+async function boundedRead<T>(
+	read: (progress: () => void) => Promise<T>,
 	signal?: AbortSignal,
-): Promise<StateIssue | undefined> {
-	const deadline = Promise.withResolvers<StateIssue>()
+): Promise<T | "state-unreadable"> {
+	const deadline = Promise.withResolvers<"state-unreadable">()
 	const stop = () => deadline.resolve("state-unreadable")
 	const timer = setTimeout(stop, 5000)
 	if (signal?.aborted) stop()
@@ -170,17 +171,6 @@ async function boundedRead(
 		clearTimeout(timer)
 		signal?.removeEventListener("abort", stop)
 	}
-}
-
-async function readText(file: string, progress?: () => void): Promise<string> {
-	if (!progress) return readFile(file, "utf8")
-	const options = { encoding: "utf8" as const, highWaterMark: 512 * 1024 }
-	let text = ""
-	for await (const chunk of createReadStream(file, options)) {
-		text += chunk
-		progress()
-	}
-	return text
 }
 
 async function inspectVersions(
@@ -196,15 +186,24 @@ async function inspectVersions(
 				const buffer = Buffer.alloc(4096)
 				const { bytesRead } = await file.read(buffer)
 				progress?.()
-				let text = buffer.toString("utf8", 0, bytesRead)
+				const text = buffer.toString("utf8", 0, bytesRead)
 				const prefix =
 					bytesRead === buffer.length &&
 					/^\s*\{\s*"version"\s*:\s*(\d+)\s*[,}]/.exec(text)?.[1]
-				if (!prefix && bytesRead === buffer.length)
-					text = await readText(join(dir, name), progress)
 				const version = prefix
 					? Number(prefix)
-					: versionSchema.parse(JSON.parse(text)).version
+					: name === SNAPSHOT_FILE && bytesRead === buffer.length
+						? await readSnapshotVersion(
+								file.createReadStream({ start: 0 }),
+								progress,
+							)
+						: versionSchema.parse(
+								JSON.parse(
+									bytesRead === buffer.length
+										? await readFile(join(dir, name), "utf8")
+										: text,
+								),
+							).version
 				if (
 					version >
 					(name === TRIAL_MEMORY_FILE ? TRIAL_MEMORY_VERSION : FILE_VERSION)
@@ -588,31 +587,6 @@ export const RuntimeSettingsOverridesSchema = z
 	})
 	.strict()
 
-const SnapshotFileSchema = z
-	.object({
-		version: z.literal(FILE_VERSION),
-		lastSeq: z.number().int().nonnegative(),
-		recordingOperations: PreparedRecordingOperationsSchema.optional(),
-		savedAt: z.string(),
-		discoveries: z.array(DiscoverySchema),
-		observations: z.array(ObservationSchema),
-		corrections: z
-			.array(z.object({ sourceId: z.string().min(1), hz: z.number() }))
-			.default([]),
-		aliases: z.array(DiscoveryAliasEntrySchema).optional(),
-		heldRecordings: HeldRecordingsSchema.optional(),
-		heldOverflow: HeldOverflowSchema.optional(),
-	})
-	.strict()
-/**
- * The snapshot file without its two large arrays: `readSnapshot` checks this shell at once,
- * then validates `discoveries` and `observations` item by item in slices (parseInSlices), so
- * the result equals SnapshotFileSchema's without one long synchronous parse.
- */
-const SnapshotShellSchema = SnapshotFileSchema.extend({
-	discoveries: z.array(z.unknown()),
-	observations: z.array(z.unknown()),
-})
 const JobsFileSchema = z.object({
 	version: z.literal(FILE_VERSION),
 	jobs: z.array(PersistedJobSchema),
@@ -682,27 +656,20 @@ export { atomicWrite }
 type JsonRead =
 	| { kind: "missing" }
 	| { kind: "invalid"; reason: unknown; unreadable?: true }
-	| { kind: "ok"; value: unknown; bytes: number }
+	| { kind: "ok"; value: unknown }
 
-async function readJson(
-	file: string,
-	progress?: () => void,
-): Promise<JsonRead> {
+async function readJson(file: string): Promise<JsonRead> {
 	let text: string
 	try {
-		text = await readText(file, progress)
+		text = await readFile(file, "utf8")
 	} catch (err) {
 		if (errorCode(err) === "ENOENT") return { kind: "missing" }
 		return { kind: "invalid", reason: err, unreadable: true }
 	}
-	const bytes = Buffer.byteLength(text)
-	if (progress && (await stat(file)).size !== bytes)
-		throw new WaveKitError("Short snapshot", "SCANNER_PERSIST_FAILED")
 	try {
 		return {
 			kind: "ok",
 			value: JSON.parse(text) as unknown,
-			bytes,
 		}
 	} catch (err) {
 		return { kind: "invalid", reason: err }
@@ -732,11 +699,12 @@ interface JournalBatch {
 }
 
 /**
- * A queued snapshot write; `text` is dropped once written or superseded. A worker slot holds no
+ * A queued snapshot write; `capture` is dropped once written or superseded. A worker slot holds no
  * text (the worker built it): `worker` is its request id, null once committed or superseded.
  */
 interface SnapshotSlot {
-	text: string | null
+	reset?: ReturnType<SnapshotWriter["beginReset"]>
+	capture: CapturedSnapshot | null
 	worker: { id: number; store: SnapshotStore } | null
 	lastSeq: number
 	/** The newer write that superseded this one; its settlement is this one's. */
@@ -757,6 +725,7 @@ export interface SnapshotMirrorRemoval {
  */
 export interface SnapshotStore {
 	snapshot(): StoreSnapshot
+	captureSnapshot?: (seq: number, now: number) => CapturedSnapshot
 	/** O(1): what `snapshot()` would hold. */
 	recordCounts?: () => MirrorCounts
 	/** `snapshot()` without the records: corrections, prepared recording operations, aliases. */
@@ -807,8 +776,10 @@ export class ScannerPersistence {
 	 * (no prune and no warning per write).
 	 */
 	private fruitlessPruneSeq: number | null = null
-	/** False while this process may not delete journal files (ownership lost, state not loaded). */
+	/** A service may allow publication before journal pruning is enabled. */
 	private readonly canPrune: () => boolean
+	private readonly canPublish: () => boolean
+	private readonly exclusive: boolean
 	private chain: Promise<unknown> = Promise.resolve()
 	/** The newest snapshot still waiting on the chain; a later one supersedes it (bounded backlog). */
 	private queuedSnapshot: SnapshotSlot | null = null
@@ -915,11 +886,15 @@ export class ScannerPersistence {
 		appendFile?: (path: string, data: string) => Promise<void>
 		maxJournalBacklogBytes?: number
 		/**
-		 * Checked before every journal prune, the write-queued ones included, and again when the
-		 * queued prune runs: false deletes nothing (another process may own the directory).
+		 * Ownership guard for snapshot publication and journal pruning. Rechecked immediately
+		 * before rename and when a queued prune runs. A lost lock protects the next owner's state.
 		 * Always true by default.
 		 */
 		canPrune?: () => boolean
+		/** Explicit ownership check if journal pruning also waits for service readiness. */
+		canPublish?: () => boolean
+		/** Only the process with the private state lock can sweep abandoned staging files. */
+		exclusive?: boolean
 		snapshotWorker?: SnapshotWorkerOptions
 		/** Awaited between validation slices of the snapshot; a setImmediate turn by default. */
 		yieldTurn?: YieldTurn
@@ -953,18 +928,36 @@ export class ScannerPersistence {
 		this.appendFile =
 			opts.appendFile ?? ((path, data) => appendFile(path, data))
 		this.canPrune = opts.canPrune ?? (() => true)
+		this.canPublish = opts.canPublish ?? this.canPrune
+		this.exclusive = opts.exclusive === true
 	}
 
 	private staged?: Awaited<ReturnType<ScannerPersistence["readHistory"]>>
+	private salvage: { snapshot: StoreSnapshot; entries: JournalEntry[] } | null =
+		null
 	private readonly repairs: (() => Promise<unknown>)[] = []
 	private progress: () => void = () => {}
 
 	/** Read once before any backup, sweep or repair, then hand the result to load. */
 	checkHistory(signal?: AbortSignal): Promise<StateIssue | undefined> {
-		return boundedRead(async progress => {
+		return boundedRead<StateIssue | undefined>(async progress => {
 			this.progress = progress
 			try {
-				this.staged = await this.readHistory()
+				delete this.staged
+				this.salvage = null
+				const history = await this.readHistory()
+				if (history.invalid) {
+					this.authorityHealth = "degraded"
+					this.salvage = {
+						snapshot: history.snapshot,
+						entries: history.journal.entries,
+					}
+					return "state-unreadable"
+				}
+				// A crash after rename may have left this name unsynced. Don't prune against
+				// the visible generation until it is durable, even after a restart.
+				if (this.snapshotBytes) await syncSnapshotDirectory(this.root)
+				this.staged = history
 				return undefined
 			} catch (err) {
 				this.authorityHealth = "degraded"
@@ -993,6 +986,8 @@ export class ScannerPersistence {
 		}
 		if (this.authorityHealth === "healthy" && !this.cleanLoadNoted) {
 			this.cleanLoadNoted = true
+			if (this.exclusive && (this.snapshotBytes || this.journalBytes))
+				await this.removeSnapshotTemps()
 			await noteCleanLoad({
 				dir: this.root,
 				logger: this.log,
@@ -1005,6 +1000,23 @@ export class ScannerPersistence {
 			})
 		}
 		return loaded
+	}
+
+	private async removeSnapshotTemps(): Promise<void> {
+		if (!this.canPublish()) return
+		const entries = await readdir(this.root, { withFileTypes: true }).catch(
+			(err: unknown) => {
+				this.log.warn({ err }, "Cannot list abandoned scanner snapshots")
+				return []
+			},
+		)
+		for (const entry of entries) {
+			if (!entry.isFile() || !SNAPSHOT_TEMP_NAME.test(entry.name)) continue
+			if (!this.canPublish()) return
+			await unlink(join(this.root, entry.name)).catch((err: unknown) =>
+				this.log.warn({ err }, "Cannot remove abandoned scanner snapshot"),
+			)
+		}
 	}
 
 	/** Independent reads without backup, repair, set-aside or admission to the writer. */
@@ -1027,11 +1039,23 @@ export class ScannerPersistence {
 		}
 	}
 
-	async readOnlyDiscoveries() {
-		const { snapshot, journal } = this.staged ?? (await this.readHistory(true))
+	/** Never retry a stalled history read. Only a fully read journal can be shown as salvage. */
+	takeSalvage() {
+		const data = this.salvage
+		this.salvage = null
+		return data
+	}
+
+	async readOnlyDiscoveries(signal?: AbortSignal) {
+		const history =
+			this.staged ??
+			(await boundedRead(progress => {
+				this.progress = progress
+				return this.readHistory(true)
+			}, signal))
 		delete this.staged
-		return this.recoveryHealth() === "healthy"
-			? { snapshot, entries: journal.entries }
+		return history !== "state-unreadable" && this.recoveryHealth() === "healthy"
+			? { snapshot: history.snapshot, entries: history.journal.entries }
 			: null
 	}
 
@@ -1047,9 +1071,17 @@ export class ScannerPersistence {
 		this.snapshotBytes = 0
 		this.journalBytes = 0
 		this.journalBytesCovered = 0
-		const snapshot = await this.readSnapshot(readOnly)
-		const journal = await this.readJournal(snapshot.lastSeq, readOnly)
-		return { snapshot, journal }
+		const snapshot = await this.readSnapshot()
+		const damaged = this.recoveryHealth() === "degraded"
+		const journal = await this.readJournal(
+			snapshot.lastSeq,
+			readOnly || damaged,
+		)
+		const invalid =
+			damaged ||
+			(!this.snapshotBytes && journal.incomplete) ||
+			Math.max(snapshot.lastSeq, journal.maxSeq) >= Number.MAX_SAFE_INTEGER
+		return { snapshot, journal, invalid }
 	}
 
 	private async loadState(): Promise<LoadedState> {
@@ -1114,6 +1146,11 @@ export class ScannerPersistence {
 		return { jobs, leases, settings, engines }
 	}
 
+	/** Assignment is synchronous, so the service can close admission before the next edit. */
+	get journalExhausted(): boolean {
+		return !Number.isSafeInteger(this.nextSeq)
+	}
+
 	/**
 	 * Group commit: lines appended while the chain is busy join one batch, written by a single
 	 * append when its turn comes, so a slow disk or a busy event loop cannot queue one chain step
@@ -1128,6 +1165,15 @@ export class ScannerPersistence {
 		opts: { reserved?: boolean } = {},
 	): Promise<number> {
 		if (!this.loaded) return Promise.reject(notLoaded())
+		if (this.journalExhausted) {
+			this.loaded = false
+			return Promise.reject(
+				new WaveKitError(
+					"Scanner journal sequence exhausted",
+					"SCANNER_PERSIST_FAILED",
+				),
+			)
+		}
 		const seq = this.nextSeq++
 		const line = `${JSON.stringify({ seq, at: entry.at, op: entry.op, payload: entry.payload })}\n`
 		// Every seq, refused ones too: the mirror follows the store, not the disk.
@@ -1230,9 +1276,14 @@ export class ScannerPersistence {
 		batch.lines = []
 		const dir = join(this.root, JOURNAL_DIR)
 		const name = this.partFor(batch.day)
-		const path = join(dir, name)
-		const knownBytes = this.fileBytes.get(name) ?? 0 // load() sized every existing file; a new file is 0
+		const path = name && join(dir, name)
+		const knownBytes = name ? (this.fileBytes.get(name) ?? 0) : 0
 		try {
+			if (!name || !path)
+				throw new WaveKitError(
+					"Journal part numbers exhausted",
+					"SCANNER_PERSIST_FAILED",
+				)
 			await mkdir(dir, { recursive: true })
 			await this.appendFile(path, text)
 		} catch (err) {
@@ -1241,12 +1292,39 @@ export class ScannerPersistence {
 			this.refusedMax = Math.max(this.refusedMax ?? 0, batch.maxSeq)
 			this.holeFrom = Math.min(this.holeFrom ?? Infinity, batch.minSeq)
 			this.openBatch = null
-			// A partial line would glue onto the next one and lose both at load: cut back to the known size.
-			await truncate(path, knownBytes).catch(() => undefined)
-			this.log.warn(
-				{ err, file: path, seq: batch.maxSeq },
-				"Journal append failed; truncated the partial line",
-			)
+			if (!name || !path) throw err
+			const failure = { err, file: path, seq: batch.maxSeq }
+			try {
+				await truncate(path, knownBytes)
+				this.log.warn(
+					failure,
+					"Journal append failed, restored the previous length",
+				)
+			} catch (cutError) {
+				const bytes = await stat(path).then(
+					info => info.size,
+					(statError: unknown) =>
+						!knownBytes && errorCode(statError) === "ENOENT"
+							? null
+							: knownBytes + Buffer.byteLength(text),
+				)
+				if (bytes === null) {
+					this.log.warn(
+						failure,
+						"Journal append failed before creating the part",
+					)
+				} else {
+					// Never glue the next batch to an uncertain tail. Keep even a new
+					// part in the pruning budget until the failed batch is covered.
+					this.dayPart.set(batch.day, this.dayPart.get(batch.day)! + 1)
+					this.fileMaxSeq.set(name, batch.maxSeq)
+					this.setFileBytes(name, bytes)
+					this.log.warn(
+						{ ...failure, cutError },
+						"Journal rollback failed, closing this part",
+					)
+				}
+			}
 			throw new WaveKitError(
 				`Could not append to ${path}`,
 				"SCANNER_PERSIST_FAILED",
@@ -1271,8 +1349,9 @@ export class ScannerPersistence {
 	 * a segment (`journalSegmentBytes` of the last prune's cap). A batch is appended whole, so a
 	 * part ends at most one batch past the segment.
 	 */
-	private partFor(day: string): string {
+	private partFor(day: string): string | null {
 		const part = this.dayPart.get(day) ?? 0
+		if (part > JOURNAL_MAX_PART) return null
 		const name = journalPartName(day, part)
 		const segment = journalSegmentBytes(this.journalCaps?.maxBytes ?? null)
 		if (
@@ -1321,17 +1400,10 @@ export class ScannerPersistence {
 		)
 	}
 
-	writeSnapshot(s: StoreSnapshot): Promise<void> {
-		if (!this.loaded) return Promise.reject(notLoaded())
-		const built = this.timedMainSnapshotText(() => s)
-		if (built === null) return Promise.reject(invalidRecordingSnapshot())
-		return this.queueSnapshot({
-			text: built.text,
-			worker: null,
-			lastSeq: built.lastSeq,
-			successor: null,
-			deferWithinMainRest: false,
-		})
+	async writeSnapshot(s: StoreSnapshot): Promise<void> {
+		if (!this.loaded) throw notLoaded()
+		this.writer?.markStale()
+		return this.writeMainSnapshot({ snapshot: () => s }, null, false)
 	}
 
 	/**
@@ -1348,7 +1420,7 @@ export class ScannerPersistence {
 	 * builds never exceed 1 / (1 + MAIN_SNAPSHOT_REST_FACTOR) = 10 % of the thread, however the
 	 * worker fails. Start-up and shutdown snapshots leave it unset and always write.
 	 */
-	writeSnapshotOf(
+	async writeSnapshotOf(
 		store: SnapshotStore,
 		opts: { deferWithinMainRest?: boolean } = {},
 	): Promise<void> {
@@ -1362,17 +1434,12 @@ export class ScannerPersistence {
 			store.snapshotParts === undefined
 		)
 			return this.writeMainSnapshot(store, writer, defer)
-		const parts = store.snapshotParts()
-		const prepared = PreparedRecordingOperationsSchema.safeParse(
-			parts.recordingOperations ?? [],
-		)
-		if (!prepared.success) return Promise.reject(invalidRecordingSnapshot())
 		const lastSeq = this.nextSeq - 1
-		const head = snapshotHeadOf(parts, prepared.data, lastSeq, this.now())
+		const head = snapshotHeadOf(store.snapshotParts(), lastSeq, this.now())
 		const id = writer.request(head, store.recordCounts())
 		if (id === null) return this.writeMainSnapshot(store, writer, defer)
 		return this.queueSnapshot({
-			text: null,
+			capture: null,
 			worker: { id, store },
 			lastSeq,
 			successor: null,
@@ -1383,7 +1450,7 @@ export class ScannerPersistence {
 	/**
 	 * What the snapshot cadence (`snapshotIntervalMs`) reads: the last snapshot's size, the journal
 	 * accepted since the last durable snapshot, and whether the worker's mirror is live (the next
-	 * `writeSnapshotOf` then costs the main thread ~1 ms instead of a whole-store clone + stringify).
+	 * `writeSnapshotOf` then costs the main thread ~1 ms instead of a whole-store capture).
 	 */
 	snapshotCadence(): {
 		snapshotBytes: number
@@ -1419,7 +1486,7 @@ export class ScannerPersistence {
 	}
 
 	/**
-	 * Main-thread snapshot builds (clone + stringify) so far and the synchronous time of the last
+	 * Main-thread snapshot captures so far and the synchronous time of the last
 	 * one, for the snapshot cadence's duty budget. Worker-built snapshots do not count.
 	 */
 	mainSnapshotBuild(): { count: number; ms: number } {
@@ -1487,21 +1554,19 @@ export class ScannerPersistence {
 		attached.store.off("mirror-removal", attached.listener)
 	}
 
-	/** Main path, queued like writeSnapshot; its text resets the worker's mirror (posted now, in order). */
+	/** Buffer from capture and pin the file on the same chain as publication. */
 	private writeMainSnapshot(
-		store: SnapshotStore,
+		store: Pick<SnapshotStore, "snapshot" | "captureSnapshot">,
 		writer: SnapshotWriter | null,
 		defer: boolean,
 	): Promise<void> {
-		if (defer && this.withinMainRest())
-			return Promise.reject(snapshotDeferred())
-		const built = this.timedMainSnapshotText(() => store.snapshot())
-		if (built === null) return Promise.reject(invalidRecordingSnapshot())
-		writer?.reset(built.text, built.lastSeq)
+		if (defer && this.withinMainRest()) throw snapshotDeferred()
+		const capture = this.buildSnapshot(store)
 		return this.queueSnapshot({
-			text: built.text,
+			reset: writer?.beginReset(capture.head.lastSeq, captureCounts(capture)),
+			capture,
 			worker: null,
-			lastSeq: built.lastSeq,
+			lastSeq: capture.head.lastSeq,
 			successor: null,
 			deferWithinMainRest: false,
 		})
@@ -1511,13 +1576,16 @@ export class ScannerPersistence {
 		return this.buildClock() < this.mainRestUntil
 	}
 
-	/** `mainSnapshotText` of `snapshot()`, its clone included in the build time `mainSnapshotBuild` reports. */
-	private timedMainSnapshotText(
-		snapshot: () => StoreSnapshot,
-	): { text: string; lastSeq: number } | null {
+	private buildSnapshot(
+		store: Pick<SnapshotStore, "snapshot" | "captureSnapshot">,
+	): CapturedSnapshot {
 		const started = this.buildClock()
 		try {
-			return this.mainSnapshotText(snapshot())
+			const seq = this.nextSeq - 1
+			return (
+				store.captureSnapshot?.(seq, this.now()) ??
+				captureSnapshot(store.snapshot(), seq, this.now())
+			)
 		} finally {
 			const ended = this.buildClock()
 			this.mainBuilds += 1
@@ -1526,34 +1594,8 @@ export class ScannerPersistence {
 		}
 	}
 
-	/** Today's snapshot text for `s` at the current lastSeq; null when its recording operations are invalid. */
-	private mainSnapshotText(
-		s: StoreSnapshot,
-	): { text: string; lastSeq: number } | null {
-		const prepared = PreparedRecordingOperationsSchema.safeParse(
-			s.recordingOperations ?? [],
-		)
-		if (!prepared.success) return null
-		const lastSeq = this.nextSeq - 1
-		const text = JSON.stringify({
-			version: FILE_VERSION,
-			lastSeq,
-			savedAt: new Date(this.now()).toISOString(),
-			discoveries: s.discoveries,
-			observations: s.observations,
-			corrections: s.corrections,
-			recordingOperations: prepared.data,
-			...(s.aliases && s.aliases.length > 0 ? { aliases: s.aliases } : {}),
-			...(s.heldRecordings && s.heldRecordings.length > 0
-				? { heldRecordings: s.heldRecordings }
-				: {}),
-			...(s.heldOverflow ? { heldOverflow: s.heldOverflow } : {}),
-		})
-		return { text, lastSeq }
-	}
-
 	private queueSnapshot(slot: SnapshotSlot): Promise<void> {
-		// A slow disk must not queue one full-store text per call (the 2 GB heap OOM): a newer
+		// A slow disk must not queue one full-store capture per call (the 2 GB heap OOM): a newer
 		// snapshot supersedes one that has not started, which drops its text and settles with the
 		// newer write. The newest keeps its own place after every append up to its lastSeq.
 		const superseded = this.queuedSnapshot
@@ -1564,16 +1606,22 @@ export class ScannerPersistence {
 			// Every batch up to slot.lastSeq ran before this step and none after it has: what the
 			// journal holds now is what the snapshot covers.
 			const journalBytes = this.journalBytes
-			const body = slot.text
+			const body = slot.capture
 			const worker = slot.worker
 			if (body === null && worker === null) return
-			slot.text = null
+			slot.capture = null
 			slot.worker = null
 			// A main-thread fallback already wrote a newer state: nothing to add.
 			if (slot.lastSeq < this.writtenSeq) return
 			const file = join(this.root, SNAPSHOT_FILE)
 			if (body !== null) {
-				await this.writeSnapshotFile(file, body, slot.lastSeq, journalBytes)
+				await this.writeSnapshotFile(
+					file,
+					body,
+					slot.lastSeq,
+					journalBytes,
+					slot.reset,
+				)
 				return
 			}
 			if (worker === null) return
@@ -1581,7 +1629,7 @@ export class ScannerPersistence {
 			const result =
 				writer === null
 					? ({ ok: false, reason: "worker-failed" } as const)
-					: await writer.commitTo(worker.id, file)
+					: await writer.commitTo(worker.id, file, this.canPublish)
 			if (result.ok) {
 				this.writtenSeq = Math.max(this.writtenSeq, slot.lastSeq)
 				this.snapshotDurable(slot.lastSeq, journalBytes, result.bytes)
@@ -1604,7 +1652,7 @@ export class ScannerPersistence {
 		})
 		const done = own.then(() => slot.successor ?? undefined)
 		if (superseded) {
-			superseded.text = null
+			superseded.capture = null
 			superseded.worker = null
 			superseded.successor = done
 		}
@@ -1613,19 +1661,37 @@ export class ScannerPersistence {
 
 	private async writeSnapshotFile(
 		file: string,
-		body: string,
+		body: CapturedSnapshot,
 		lastSeq: number,
 		journalBytes: number,
+		reset: SnapshotSlot["reset"],
 	): Promise<void> {
+		let bytes: number
 		try {
-			await atomicWrite(file, body)
+			// The persistence queue serializes main writes, including worker fallbacks.
+			// Only reclaim our PID's name, even when there is no exclusive startup sweep.
+			if (!this.canPublish())
+				throw new WaveKitError(
+					"Scanner history ownership lost",
+					"SCANNER_PERSIST_FAILED",
+				)
+			const tmp = snapshotTemp(file)
+			await rm(tmp, { force: true })
+			bytes = await stageSnapshot(tmp, body)
+			await publishSnapshot(tmp, file, this.canPublish)
 		} catch (err) {
+			await reset?.(null, 0)
 			// Lines queued after this snapshot no longer follow a covering one.
 			if (this.coverSeq === lastSeq) this.coverSeq = null
-			throw err
+			throw new WaveKitError(
+				`Could not write ${file}`,
+				"SCANNER_PERSIST_FAILED",
+				err instanceof Error ? err : undefined,
+			)
 		}
 		this.writtenSeq = Math.max(this.writtenSeq, lastSeq)
-		this.snapshotDurable(lastSeq, journalBytes, Buffer.byteLength(body))
+		this.snapshotDurable(lastSeq, journalBytes, bytes)
+		await reset?.(file, bytes)
 		await this.writer?.sweepAbandoned()
 	}
 
@@ -1642,33 +1708,25 @@ export class ScannerPersistence {
 		slot: SnapshotSlot,
 		reason: string,
 	): Promise<void> {
-		const built = this.timedMainSnapshotText(() => store.snapshot())
-		const journalBytes = this.journalBytes
-		if (built === null) {
-			if (this.coverSeq === slot.lastSeq) this.coverSeq = null
-			throw invalidRecordingSnapshot()
-		}
-		this.writer?.noteFallback(reason)
-		if (this.attached?.store === store)
-			this.writer?.reset(built.text, built.lastSeq)
-		this.coverSeq = Math.max(this.coverSeq ?? built.lastSeq, built.lastSeq)
+		let capture: CapturedSnapshot
 		try {
-			await atomicWrite(file, built.text)
+			capture = this.buildSnapshot(store)
 		} catch (err) {
-			if (this.coverSeq === built.lastSeq) this.coverSeq = null
+			if (this.coverSeq === slot.lastSeq) this.coverSeq = null
 			throw err
 		}
-		this.writtenSeq = Math.max(this.writtenSeq, built.lastSeq)
-		this.snapshotDurable(
-			built.lastSeq,
-			journalBytes,
-			Buffer.byteLength(built.text),
-		)
-		await this.writer?.sweepAbandoned()
+		this.writer?.noteFallback(reason)
+		const seq = capture.head.lastSeq
+		const reset =
+			this.attached?.store === store
+				? this.writer?.beginReset(seq, captureCounts(capture))
+				: undefined
+		this.coverSeq = Math.max(this.coverSeq ?? seq, seq)
+		await this.writeSnapshotFile(file, capture, seq, this.journalBytes, reset)
 	}
 
 	/**
-	 * Disk work still queued: at most one snapshot text whatever the disk speed. `journalBytes` is
+	 * Disk work still queued: at most one pending snapshot whatever the disk speed. `journalBytes` is
 	 * the heap charged for queued journal lines (an upper bound, see `APPEND_OVERHEAD_BYTES`).
 	 */
 	backlog(): {
@@ -1679,11 +1737,15 @@ export class ScannerPersistence {
 		refusedLines: number
 	} {
 		const queued = this.queuedSnapshot
-		const text = queued?.text ?? null
+		const capture = queued?.capture ?? null
 		return {
 			// A worker snapshot holds no text here (the worker holds at most one, see its status).
-			snapshots: text === null && (queued?.worker ?? null) === null ? 0 : 1,
-			snapshotBytes: text === null ? 0 : text.length,
+			snapshots: capture === null && (queued?.worker ?? null) === null ? 0 : 1,
+			snapshotBytes: capture
+				? headUnits(capture.head) +
+					rowUnits(capture.discoveries) +
+					rowUnits(capture.observations)
+				: 0,
 			journalLines: this.queuedLines,
 			journalBytes: this.queuedBytes,
 			refusedLines: this.refusedCount,
@@ -1967,7 +2029,11 @@ export class ScannerPersistence {
 		this.journalCaps = { maxBytes: caps.maxBytes, maxAgeDays: caps.maxAgeDays }
 		return this.enqueue(async () => {
 			this.capPruneQueued = false
-			if (!this.canPrune() || protectedParts !== this.protectedParts)
+			if (
+				!this.loaded ||
+				!this.canPrune() ||
+				protectedParts !== this.protectedParts
+			)
 				return { deleted: [] }
 			const seq = this.durableLastSeq
 			try {
@@ -2043,9 +2109,7 @@ export class ScannerPersistence {
 		return aside
 	}
 
-	private async readSnapshot(
-		readOnly = false,
-	): Promise<StoreSnapshot & { lastSeq: number }> {
+	private async readSnapshot(): Promise<StoreSnapshot & { lastSeq: number }> {
 		const file = join(this.root, SNAPSHOT_FILE)
 		const empty = {
 			discoveries: [],
@@ -2053,66 +2117,45 @@ export class ScannerPersistence {
 			corrections: [],
 			lastSeq: 0,
 		}
-		const read = await readJson(file, this.progress)
-		if (read.kind === "invalid" && read.unreadable) throw read.reason
-		if (read.kind === "missing") return empty
-		const parsed =
-			read.kind === "ok" ? await this.parseSnapshot(read.value) : null
-		if (parsed === null || !parsed.success) {
+		const handle = await open(file, "r").catch((err: unknown) => {
+			if (errorCode(err) === "ENOENT") return null
+			throw err
+		})
+		if (!handle) return empty
+		try {
+			this.progress()
+			const expected = (await handle.stat()).size
+			this.progress()
+			const stream = createReadStream(file, {
+				fd: handle,
+				highWaterMark: 256 * 1024,
+			})
+			const read = await readSnapshotParts(stream, {
+				progress: this.progress,
+				clock: deadlineSliceClock({ yieldTurn: this.yieldTurn }),
+			})
+			if (read.bytes !== expected)
+				throw new WaveKitError("Short snapshot", "SCANNER_PERSIST_FAILED")
+			this.snapshotBytes = read.bytes
+			return read.data
+		} catch (err) {
+			if (
+				!(
+					err instanceof SyntaxError ||
+					err instanceof z.ZodError ||
+					err instanceof WaveKitError ||
+					errorCode(err) === "ERR_ENCODING_INVALID_ENCODED_DATA"
+				)
+			)
+				throw err
 			this.authorityHealth = "degraded"
-			if (readOnly) return empty
-			this.repairs.push(() => this.moveAside(file))
 			this.log.warn(
-				{
-					file,
-					issues: parsed?.success === false ? parsed.issues : undefined,
-					err: read.kind === "invalid" ? read.reason : undefined,
-				},
-				"Scanner snapshot is invalid; starting from the journal alone",
+				{ file, err },
+				"Scanner snapshot is invalid; journal recovery is read-only",
 			)
 			return empty
-		}
-		if (read.kind === "ok") this.snapshotBytes = read.bytes
-		return parsed.data
-	}
-
-	/** SnapshotFileSchema's parse, with the two large arrays validated in slices. */
-	private async parseSnapshot(
-		value: unknown,
-	): Promise<
-		| { success: true; data: StoreSnapshot & { lastSeq: number } }
-		| { success: false; issues: z.ZodIssue[] }
-	> {
-		const shell = SnapshotShellSchema.safeParse(value)
-		if (!shell.success) return { success: false, issues: shell.error.issues }
-		const discoveries = await parseInSlices(
-			shell.data.discoveries,
-			DiscoverySchema,
-			"discoveries",
-			this.yieldTurn,
-		)
-		if (!discoveries.success) return discoveries
-		await this.yieldTurn()
-		const observations = await parseInSlices(
-			shell.data.observations,
-			ObservationSchema,
-			"observations",
-			this.yieldTurn,
-		)
-		if (!observations.success) return observations
-		const data = shell.data
-		return {
-			success: true,
-			data: {
-				discoveries: discoveries.data as Discovery[],
-				observations: observations.data as Observation[],
-				corrections: data.corrections,
-				recordingOperations: data.recordingOperations ?? [],
-				...(data.aliases ? { aliases: data.aliases } : {}),
-				...(data.heldRecordings ? { heldRecordings: data.heldRecordings } : {}),
-				...(data.heldOverflow ? { heldOverflow: data.heldOverflow } : {}),
-				lastSeq: data.lastSeq,
-			},
+		} finally {
+			await handle.close()
 		}
 	}
 
@@ -2130,6 +2173,7 @@ export class ScannerPersistence {
 		entries: JournalEntry[]
 		maxSeq: number
 		dropped: number
+		incomplete: boolean
 		gap: JournalGap | null
 	}> {
 		const dir = join(this.root, JOURNAL_DIR)
@@ -2138,7 +2182,13 @@ export class ScannerPersistence {
 			names = journalNamesInOrder(await readdir(dir))
 		} catch (err) {
 			if (errorCode(err) !== "ENOENT") throw err
-			return { entries: [], maxSeq: 0, dropped: 0, gap: null }
+			return {
+				entries: [],
+				maxSeq: 0,
+				dropped: 0,
+				incomplete: false,
+				gap: null,
+			}
 		}
 		const read = await readJournalFiles({
 			dir,
@@ -2171,6 +2221,7 @@ export class ScannerPersistence {
 			entries: read.entries,
 			maxSeq: read.maxSeq,
 			dropped: read.dropped,
+			incomplete: read.incomplete,
 			gap:
 				read.gap === null
 					? null
@@ -2350,11 +2401,11 @@ export class ScannerPersistence {
 	}
 }
 
-function invalidRecordingSnapshot(): WaveKitError {
-	return new WaveKitError(
-		"Invalid recording snapshot",
-		"SCANNER_JOURNAL_INVALID",
-	)
+function captureCounts(c: CapturedSnapshot): MirrorCounts {
+	return {
+		discoveries: c.discoveries.length,
+		observations: c.observations.length,
+	}
 }
 
 function snapshotDeferred(): WaveKitError {

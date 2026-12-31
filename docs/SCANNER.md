@@ -162,6 +162,8 @@ its measured frequency.
 - The [digital voice service](DIGITAL-VOICE.md#call-recordings) records calls
   it can verify as clear. WaveKit does not decrypt calls. The scanner's own
   [probe files](engineering/scanner-rules.md#digital-voice-recordings) are unavailable for playback.
+  In Docker, the decoder adapter creates each new probe folder with
+  [recording access](DOCKER-SETUP.md#decoder-permissions) for the decoder.
   WaveKit limits these files across discoveries to 1% of the recordings quota
   or 1 MiB, whichever is smaller. Each file counts for at least 16 KiB.
   A 1 MiB quota leaves too little room for even one probe file. Kept or unresolved files can fill the allowance indefinitely.
@@ -289,6 +291,17 @@ can read `discoveries.json`, list `journal/` and read every part inside it.
 Check the disk if reads time out. Leave these files in place and restart when
 access returns. Scans, saved changes, backups and scanner cleanup wait until
 then. You can still listen, view spectrum and follow live decodes in Activity.
+
+Large histories now load and save in parts. On the first upgrade, leave room
+for a [backup](engineering/scanner-rules.md#upgrade-and-rollback) and a full
+temporary copy of the snapshot. After an interruption, a save reuses the
+temporary name for the same process ID and, for worker saves, request ID.
+Only a core holding the state lock cleans up other abandoned snapshot files.
+
+A repeated discovery ID or observation ID makes the snapshot unreadable.
+WaveKit leaves the file in place and may show only finds it could recover
+from the journal. Keep the originals and restore a verified copy. An older
+version may be unable to open a large history.
 
 If Scanner says **A newer WaveKit saved this state**, the core is running read-only.
 Nothing was deleted. You can still listen. [Install the newer version again](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state)

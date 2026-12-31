@@ -7,12 +7,16 @@
  * worker never touches the snapshot file itself). At most one capture is held: a newer request replaces it. Must not import the
  * persistence module.
  */
+import { rm } from "node:fs/promises"
 import { getHeapStatistics } from "node:v8"
 import { parentPort } from "node:worker_threads"
 import { WaveKitError } from "../../../utils/errors.js"
-import { writeChunksSynced } from "./atomic-write.js"
-import { SnapshotMirror, snapshotChunks } from "./snapshot-mirror.js"
-import type { CapturedSnapshot } from "./snapshot-mirror.js"
+import {
+	snapshotTemp,
+	stageSnapshot,
+	type CapturedSnapshot,
+} from "./snapshot-output.js"
+import { SnapshotMirror } from "./snapshot-mirror.js"
 import { isSnapshotWorkerRequest } from "./snapshot-protocol.js"
 import type {
 	SnapshotFailReason,
@@ -68,18 +72,43 @@ async function handle(m: SnapshotWorkerRequest): Promise<void> {
 	switch (m.type) {
 		case "lines":
 			for (const line of m.lines) mirror.applyLine(line)
-			post({ type: "applied", charged: m.charged })
+			post({
+				type: "applied",
+				charged: m.charged,
+				broken: mirror.broken() !== null,
+			})
 			return
 		case "remove":
 			mirror.applyRemoval({
 				discoveries: m.discoveries,
 				observations: m.observations,
 			})
-			post({ type: "applied", charged: m.charged })
+			post({
+				type: "applied",
+				charged: m.charged,
+				broken: mirror.broken() !== null,
+			})
 			return
 		case "reset":
-			mirror.resetFromText(m.text, m.seq)
-			post({ type: "applied", charged: m.charged })
+			try {
+				await mirror.resetFromFile(
+					m.file.createReadStream({ highWaterMark: 256 * 1024 }),
+					m.seq,
+					m.counts,
+				)
+				for (const delta of m.deltas) {
+					if (delta.type === "lines")
+						for (const line of delta.lines) mirror.applyLine(line)
+					else mirror.applyRemoval(delta)
+				}
+			} finally {
+				await m.file.close()
+			}
+			post({
+				type: "applied",
+				charged: m.charged,
+				broken: mirror.broken() !== null,
+			})
 			return
 		case "snapshot": {
 			held = null // drop a superseded text before building the next one
@@ -101,12 +130,20 @@ async function handle(m: SnapshotWorkerRequest): Promise<void> {
 				reason = "diverged"
 			const capture = reason === null ? mirror.capture(m.head) : null
 			held = { id: m.id, capture, reason, buildMs: performance.now() - started }
-			post({ type: "applied", charged: m.charged })
+			post({
+				type: "applied",
+				charged: m.charged,
+				broken: mirror.broken() !== null,
+			})
 			return
 		}
 		case "commit": {
 			const h = held
-			if (h === null || h.id !== m.id) {
+			if (
+				h === null ||
+				h.id !== m.id ||
+				!m.tmp.endsWith(snapshotTemp("", m.id))
+			) {
 				post({
 					type: "failed",
 					id: m.id,
@@ -141,7 +178,9 @@ async function writeHeld(
 	const started = performance.now()
 	let bytes: number
 	try {
-		bytes = await writeChunksSynced(tmp, snapshotChunks(capture))
+		// Commit IDs are never reused while the writer lives, even after a timeout.
+		await rm(tmp, { force: true })
+		bytes = await stageSnapshot(tmp, capture)
 	} catch {
 		post({ type: "failed", id, reason: "io", heapUsedBytes: heapUsed() })
 		return

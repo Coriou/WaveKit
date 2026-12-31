@@ -236,7 +236,7 @@ describe("private stage recovery", () => {
 			else await writeFile(list, text)
 			expect(backupStatusOf(await prepareStateForStartup(opts))).toEqual({
 				outcome: "none",
-				toFormat: "f1-h3-r1",
+				toFormat: "f1-h3-r2",
 				reason: "same-format",
 				unverified: true,
 			})

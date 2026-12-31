@@ -118,6 +118,7 @@ import type {
 	StoredObservation,
 } from "../types.js"
 import type { Raster, TrackSnapshot } from "../../spectrum/types.js"
+import { captureSnapshot, type CapturedSnapshot } from "./snapshot-output.js"
 import { parseStoreMutation } from "./schemas.js"
 import type { StoredDiscovery as Discovery, StoreMutation } from "./schemas.js"
 import { RecordingAliasTable } from "../recording-aliases.js"
@@ -5636,25 +5637,24 @@ export class DiscoveryStore
 
 	/** Everything replay cannot rebuild without the pruned journal: records plus per-source corrections (P13). */
 	snapshot(): StoreSnapshot {
-		const parts = this.snapshotParts()
+		const rows = this.snapshotRows()
+		rows.discoveries = rows.discoveries.map(clone)
+		rows.observations = rows.observations.map(clone)
+		return rows
+	}
+
+	/** Serialize internal records before yielding. Mutable references never leave the store. */
+	captureSnapshot(seq: number, now: number): CapturedSnapshot {
+		return captureSnapshot(this.snapshotRows(), seq, now)
+	}
+
+	private snapshotRows(): StoreSnapshot {
 		return {
-			discoveries: [...this.discoveries.values()]
-				.sort((a, b) => compareText(a.id, b.id))
-				.map(clone),
-			observations: [...this.observationIndex.values()]
-				.sort(compareObs)
-				.map(clone),
-			...(parts.recordingOperations !== undefined
-				? { recordingOperations: parts.recordingOperations }
-				: {}),
-			...(parts.aliases !== undefined ? { aliases: parts.aliases } : {}),
-			...(parts.heldRecordings !== undefined
-				? { heldRecordings: parts.heldRecordings }
-				: {}),
-			...(parts.heldOverflow !== undefined
-				? { heldOverflow: parts.heldOverflow }
-				: {}),
-			corrections: parts.corrections,
+			discoveries: [...this.discoveries.values()].sort((a, b) =>
+				compareText(a.id, b.id),
+			),
+			observations: [...this.observationIndex.values()].sort(compareObs),
+			...this.snapshotParts(),
 		}
 	}
 

@@ -201,6 +201,8 @@ For rollback, use the pre-upgrade copy and preserve the newer state separately.
   limit. The recorder drops that call before counting it. Use a shorter ID.
 - Keep WAV directories separate even when recording is disabled. Startup
   checks configured `wavDir` paths even if the decoder will not use them.
+  In Docker, give native WAVs a dedicated folder away from shared state.
+  Existing folders keep their permissions. See [Decoder permissions](DOCKER-SETUP.md#decoder-permissions).
 - Leave Activity enabled for replay. With Activity off, files can count as
   saved without a playable link.
 - Legacy native links cannot distinguish two files with the same name in

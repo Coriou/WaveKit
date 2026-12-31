@@ -540,6 +540,20 @@ export abstract class AudioDemodDecoder extends BaseDecoder {
 		}
 	}
 
+	protected debugTarget(file: string): string {
+		if (!this.childFiles) return file
+		try {
+			return this.childFiles.debug(file)
+		} catch (err) {
+			// A missing debug directory or filename collision must not stop audio.
+			this.logger.warn(
+				{ code: (err as NodeJS.ErrnoException).code },
+				"Cannot create debug audio file",
+			)
+			return "/dev/null"
+		}
+	}
+
 	/**
 	 * Returns the shell command for pipeline execution.
 	 * Uses /bin/sh to execute the csdr pipeline string.
@@ -686,7 +700,7 @@ export abstract class AudioDemodDecoder extends BaseDecoder {
 		// Using simple tee to avoid bash-specific process substitution
 		if (shouldRecordDemod && debugDemodFile) {
 			// Simple tee to file - no process substitution needed
-			pipelineStr += ` | ${shellCommand("tee", [debugDemodFile])}`
+			pipelineStr += ` | ${shellCommand("tee", [this.debugTarget(debugDemodFile)])}`
 			this.logger.info(
 				{ rate: actualDemodRate },
 				"Debug recording DEMOD stage audio",
@@ -714,7 +728,7 @@ export abstract class AudioDemodDecoder extends BaseDecoder {
 		// DEBUG: Record audio at final stage (at outputRate, right before decoder)
 		// Using simple tee to avoid bash-specific process substitution
 		if (shouldRecordFinal && debugFinalFile) {
-			pipelineStr += ` | ${shellCommand("tee", [debugFinalFile])}`
+			pipelineStr += ` | ${shellCommand("tee", [this.debugTarget(debugFinalFile)])}`
 			this.logger.info(
 				{ rate: outputRate },
 				"Debug recording FINAL stage audio",

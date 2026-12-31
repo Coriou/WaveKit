@@ -26,10 +26,10 @@ vi.mock("node:fs", async original => {
 					if (fault.kind === "snapshot")
 						throw Object.assign(new Error("storage failure"), { code: "EIO" })
 					if (fault.kind === "short snapshot") {
-						yield "{"
+						yield Buffer.from("{")
 						return
 					}
-					const text = fs.readFileSync(path, "utf8")
+					const text = fs.readFileSync(path)
 					vi.advanceTimersByTime(3000)
 					yield text.slice(0, 20)
 					vi.advanceTimersByTime(3000)
@@ -60,7 +60,10 @@ vi.mock("node:fs/promises", async original => {
 				vi.advanceTimersByTime(6000)
 			if (name === "discoveries.json" && fault.kind === "prefix")
 				throw fail("EACCES")
-			if (name === "discoveries.json" && fault.kind === "slow prefix snapshot") {
+			if (
+				name === "discoveries.json" &&
+				fault.kind === "slow prefix snapshot"
+			) {
 				const handle = await fs.open(...args)
 				const read = handle.read.bind(handle)
 				vi.spyOn(handle, "read").mockImplementation(async (...args) => {
@@ -151,11 +154,19 @@ it.each([
 	"short part",
 	"snapshot",
 	"short snapshot",
+	"corrupt final row",
 	"prefix",
 ])(
 	"opens read-only through shutdown twice on %s failure, then resumes at the next number",
 	async kind => {
 		const { dir, id, seq } = await seed()
+		const path = join(dir, "discoveries.json")
+		const snapshot = await readFile(path, "utf8")
+		if (kind === "corrupt final row") {
+			const data = JSON.parse(snapshot) as { observations: unknown[] }
+			data.observations.push({ id: "broken" })
+			await writeFile(path, JSON.stringify(data))
+		}
 		// Even a needed backup and a torn earlier part must wait until all history is readable.
 		const earlier = join(dir, "journal", "observations-20000101.jsonl")
 		await writeFile(earlier, "{")
@@ -189,6 +200,7 @@ it.each([
 			}
 			expect(await tree(dir)).toEqual(before)
 		}
+		if (kind === "corrupt final row") await writeFile(path, snapshot)
 		fault.reads = 0
 		const { service } = serviceHarness({
 			dir,
@@ -257,23 +269,38 @@ it.each(["slow snapshot", "slow settings", "slow prefix snapshot"])(
 	},
 )
 
-it("opens read-only if history makes no progress for five seconds", async () => {
-	const { dir } = await seed()
-	const before = await tree(dir)
-	const { service } = serviceHarness({ dir })
-	fault.kind = "stalled"
-	fault.stalled = false
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
-	try {
-		const started = service.start()
-		await vi.waitFor(() => expect(fault.stalled).toBe(true), { timeout: 3000 })
-		vi.advanceTimersByTime(5000)
-		await started
-		expect(service.status().stateIssue).toBe("state-unreadable")
-	} finally {
-		vi.useRealTimers()
-		await service.stop()
-		fault.kind = ""
-	}
-	expect(await tree(dir)).toEqual(before)
-})
+it.each([false, true])(
+	"bounds a stalled history read to five seconds even with a newer marker (%s)",
+	async newer => {
+		const { dir } = await seed()
+		if (newer)
+			await writeFile(
+				join(dir, "state-format.json"),
+				JSON.stringify({
+					...CURRENT_SCANNER_STATE_FORMAT,
+					revision: CURRENT_SCANNER_STATE_FORMAT.revision + 1,
+				}),
+			)
+		const before = await tree(dir)
+		const { service } = serviceHarness({ dir })
+		fault.kind = "stalled"
+		fault.stalled = false
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+		try {
+			const started = service.start()
+			await vi.waitFor(() => expect(fault.stalled).toBe(true), {
+				timeout: 3000,
+			})
+			vi.advanceTimersByTime(5000)
+			await started
+			expect(service.status().stateIssue).toBe(
+				newer ? "state-too-new" : "state-unreadable",
+			)
+		} finally {
+			vi.useRealTimers()
+			await service.stop()
+			fault.kind = ""
+		}
+		expect(await tree(dir)).toEqual(before)
+	},
+)

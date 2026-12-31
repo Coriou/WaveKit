@@ -749,6 +749,11 @@ A write budget of 1.5 GB a day sets the shortest gap between two: the snapshot's
 
 The journal since the last compaction, which a restart replays, is then up to 32 MiB at the default cap. Start-up, consolidation and shutdown snapshots are written whenever they happen. A journal that has to refuse lines (backlog full or a failed write) refuses every change, recordings included, until a snapshot covers it, so that snapshot starts within 1 s whatever the store's size. If the journal keeps refusing while snapshots succeed, the sixth hole snapshot in a row waits 2 s and each further one twice as long, up to 5 min (2, 4, 8 … 256 s, then 300 s) and never longer than the write-budget gap (10 s for a small store); a hole that comes 10 min or more after the last hole snapshot starts over at 1 s.
 
+If a journal append fails, WaveKit tries to truncate the part to its previous
+length. If that also fails, it leaves the part closed and resumes in a new
+part after a snapshot covers the failed batch. This keeps later edits separate
+from the incomplete line.
+
 A failed snapshot is retried after 10 s, then 20, 40, 80 s and so on, up to 2 h but never sooner than the write-budget gap (86.4 min at 90 MB), or up to 5 min while a hole waits; the first success resets it. A journal-size snapshot the main thread must build (snapshot worker unavailable) also waits 1 s per MiB of snapshot (88 s at 88 MiB) when that is longer. Any snapshot the main thread builds, a hole's included and a snapshot worker's fallback included, also starts no sooner than nine times its last main-thread build after that build ended (24.3 s after a 2.7 s build), so recurring holes keep main-thread snapshots under 10 % of the core's time; the first hole after a quiet spell is still covered within 1 s, and snapshots the worker builds are not delayed.
 
 Snapshot timing runs on a monotonic clock, so setting the system clock back does not delay snapshots. A crash or restart replays the journal written since the last snapshot. The journal is read in 256 KiB pieces: lines the snapshot already covers are recognised by their leading `seq` and skipped without being parsed, so a large day file the snapshot covers costs a byte scan, and both the read and the replay hand the event loop back every 8 ms.
@@ -757,8 +762,20 @@ WaveKit reads the snapshot and all journal parts before backup, cleanup or repai
 A failed listing, an I/O error, a length mismatch or five seconds without read
 progress reports `state-unreadable`. Scanner state stays read-only until restart.
 A missing snapshot or journal directory is normal on a fresh install.
+WaveKit leaves the files in place if the snapshot is corrupt. Without a
+snapshot, a gap in the journal, an invalid complete line or conflicting
+entries with the same sequence also make history read-only. A torn final
+append alone can still be repaired. Assigning the last safe journal number
+immediately blocks further discovery edits, including deletion and evidence
+cleanup. History stays read-only on restart. WaveKit can show finds from the readable
+journal, but this list may be incomplete. Restore a verified copy before editing.
+The main thread checks ownership immediately before renaming a snapshot,
+including one staged by the worker. After losing ownership it discards its
+temporary file. A snapshot covers journal parts for deletion only after its
+file and the directory entry have both been synced. A restart repeats the
+directory sync before pruning.
 
-A torn final line (a crash mid-write) is cut off and counted as dropped. A missing `seq` (a corrupt or lost line, or journal days pruned under a snapshot that was later found invalid) withholds only that line: every valid line after it is still replayed in `seq` order, recovery is reported degraded, and the start-up log names the first missing `seq` and how many are missing. New changes are written at once, and the next snapshot keeps what was replayed. Day files whose `seq` runs backwards (the system clock was set back between days) are put in order and replayed normally.
+A torn final line (a crash mid-write) is cut off and counted as dropped. With a sound base, a missing `seq` (a corrupt or lost line) withholds only that line: every valid line after it is still replayed in `seq` order, recovery is reported degraded, and the start-up log names the first missing `seq` and how many are missing. New changes are written at once, and the next snapshot keeps what was replayed. Day files whose `seq` runs backwards (the system clock was set back between days) are put in order and replayed normally.
 
 Journal size: `storage.maxJournalMb` bounds the whole `journal/` folder, today included. Each day's journal is written in parts of an eighth of the cap (8 MiB at the default 64 MiB, never under 64 KiB); a new part starts once the current one reaches that size. Once the first storage maintenance pass after start-up has read the caps, a write that takes the folder past the cap deletes the oldest parts that the last snapshot fully covers right away, in the background, without waiting for the next retention pass: older days first, then the oldest parts of today.
 
@@ -1198,6 +1215,15 @@ It stays while the folders are held, across restarts: to clear it, stop the core
 
 #### Upgrade and rollback
 
+Revision 2 keeps the v1 snapshot layout and takes the usual one-time backup
+of an existing revision 1 installation before allowing writes. Earlier readers
+can still parse small files of this layout, but cannot load files past their
+string or heap limits. A core that checks revisions opens newer state read-only.
+For rollback, restore a verified compatible copy using the steps below. Keep
+any older `discoveries.json.invalid-*` files with their matching journals and
+recover them on separate copies. Check for later edits before using a recovered
+copy. Never shorten the snapshot to make it fit.
+
 **Before changing a stored format**, raise `SCANNER_STATE_REVISION` in
 [`state-backup.ts`](../../src/core/state-backup.ts). The marker covers the whole state
 root, including station, decoder settings, recording Keeps and every scanner file.
@@ -1317,11 +1343,30 @@ Quarantined files are never retired by age or quota, yet their bytes still count
 
 #### Store cost and recording ownership
 
-Store CPU: a wide sweep no longer saturates the main thread in the discovery store. Sticky association searches a per-source, per-family index ordered by each discovery's cached median centre (recomputed only when its observations change) instead of scanning every discovery; per-job counts by confidence are kept incrementally; change detection uses revision counters instead of whole-record clones and string compares; and the `discoveries.json` snapshot is written by a worker thread from a mirror fed by the journal, with the old main-thread path as the fallback (the same bytes either way).
+Discovery matching searches a per-source, per-family index ordered by cached
+median centre frequency. Per-job counts by confidence update incrementally.
+Revision counters track changes without cloning and comparing whole records.
 
-Measured at 10 000 discoveries and 50 000 observations: 41.5 µs per ingest, 1.1 µs per progress count build and 1.71 ms of main-thread time per steady snapshot; the first snapshot after boot, a mirror reset or a worker restart still runs on the main thread (about 1.2 s at that size). At startup the snapshot is validated and the store restored in slices of 1,024 discoveries or observations with an event-loop turn between them, so other services (the Activity store open among them) keep running during a large load; at 3,840 discoveries and 76,800 observations the longest main-thread block of the load fell from 1.7 s to 0.65 s (the one-piece JSON parse).
+The scanner reads and writes `discoveries.json` in parts. The compact v1 JSON
+object, journal numbers and retention windows stay the same. A file can now
+exceed the runtime's single-string limit of about 537 million characters.
+Each row must fit in 64 MiB of UTF-8. Invalid UTF-8, duplicate top-level keys,
+oversized rows and incomplete files leave history read-only. WaveKit checks
+each row and the end of the file before trusting the saved journal number.
 
-The worker heap limit scales with host memory (256 to 2048 MB); a host under about 6 GB writes very large snapshots on the main thread. A snapshot text above V8's maximum string length (about 512 MiB, roughly 10 000 discoveries with 256 observations each) cannot be built on either path.
+At startup the reader checks an 8 ms deadline between rows and within long
+scans. Restoring the store yields every 1,024 records. The validated rows,
+restored records and indexes still need memory. Large rows can take longer
+than one interval to parse. The first save and worker fallback capture sorted
+row texts on the main thread, which can still pause reception.
+
+The snapshot worker reads the committed file through an open handle, so a
+later rename cannot replace the data it reads. Journal changes and removals
+during reset count against the 16 MiB queue. If it fills, saves continue on
+the main thread until the mirror is rebuilt. The worker heap limit scales
+from 256 to 2,048 MiB with host memory. Both paths need space for a complete
+temporary snapshot alongside the current file. If saves keep failing, the
+uncovered journal can outgrow its size target.
 
 Merges and evictions: when a merge drops a discovery into a survivor, the dropped discovery's folders stay in place and become the survivor's aliases (persisted). Past 64 aliases per discovery only aliases with no folder left on disk are released (the oldest first, warned as a count); an alias that still has a recording or evidence folder is never released. At startup, folders an older core released are re-attached to their survivor from the journal's merge alias listings, then from the observations listing their recordings; nothing moves, and a folder nothing traces stays in place and is never deleted by retention (both counts in one startup log line and in `GET /api/scanner` `folders`).
 

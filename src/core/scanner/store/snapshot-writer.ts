@@ -8,7 +8,7 @@
  *   and acknowledged by the worker in order (`applied`); past `maxQueuedBytes` (default 16 MiB)
  *   nothing more is posted, the mirror goes stale and the next snapshot is written on the main
  *   thread, which resets the mirror. So at most 16 MiB of charged messages, plus
- * - one reset text (the main path's own snapshot text, already built) not yet acknowledged, and
+ * - one pinned snapshot handle while the worker rebuilds the mirror, and
  * - one commit (the persistence chain runs one snapshot at a time).
  *
  * The worker holds the mirror (about one snapshot text of record JSON) plus at most one built
@@ -17,15 +17,22 @@
  * at most once an hour, counted), the worker is restarted once, and after a second failure the
  * main thread writes every snapshot for the life of the process (warned once).
  */
-import { rename, rm } from "node:fs/promises"
+import { open, rm } from "node:fs/promises"
 import { totalmem } from "node:os"
 import { Worker } from "node:worker_threads"
 import { safeErrorFields } from "../../../decoders/safe-error-fields.js"
 import { WaveKitError } from "../../../utils/errors.js"
 import type { Logger } from "../../../utils/logger.js"
-import type { MirrorCounts, SnapshotHead } from "./snapshot-mirror.js"
+import type { MirrorCounts } from "./snapshot-mirror.js"
+import {
+	publishSnapshot,
+	snapshotTemp,
+	headUnits,
+	type SnapshotHead,
+} from "./snapshot-output.js"
 import { isSnapshotWorkerResponse } from "./snapshot-protocol.js"
 import type {
+	ResetRequest,
 	SnapshotFailReason,
 	SnapshotWorkerRequest,
 	SnapshotWorkerResponse,
@@ -45,7 +52,7 @@ export const MAX_SNAPSHOT_COMMIT_TIMEOUT_MS = 600_000
 /**
  * Review m4: the commit timeout scales with the expected text size, `max(base, ceil(bytes /
  * 1 MiB/s) s)`, capped at `max(base, 10 min)`. `bytes` is the larger of the last written text and
- * the last reset text (the main path's snapshot), so a store that grows between commits is judged
+ * the last pinned file, so a store that grows between commits is judged
  * against its recent size; a timeout fails over to the main thread, which then writes that one.
  */
 export function snapshotCommitTimeoutMs(baseMs: number, bytes: number): number {
@@ -71,7 +78,7 @@ export const MAX_SNAPSHOT_WORKER_HEAP_MB = 2048
 /**
  * Old-space limit of the worker (review m2): a quarter of the host memory, clamped to
  * [256 MiB, 2 GiB]. The worker holds the mirror (about one snapshot text of record JSON) plus one
- * capture of references, and during a reset the reset text and its parse besides; an
+ * capture of references, and during a reset one parsed row; an
  * out-of-memory worker exits and fails over to the main thread, so the limit only bounds the
  * worker, never correctness.
  */
@@ -116,7 +123,11 @@ export const defaultSnapshotWorkerFactory: SnapshotWorkerFactory = ({
 	})
 	worker.unref()
 	return {
-		postMessage: message => worker.postMessage(message),
+		postMessage: message =>
+			worker.postMessage(
+				message,
+				message.type === "reset" ? [message.file] : [],
+			),
 		onMessage: listener => worker.on("message", listener),
 		onError: listener => {
 			worker.on("error", listener)
@@ -166,17 +177,13 @@ type Posted =
 	| { kind: "reset"; charged: number }
 
 interface PendingCommit {
+	ownsHistory: () => boolean
 	id: number
 	file: string
 	/** The worker writes only this file; the main thread renames it or removes it. */
 	tmp: string
 	resolve: (r: CommitResult) => void
 	timer: ReturnType<typeof setTimeout>
-}
-
-/** Tmp file the worker writes for commit `id`, off the main thread's `<file>.<pid>.tmp`. */
-export function snapshotWorkerTmp(file: string, id: number): string {
-	return `${file}.${process.pid}.worker-${id}.tmp`
 }
 
 /** Removes a commit's tmp file (never published), then reports the outcome. */
@@ -202,7 +209,10 @@ export class SnapshotWriter {
 	private failures = 0
 	private readonly posted: Posted[] = []
 	private queuedBytes = 0
-	private resetInFlight = false
+	private pending: { deltas: ResetRequest["deltas"]; charged: number } | null =
+		null
+	private pinning = false
+	private resetTimer: ReturnType<typeof setTimeout> | undefined
 	private lines: string[] = []
 	private linesCharge = 0
 	private flushScheduled = false
@@ -217,7 +227,7 @@ export class SnapshotWriter {
 	private lastTextBytes: number | null = null
 	private lastBuildMs: number | null = null
 	private lastWriteMs: number | null = null
-	private lastResetChars = 0
+	private lastResetBytes = 0
 	/** Tmp files of commits whose worker was abandoned while it could still write them. */
 	private readonly abandonedTmps = new Set<string>()
 
@@ -236,7 +246,13 @@ export class SnapshotWriter {
 
 	/** The mirror tracks the store: a snapshot can go to the worker. */
 	live(): boolean {
-		return this.synced && this.port !== null && !this.disabled
+		return (
+			this.synced &&
+			!this.resetTimer &&
+			!this.pending &&
+			this.port !== null &&
+			!this.disabled
+		)
 	}
 
 	status(): SnapshotWorkerStatus {
@@ -245,7 +261,7 @@ export class SnapshotWriter {
 				? "disabled"
 				: this.port === null
 					? "idle"
-					: this.synced
+					: this.live()
 						? "live"
 						: "stale",
 			failures: this.failures,
@@ -262,13 +278,16 @@ export class SnapshotWriter {
 
 	/** The mirror no longer matches (another store attached): the next snapshot resets it. */
 	markStale(): void {
+		this.queuedBytes -= this.pending?.charged ?? 0
+		if (this.pending) this.pending.deltas.length = 0
+		this.pending = null
 		this.synced = false
 		this.dropLines()
 	}
 
 	/** One journal line, in seq order (refused ones included: the mirror tracks the store). */
 	feed(line: string): void {
-		if (!this.live()) return
+		if (!this.synced) return
 		const charge = line.length * 2 + MESSAGE_OVERHEAD_BYTES
 		if (!this.admit(charge)) return
 		this.lines.push(line)
@@ -284,7 +303,7 @@ export class SnapshotWriter {
 
 	/** A store `mirror-removal`, in order with the lines. */
 	remove(removal: { discoveries: string[]; observations: string[] }): void {
-		if (!this.live()) return
+		if (!this.synced) return
 		const discoveries = [...removal.discoveries]
 		const observations = [...removal.observations]
 		let units = 0
@@ -296,24 +315,58 @@ export class SnapshotWriter {
 		this.post({ type: "remove", discoveries, observations, charged }, charged)
 	}
 
-	/**
-	 * Replaces the worker's mirror with `text` (the main path's snapshot at `seq`), posted now, so
-	 * it lands after every line up to `seq` and before any later one. Starts the worker if needed.
-	 */
-	reset(text: string, seq: number): void {
-		if (this.disabled) return
-		this.dropLines()
-		if (!this.ensurePort()) return
-		if (this.resetInFlight) {
-			this.synced = false // the previous reset is still queued; try again next snapshot
+	/** Start buffering at capture. Only this generation may transfer a file after publication.
+	 * Until the acknowledgement, normal requests stay on the main path. */
+	beginReset(
+		seq: number,
+		counts: MirrorCounts,
+	): ((file: string | null, bytes: number) => Promise<void>) | undefined {
+		this.markStale()
+		if (this.disabled || this.pinning || this.resetTimer || !this.ensurePort())
 			return
-		}
-		const charged = text.length * 2 + MESSAGE_OVERHEAD_BYTES
-		this.lastResetChars = text.length
-		this.resetInFlight = true
-		this.posted.push({ kind: "reset", charged })
-		if (!this.send({ type: "reset", text, seq, charged })) return
+		const pending = (this.pending = { deltas: [], charged: 0 })
 		this.synced = true
+		return async (file, bytes) => {
+			if (pending !== this.pending) return
+			if (file === null) return this.markStale()
+			// A stalled optional pin must not hold up the journal or shutdown. Only one
+			// open may be outstanding, even if the filesystem never completes it.
+			this.pinning = true
+			const opening = open(file, "r")
+				.catch(() => null)
+				.finally(() => {
+					this.pinning = false
+				})
+			const deadline = Promise.withResolvers<null>()
+			const timer = setTimeout(() => deadline.resolve(null), 5000)
+			const handle = await Promise.race([opening, deadline.promise])
+			clearTimeout(timer)
+			if (!handle) {
+				if (pending === this.pending) this.markStale()
+				void opening.then(late => late?.close()).catch(() => undefined)
+				return
+			}
+			if (pending === this.pending) {
+				this.flush()
+				this.pending = null
+				this.lastResetBytes = bytes
+				this.resetTimer = setTimeout(
+					() =>
+						this.fail(
+							new WaveKitError(
+								"Snapshot reset timed out",
+								"SCANNER_SNAPSHOT_WORKER",
+							),
+						),
+					snapshotCommitTimeoutMs(DEFAULT_SNAPSHOT_COMMIT_TIMEOUT_MS, bytes),
+				)
+				this.resetTimer.unref()
+				this.posted.push({ kind: "reset", charged: pending.charged })
+				if (this.send({ type: "reset", file: handle, seq, counts, ...pending }))
+					return
+			}
+			await handle.close().catch(() => undefined)
+		}
 	}
 
 	/**
@@ -322,15 +375,7 @@ export class SnapshotWriter {
 	 */
 	request(head: SnapshotHead, counts: MirrorCounts): number | null {
 		if (!this.live()) return null
-		const charged =
-			(head.savedAt.length +
-				(head.corrections?.length ?? 0) +
-				head.recordingOperations.length +
-				(head.aliases?.length ?? 0) +
-				(head.heldRecordings?.length ?? 0) +
-				(head.heldOverflow?.length ?? 0)) *
-				2 +
-			MESSAGE_OVERHEAD_BYTES
+		const charged = headUnits(head) * 2 + MESSAGE_OVERHEAD_BYTES
 		if (!this.admit(charged)) return null
 		this.flush()
 		const id = this.nextId++
@@ -351,7 +396,7 @@ export class SnapshotWriter {
 	commitTimeout(): number {
 		return snapshotCommitTimeoutMs(
 			this.commitTimeoutMs,
-			Math.max(this.lastTextBytes ?? 0, this.lastResetChars),
+			Math.max(this.lastTextBytes ?? 0, this.lastResetBytes),
 		)
 	}
 
@@ -360,11 +405,16 @@ export class SnapshotWriter {
 	 * and fsyncs its own tmp file; this thread renames it over `file` only when the worker answers
 	 * this live commit, and removes it on every other outcome.
 	 */
-	commitTo(id: number, file: string): Promise<CommitResult> {
+	commitTo(
+		id: number,
+		file: string,
+		ownsHistory: () => boolean,
+	): Promise<CommitResult> {
 		const port = this.port
 		if (port === null || this.disabled || this.commit !== null)
 			return Promise.resolve({ ok: false, reason: "worker-failed" })
-		const tmp = snapshotWorkerTmp(file, id)
+		if (!ownsHistory()) return Promise.resolve({ ok: false, reason: "io" })
+		const tmp = snapshotTemp(file, id)
 		return new Promise<CommitResult>(resolve => {
 			const timer = setTimeout(() => {
 				this.fail(
@@ -375,7 +425,7 @@ export class SnapshotWriter {
 				)
 			}, this.commitTimeout())
 			timer.unref()
-			this.commit = { id, file, tmp, resolve, timer }
+			this.commit = { id, file, tmp, resolve, timer, ownsHistory }
 			this.send({ type: "commit", id, tmp })
 		})
 	}
@@ -405,8 +455,8 @@ export class SnapshotWriter {
 
 	async close(): Promise<void> {
 		this.disabled = true
-		this.synced = false
-		this.dropLines()
+		this.markStale()
+		clearTimeout(this.resetTimer)
 		const port = this.port
 		this.port = null
 		this.settleCommit({ ok: false, reason: "worker-failed" })
@@ -432,8 +482,7 @@ export class SnapshotWriter {
 			return true
 		// The worker fell behind: stop posting rather than grow; the next snapshot resets it.
 		this.overflows += 1
-		this.synced = false
-		this.dropLines()
+		this.markStale()
 		return false
 	}
 
@@ -447,13 +496,21 @@ export class SnapshotWriter {
 		const lines = this.lines
 		const charged = this.linesCharge
 		this.dropLines()
-		if (!this.live()) return
+		if (!this.synced) return
 		this.post({ type: "lines", lines, charged }, charged)
 	}
 
 	private post(message: SnapshotWorkerRequest, charged: number): boolean {
-		this.posted.push({ kind: "charged", charged })
 		this.queuedBytes += charged
+		if (
+			this.pending &&
+			(message.type === "lines" || message.type === "remove")
+		) {
+			this.pending.deltas.push(message)
+			this.pending.charged += charged
+			return true
+		}
+		this.posted.push({ kind: "charged", charged })
 		return this.send(message)
 	}
 
@@ -523,8 +580,12 @@ export class SnapshotWriter {
 				)
 				return
 			}
-			if (head.kind === "reset") this.resetInFlight = false
-			else this.queuedBytes -= head.charged
+			this.queuedBytes -= head.charged
+			if (head.kind === "reset") {
+				clearTimeout(this.resetTimer)
+				this.resetTimer = undefined
+			}
+			if (m.broken) this.markStale()
 			return
 		}
 		const commit = this.commit
@@ -552,7 +613,7 @@ export class SnapshotWriter {
 				buildMs: m.buildMs,
 				writeMs: m.writeMs,
 			}
-			void rename(commit.tmp, commit.file).then(
+			void publishSnapshot(commit.tmp, commit.file, commit.ownsHistory).then(
 				() => commit.resolve(written),
 				() => discard(commit, { ok: false, reason: "io" }),
 			)
@@ -576,7 +637,9 @@ export class SnapshotWriter {
 		const port = this.port
 		this.port = null
 		this.synced = false
-		this.resetInFlight = false
+		this.pending = null
+		clearTimeout(this.resetTimer)
+		this.resetTimer = undefined
 		this.posted.length = 0
 		this.queuedBytes = 0
 		this.dropLines()

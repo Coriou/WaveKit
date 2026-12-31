@@ -721,7 +721,10 @@ describe("ScannerPersistence.snapshotCadence", () => {
 		try {
 			h.ingest(100)
 			await h.p.writeSnapshotOf(h.store) // the first resets the mirror on the main thread
-			expect(h.p.snapshotCadence().onWorker).toBe(true)
+			await vi.waitFor(
+				() => expect(h.p.snapshotCadence().onWorker).toBe(true),
+				{ timeout: 5000 },
+			)
 			expect(h.p.mainSnapshotBuild().count).toBe(1)
 			for (let round = 0; round < 5; round++) {
 				h.ingest(120) // 12 min of activity between snapshots
@@ -744,7 +747,7 @@ describe("ScannerPersistence.snapshotCadence", () => {
 		}
 	})
 
-	it("times every main-thread build, the store clone included, on the injected build clock", async () => {
+	it("times every main-thread build, the row capture included, on the injected build clock", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "wavekit-snapcadence-"))
 		dirs.push(dir)
 		const buildTime = { t: 0 }
@@ -763,9 +766,10 @@ describe("ScannerPersistence.snapshotCadence", () => {
 		await p.load()
 		expect(p.mainSnapshotBuild()).toEqual({ count: 0, ms: 0 })
 		const snapshot = store.snapshot.bind(store)
-		vi.spyOn(store, "snapshot").mockImplementation(() => {
-			buildTime.t += 2_700 // the clone of a large store
-			return snapshot()
+		const capture = store.captureSnapshot.bind(store)
+		vi.spyOn(store, "captureSnapshot").mockImplementation((seq, now) => {
+			buildTime.t += 2_700 // the capture of a large store
+			return capture(seq, now)
 		})
 		await p.writeSnapshotOf(store)
 		expect(p.mainSnapshotBuild()).toEqual({ count: 1, ms: 2_700 })
@@ -828,10 +832,10 @@ describe("ScannerPersistence main-thread rest at the fallback", () => {
 			void p.append(e).catch(() => undefined)
 		})
 		store.ingest(makeObs({ id: "o1", centreHz: 446_000_000, startedAt: T0 }))
-		const snapshot = store.snapshot.bind(store)
-		vi.spyOn(store, "snapshot").mockImplementation(() => {
+		const capture = store.captureSnapshot.bind(store)
+		vi.spyOn(store, "captureSnapshot").mockImplementation((seq, now) => {
 			buildTime.t += BUILD_MS
-			return snapshot()
+			return capture(seq, now)
 		})
 		return { p, store, buildTime, dir }
 	}
@@ -874,6 +878,7 @@ describe("ScannerPersistence main-thread rest at the fallback", () => {
 						)
 						return
 					}
+					if (m.type === "reset") void m.file.close().catch(() => undefined)
 					const charged = m.charged
 					setImmediate(() => listener?.({ type: "applied", charged }))
 				},

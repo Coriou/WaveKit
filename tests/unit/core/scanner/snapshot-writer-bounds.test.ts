@@ -3,13 +3,13 @@
  * [256 MiB, 2 GiB]; the commit timeout scales with the text size at 1 MiB/s within
  * [base, max(base, 10 min)].
  */
+import { snapshotTemp } from "../../../../src/core/scanner/store/snapshot-output.js"
 import { describe, expect, it } from "vitest"
 import {
 	DEFAULT_SNAPSHOT_COMMIT_TIMEOUT_MS,
 	defaultSnapshotWorkerHeapMb,
 	MAX_SNAPSHOT_COMMIT_TIMEOUT_MS,
 	snapshotCommitTimeoutMs,
-	snapshotWorkerTmp,
 } from "../../../../src/core/scanner/store/snapshot-writer.js"
 
 const MiB = 1024 * 1024
@@ -54,10 +54,10 @@ describe("snapshot commit timeout (review m4)", () => {
 })
 
 describe("worker tmp name (review m3)", () => {
-	it("is per commit and off the main thread's <file>.<pid>.tmp", () => {
-		const a = snapshotWorkerTmp("/x/discoveries.json", 3)
-		expect(a).toBe(`/x/discoveries.json.${process.pid}.worker-3.tmp`)
-		expect(a).not.toBe(`/x/discoveries.json.${process.pid}.tmp`)
-		expect(snapshotWorkerTmp("/x/discoveries.json", 4)).not.toBe(a)
+	it("reuses the process and worker request names across restarts", () => {
+		const file = "/x/discoveries.json"
+		expect(snapshotTemp(file)).toBe(`${file}.${process.pid}.tmp`)
+		expect(snapshotTemp(file, 1)).toBe(`${file}.${process.pid}.worker-1.tmp`)
+		expect(snapshotTemp(file, 2)).not.toBe(snapshotTemp(file, 1))
 	})
 })

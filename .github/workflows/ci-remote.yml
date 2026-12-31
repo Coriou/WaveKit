@@ -24,7 +24,7 @@ jobs:
       VERDICT_JOB: static
       VERDICT_STEPS_S: "1260"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Start verdict
         run: &start |
           date +%s > "$RUNNER_TEMP/verdict-start"
@@ -51,10 +51,10 @@ jobs:
           exit 0
           EOF
           chmod +x "$RUNNER_TEMP/step.sh"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Install Python packages
@@ -74,7 +74,7 @@ jobs:
       - name: Write verdict
         if: always()
         run: node scripts/remote-check-job.mjs verdict pip corepack install lint typecheck build workspace-tests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: verdict-static
@@ -97,14 +97,14 @@ jobs:
       VERDICT_STEPS_S: "600"
       VERDICT_END_S: "1260"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Start verdict
         run: *start
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       # Fixture composer tests (tests/unit/fixtures) run compose.py.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Install Python packages
@@ -118,7 +118,7 @@ jobs:
       - name: Root tests and verdict
         if: always()
         run: node scripts/remote-check-job.mjs root ${{ matrix.shard }} pip corepack install build-shared
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: verdict-root-${{ matrix.shard }}
@@ -142,10 +142,10 @@ jobs:
       VERDICT_STEPS_S: "1560"
       RECORDER_TESTS: tests/unit/core/scanner/wideband-analog-record
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Start verdict
         run: *start
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       - name: Enable Corepack
@@ -207,7 +207,7 @@ jobs:
       - name: Write recorder verdict
         if: always() && matrix.suite == 'recorder'
         run: node scripts/remote-check-job.mjs verdict corepack install build-shared rust kernels kernels-js
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: verdict-${{ matrix.suite }}

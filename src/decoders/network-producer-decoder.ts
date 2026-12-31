@@ -16,7 +16,7 @@
 import { DecoderObservability } from "./decoder-observability.js"
 import { signalDecoder } from "./process-tools.js"
 import { EventEmitter } from "node:events"
-import { childAccessEnvironment } from "../access/runtime-hygiene.js"
+import { decoderOptions } from "./decoder-process.js"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createConnection, type Socket } from "node:net"
 import { createSocket, type Socket as UdpSocket } from "node:dgram"
@@ -196,7 +196,7 @@ export abstract class NetworkProducerDecoder
 
 		try {
 			this.process = spawn(command, args, {
-				env: childAccessEnvironment(process.env),
+				...decoderOptions(),
 				stdio: ["pipe", "pipe", "pipe"],
 				detached: process.platform !== "win32",
 			})

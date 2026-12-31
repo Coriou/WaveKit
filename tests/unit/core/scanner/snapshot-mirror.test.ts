@@ -25,10 +25,11 @@ import type {
 } from "../../../../src/core/scanner/store/discovery-store.js"
 import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
 import { PreparedRecordingOperationsSchema } from "../../../../src/core/scanner/store/recording-operation.js"
+import { SnapshotMirror } from "../../../../src/core/scanner/store/snapshot-mirror.js"
 import {
-	SnapshotMirror,
 	snapshotHeadOf,
-} from "../../../../src/core/scanner/store/snapshot-mirror.js"
+	snapshotChunks,
+} from "../../../../src/core/scanner/store/snapshot-output.js"
 import { createLogger } from "../../../../src/utils/logger.js"
 import {
 	applySeededOps,
@@ -149,10 +150,9 @@ function mirrorText(
 	lastSeq: number,
 	savedAtMs: number,
 ): string {
-	const prepared = PreparedRecordingOperationsSchema.parse(
-		s.recordingOperations ?? [],
-	)
-	return mirror.build(snapshotHeadOf(s, prepared, lastSeq, savedAtMs))
+	return [
+		...snapshotChunks(mirror.capture(snapshotHeadOf(s, lastSeq, savedAtMs))),
+	].join("")
 }
 
 async function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -213,15 +213,15 @@ describe("snapshot mirror goldens (WG11 req 3.5)", () => {
 describe("snapshot mirror property (WG11 req 3.5)", () => {
 	// Feature: web-gaps-11, Property 8: worker snapshot text equals today's snapshot text
 	// Validates: Requirements 3.5, 3.6
-	it("matches JSON.stringify of today's snapshot after any op sequence, with resets mid-way", () => {
-		fc.assert(
-			fc.property(
+	it("matches JSON.stringify of today's snapshot after any op sequence, with resets mid-way", async () => {
+		await fc.assert(
+			fc.asyncProperty(
 				fc.integer({ min: 1, max: 2 ** 31 - 1 }),
 				fc.integer({ min: 0, max: 50 }),
 				fc.integer({ min: 0, max: 50 }),
 				fc.boolean(),
 				fc.integer({ min: 0, max: 10_000_000 }),
-				(seed, first, second, dense, savedOffset) => {
+				async (seed, first, second, dense, savedOffset) => {
 					const run = seededStore(dense ? 40 : 15)
 					const rand = mulberry32(seed)
 					const opts = dense ? { channels: 2, ingestShare: 0.9 } : {}
@@ -232,7 +232,11 @@ describe("snapshot mirror property (WG11 req 3.5)", () => {
 					// Reset from the main path's own text, then keep feeding.
 					const midText = frozenText(run.store.snapshot(), mid, OPS_T0)
 					const reset = new SnapshotMirror()
-					reset.resetFromText(midText, mid)
+					await reset.resetFromFile(
+						[Buffer.from(midText)],
+						mid,
+						run.store.recordCounts(),
+					)
 					expect(mirrorText(reset, run.store.snapshot(), mid, OPS_T0)).toBe(
 						midText,
 					)
@@ -320,19 +324,19 @@ describe("snapshot mirror seq gaps (WG11 review)", () => {
 		expect(mirror.broken()).toBe("seq gap")
 	})
 
-	it("accepts the line right after a reset's seq and refuses one past it", () => {
+	it("accepts the line right after a reset's seq and refuses one past it", async () => {
 		const run = seededStore()
 		applySeededOps(run, mulberry32(14), 20)
 		const s = run.store.snapshot()
 		const text = frozenText(s, 7, SAVED_AT)
 		const next = run.entries[0]!
 		const ok = new SnapshotMirror()
-		ok.resetFromText(text, 7)
+		await ok.resetFromFile([Buffer.from(text)], 7, run.store.recordCounts())
 		ok.applyLine(lineOf(8, next))
 		expect(ok.broken()).toBeNull()
 		expect(ok.lastSeq()).toBe(8)
 		const gap = new SnapshotMirror()
-		gap.resetFromText(text, 7)
+		await gap.resetFromFile([Buffer.from(text)], 7, run.store.recordCounts())
 		gap.applyLine(lineOf(9, next))
 		expect(gap.broken()).toBe("seq gap")
 	})

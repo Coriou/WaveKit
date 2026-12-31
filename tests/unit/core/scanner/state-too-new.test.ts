@@ -135,6 +135,21 @@ describe("scanner state compatibility", () => {
 		}
 	})
 
+	it("checks the parsed version of short files even when a current version comes first", async () => {
+		const dir = makeTmpDir("scanner-version-")
+		const path = join(dir, "jobs.json")
+		const text = '{"version":1,"jobs":[],"version":2}'
+		await writeFile(path, text)
+		expect(await startupStateIssue(dir)).toBe("state-too-new")
+		const { service } = serviceHarness({ dir })
+		await service.start()
+		try {
+			expect(service.status().stateIssue).toBe("state-too-new")
+		} finally {
+			await service.stop()
+		}
+		expect(await readFile(path, "utf8")).toBe(text)
+	})
 	it("leaves fresh, current, older and malformed formats on the ordinary path", async () => {
 		const root = makeTmpDir("wk-format-")
 		expect(await startupStateIssue(root)).toBeUndefined()

@@ -5,18 +5,18 @@
  * events. It applies each payload with the semantics of `DiscoveryStore.replay` (applyMutation):
  * discoveries replace by id, observations unlink their previous copy and are inserted in
  * canonical order with the per-discovery window trimmed, `removedObservations` unlink, `deleted`
- * removes the discovery with its observations. `build` assembles the text today's
+ * removes the discovery with its observations. `capture` supplies the records for the text
  * `writeSnapshot` produces with `JSON.stringify` for the same state: same top-level key order,
- * discoveries sorted by id, observations by `compareObs`, the small parts (corrections, prepared
+ * discoveries sorted by id, observations by `compareObs`, the other parts (corrections, prepared
  * recording operations, aliases) passed in as the JSON the main thread stringified.
  *
  * Pure (no IO, no worker API): the worker entry and the in-process tests both use it.
  */
-import type { StoreSnapshot } from "./discovery-store.js"
+import { readSnapshotParts } from "./snapshot-reader.js"
+import type { CapturedSnapshot, SnapshotHead } from "./snapshot-output.js"
 
 /** `DiscoveryStore` OBSERVATIONS_PER_DISCOVERY (not exported there); a drift shows as a count mismatch. */
 export const MIRROR_OBSERVATIONS_PER_DISCOVERY = 256
-const FILE_VERSION = 1
 
 interface MirrorObservation {
 	id: string
@@ -25,59 +25,9 @@ interface MirrorObservation {
 	text: string
 }
 
-/** The snapshot fields the main thread computes (cheap, small): JSON texts, absent ones omitted. */
-export interface SnapshotHead {
-	lastSeq: number
-	/** ISO timestamp, as `new Date(now).toISOString()`. */
-	savedAt: string
-	/** `JSON.stringify(snapshot.corrections)`; undefined when the field would be omitted. */
-	corrections: string | undefined
-	/** `JSON.stringify(prepared recording operations)` after schema validation. */
-	recordingOperations: string
-	/** `JSON.stringify(aliases)` when there is at least one entry; null otherwise (field omitted). */
-	aliases: string | null
-	/** `JSON.stringify(heldRecordings)` when there is at least one entry; absent otherwise. */
-	heldRecordings?: string
-	/** `JSON.stringify(heldOverflow)` when there are overflow marks; absent otherwise. */
-	heldOverflow?: string
-}
-
 export interface MirrorCounts {
 	discoveries: number
 	observations: number
-}
-
-/** Small parts of a store snapshot, the shape `snapshotHeadOf` reads. */
-export type SnapshotParts = Pick<
-	StoreSnapshot,
-	| "corrections"
-	| "recordingOperations"
-	| "aliases"
-	| "heldRecordings"
-	| "heldOverflow"
->
-
-/** The head for `parts` exactly as `writeSnapshot` stringifies them; `recordingOperations` already validated. */
-export function snapshotHeadOf(
-	parts: SnapshotParts,
-	recordingOperations: unknown,
-	lastSeq: number,
-	savedAtMs: number,
-): SnapshotHead {
-	const aliases = parts.aliases
-	return {
-		lastSeq,
-		savedAt: new Date(savedAtMs).toISOString(),
-		corrections: JSON.stringify(parts.corrections) as string | undefined,
-		recordingOperations: JSON.stringify(recordingOperations),
-		aliases: aliases && aliases.length > 0 ? JSON.stringify(aliases) : null,
-		...(parts.heldRecordings && parts.heldRecordings.length > 0
-			? { heldRecordings: JSON.stringify(parts.heldRecordings) }
-			: {}),
-		...(parts.heldOverflow
-			? { heldOverflow: JSON.stringify(parts.heldOverflow) }
-			: {}),
-	}
 }
 
 const compareText = (a: string, b: string): number =>
@@ -174,14 +124,6 @@ export class SnapshotMirror {
 		}
 	}
 
-	/** Bytes of record text held (UTF-16 units), the bulk of the mirror's heap. */
-	textUnits(): number {
-		let n = 0
-		for (const t of this.discoveries.values()) n += t.length
-		for (const o of this.observations.values()) n += o.text.length
-		return n
-	}
-
 	/** One journal line (`{"seq":…,"at":…,"op":…,"payload":…}\n`). Malformed, out of order or past a seq gap: broken. */
 	applyLine(line: string): void {
 		if (this.brokenReason !== null) return
@@ -250,36 +192,37 @@ export class SnapshotMirror {
 		for (const id of ds) this.removeDiscovery(id)
 	}
 
-	/** Replaces the whole state with a snapshot file text (the main path's own output) at `seq`. */
-	resetFromText(text: string, seq: number): void {
-		let raw: unknown
+	/** The pinned file is already sorted. Keep its exact row texts, including field order. */
+	async resetFromFile(
+		chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+		seq: number,
+		expected: MirrorCounts,
+	): Promise<void> {
+		this.clear()
 		try {
-			raw = JSON.parse(text)
+			const { data } = await readSnapshotParts(chunks, {
+				sink: (key, value, text) => {
+					if (key === "discoveries")
+						this.discoveries.set((value as { id: string }).id, text)
+					else {
+						const { id, discoveryId, startedAt } = value as MirrorObservation
+						this.put({ id, discoveryId, startedAt, text })
+					}
+				},
+			})
+			if (
+				data.lastSeq === seq &&
+				this.discoveries.size === expected.discoveries &&
+				this.observations.size === expected.observations
+			) {
+				this.seq = seq
+				return
+			}
 		} catch {
-			raw = null
+			// A partial reset must never be used for a later capture.
 		}
 		this.clear()
-		if (!isRecord(raw) || !Number.isSafeInteger(seq) || seq < 0) {
-			this.brokenReason = "malformed reset"
-			return
-		}
-		this.seq = seq
-		const m = parsePayload({
-			discoveries: raw.discoveries,
-			observations: raw.observations,
-			deleted: [],
-		})
-		if (m === null) {
-			this.brokenReason = "malformed reset"
-			return
-		}
-		for (const d of m.discoveries) this.discoveries.set(d.id, d.text)
-		// A snapshot is already canonical and trimmed: append in its order.
-		for (const o of m.observations) {
-			const previous = this.observations.get(o.id)
-			if (previous !== undefined) this.unlink(previous)
-			this.put(o)
-		}
+		this.markBroken("invalid reset")
 	}
 
 	/** Stops applying input; the next snapshot request fails to the main path. */
@@ -293,11 +236,6 @@ export class SnapshotMirror {
 		this.byDiscovery.clear()
 		this.seq = 0
 		this.brokenReason = null
-	}
-
-	/** The snapshot file text for the mirrored records and `head`, byte-identical to `writeSnapshot`'s. */
-	build(head: SnapshotHead): string {
-		return [...snapshotChunks(this.capture(head))].join("")
 	}
 
 	/**
@@ -351,45 +289,4 @@ export class SnapshotMirror {
 			this.observations.delete(o.id)
 		this.byDiscovery.delete(id)
 	}
-}
-
-/** A snapshot state captured by `SnapshotMirror.capture`. */
-export interface CapturedSnapshot {
-	head: SnapshotHead
-	discoveries: readonly string[]
-	observations: readonly string[]
-}
-
-/**
- * The snapshot file text of `c` in pieces of at most `perChunk` records (their concatenation is
- * the `JSON.stringify` text), so the writer never holds a second full copy.
- */
-export function* snapshotChunks(
-	c: CapturedSnapshot,
-	perChunk = 512,
-): Generator<string> {
-	const h = c.head
-	yield `{"version":${FILE_VERSION},"lastSeq":${JSON.stringify(h.lastSeq)},` +
-		`"savedAt":${JSON.stringify(h.savedAt)},"discoveries":[`
-	yield* joined(c.discoveries, perChunk)
-	yield `],"observations":[`
-	yield* joined(c.observations, perChunk)
-	yield "]" +
-		(h.corrections === undefined ? "" : `,"corrections":${h.corrections}`) +
-		`,"recordingOperations":${h.recordingOperations}` +
-		(h.aliases === null ? "" : `,"aliases":${h.aliases}`) +
-		(h.heldRecordings === undefined
-			? ""
-			: `,"heldRecordings":${h.heldRecordings}`) +
-		(h.heldOverflow === undefined ? "" : `,"heldOverflow":${h.heldOverflow}`) +
-		"}"
-}
-
-function* joined(
-	texts: readonly string[],
-	perChunk: number,
-): Generator<string> {
-	const step = Math.max(1, Math.floor(perChunk))
-	for (let i = 0; i < texts.length; i += step)
-		yield (i === 0 ? "" : ",") + texts.slice(i, i + step).join(",")
 }

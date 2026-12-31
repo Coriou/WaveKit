@@ -16,6 +16,11 @@ import type { DecoderReach } from "./enablement/contract.js"
  */
 
 import { signalDecoder } from "./process-tools.js"
+import {
+	containerDecoder,
+	decoderOptions,
+	DecoderFiles,
+} from "./decoder-process.js"
 import { csdrChildEnv } from "./csdr-buffers.js"
 import { EventEmitter } from "node:events"
 import { spawn, type ChildProcess } from "node:child_process"
@@ -90,6 +95,8 @@ export abstract class BaseDecoder extends EventEmitter implements Decoder {
 	}
 
 	protected process: ChildProcess | null = null
+	/** Only set while constructing argv for a container spawn. */
+	protected childFiles: DecoderFiles | undefined
 	protected inputStream: Readable | null = null
 	/**
 	 * A channel socket the next spawn takes as stdin (direct channel input). Node never reads it: no `data`
@@ -195,28 +202,41 @@ export abstract class BaseDecoder extends EventEmitter implements Decoder {
 		}
 
 		const command = this.getCommand()
-		const args = this.getArgs()
-
-		// argv carries option text: count only (WG7 HW fix).
-		this.logger.info(
-			{ command, argCount: args.length },
-			"Starting decoder process",
-		)
-
 		const direct = this.takeDirectInput(command)
-
-		// The new child's counters start at 0; lines of the old one count nothing.
 		const counterGeneration = this.counters.restart()
+		this.childFiles = containerDecoder() ? new DecoderFiles() : undefined
 		try {
+			const args = this.getArgs()
+			this.logger.info(
+				{ command, argCount: args.length },
+				"Starting decoder process",
+			)
+			const env = csdrChildEnv()
+			if (this.childFiles?.recordingNeedsRoot) {
+				this.logger.warn(
+					"Decoder account cannot create native recordings, running this DSD-FME pipeline as root",
+				)
+			}
 			this.process = spawn(command, args, {
-				env: csdrChildEnv(),
-				stdio: [direct ?? "pipe", "pipe", "pipe"],
+				...(this.childFiles?.recordingNeedsRoot
+					? { env }
+					: decoderOptions(env)),
+				...(this.childFiles?.cwd && { cwd: this.childFiles.cwd }),
+				stdio: [
+					direct ?? "pipe",
+					"pipe",
+					"pipe",
+					...(this.childFiles?.fds ?? []),
+				],
 				detached: process.platform !== "win32",
 			})
 		} catch (err) {
 			direct?.destroy()
 			const error = err instanceof Error ? err : new Error(String(err))
 			throw new DecoderSpawnError(this.id, command, error)
+		} finally {
+			this.childFiles?.close()
+			this.childFiles = undefined
 		}
 		// The child has its own descriptor now (or none: a failed spawn reports `error` next). Node's copy closes
 		// here, so the child is the socket's only reader and its exit gives the channelizer a failed write.

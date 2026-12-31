@@ -1,11 +1,15 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # =============================================================================
 # wavekit-sdr-host Dockerfile
 # Multi-stage build for RTL-SDR dongle hosting with rtlmux fanout
 # Platforms: linux/amd64, linux/arm64
 # =============================================================================
 
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+
 # Stage: rtlmux-build
-FROM debian:bookworm-slim AS rtlmux-build
+FROM ${DEBIAN_IMAGE} AS rtlmux-build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git ca-certificates libevent-dev gengetopt \
@@ -29,9 +33,10 @@ RUN git clone https://gitlab.com/slepp/rtlmux.git && \
     cp rtlmux /usr/local/bin/
 
 # Stage: rtlsdr-build
-FROM debian:bookworm-slim AS rtlsdr-build
+FROM ${DEBIAN_IMAGE} AS rtlsdr-build
 
-ARG RTLSDR_VERSION=v2.0.2
+# osmocom/rtl-sdr v2.0.2
+ARG RTLSDR_REF=619ac3186ea0ffc092615e1f59f7397e5e6f668c
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake git pkg-config libusb-1.0-0-dev ca-certificates \
@@ -39,8 +44,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-RUN git clone --depth 1 --branch ${RTLSDR_VERSION} https://github.com/osmocom/rtl-sdr.git && \
+RUN git clone --no-checkout https://github.com/osmocom/rtl-sdr.git && \
     cd rtl-sdr && \
+    git checkout --detach "${RTLSDR_REF}" && \
     mkdir build && cd build && \
     cmake -DCMAKE_BUILD_TYPE=Release \
       -DDETACH_KERNEL_DRIVER=ON \
@@ -52,7 +58,7 @@ RUN git clone --depth 1 --branch ${RTLSDR_VERSION} https://github.com/osmocom/rt
 
 # TypeScript and production dependencies are JavaScript-only. Build them on the
 # build machine rather than emulating Node for ARM64 cross-builds.
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS node-build
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS node-build
 
 # Install pnpm v10
 RUN corepack enable && corepack prepare pnpm@10.28.0 --activate
@@ -77,10 +83,10 @@ RUN pnpm install --frozen-lockfile --prod=false --config.enable-global-virtual-s
     CI=true pnpm prune --prod --config.enable-global-virtual-store=false
 
 # Supply the target architecture's Node binary, not the build machine's binary.
-FROM node:24-bookworm-slim AS node-runtime
+FROM ${NODE_IMAGE} AS node-runtime
 
 # Stage: runtime
-FROM debian:bookworm-slim AS runtime
+FROM ${DEBIAN_IMAGE} AS runtime
 
 LABEL maintainer="WaveKit Contributors"
 LABEL description="RTL-SDR dongle host with rtlmux fanout and status API"
@@ -97,17 +103,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install s6-overlay (same version as main WaveKit)
-ARG S6_OVERLAY_VERSION=3.1.6.2
+# The shared installer checks the publisher's hashes for the target platform.
 ARG TARGETARCH
-
-RUN case "${TARGETARCH}" in \
-      "amd64") S6_ARCH="x86_64" ;; \
-      "arm64") S6_ARCH="aarch64" ;; \
-      *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
-    esac && \
-    curl -fsSL https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz | tar -xJ -C / && \
-    curl -fsSL https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${S6_ARCH}.tar.xz | tar -xJ -C /
+RUN --mount=type=bind,source=docker/scripts/install-s6.sh,target=/tmp/install-s6.sh \
+    sh /tmp/install-s6.sh "${TARGETARCH}"
 
 # Prepare s6-overlay directories
 RUN mkdir -p /run/service && chmod 755 /run/service

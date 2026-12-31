@@ -20,6 +20,7 @@
  * before it is made. Copied files, the receipt and every backup directory are flushed to disk
  * (fsync) before the rename into place, and the backups directory after it.
  */
+import { SCANNER_STATE_FILE_VERSION } from "./state-versions.js"
 import { createHash } from "node:crypto"
 import { constants, createReadStream, type BigIntStatsFs } from "node:fs"
 import {
@@ -47,6 +48,7 @@ import type { Logger } from "../utils/logger.js"
 import { processUid } from "./iq-capture/fs-guard.js"
 import { isSweepable } from "./iq-capture/sweep.js"
 import { IQ_CAPTURE_DIR } from "./scanner/iq-capture-contract.js"
+import { SNAPSHOT_TEMP_NAME } from "./scanner/store/snapshot-output.js"
 import { writeChunksSynced } from "./scanner/store/atomic-write.js"
 import { HELD_JOURNAL_FORMAT } from "./scanner/store/held-recordings.js"
 import { QUARANTINE_ROOT_DIR } from "./scanner/store/noise-quarantine.js"
@@ -69,14 +71,14 @@ export const BACKUPS_DIR = ".backups"
 export const BACKUP_RECEIPT_FILE = "backup.json"
 /**
  * Scanner state file version (`version` in discoveries.json, jobs.json, settings.json; the
- * persistence's FILE_VERSION). Kept here as a constant: bump both together.
+ * persistence's FILE_VERSION). The reader and both writers share this value.
  */
-export const SCANNER_STATE_FILE_VERSION = 1
+export { SCANNER_STATE_FILE_VERSION } from "./state-versions.js"
 /**
  * Bump before changing ANY stored format under the state root, including non-scanner
  * stores. See tests/unit/repo/state-formats.test.ts and docs/engineering/scanner-rules.md.
  */
-export const SCANNER_STATE_REVISION = 1
+export const SCANNER_STATE_REVISION = 2
 
 /**
  * Free space the backup must leave on the volume: 2 GiB = 2048 MiB x 1,048,576 B, the scanner's
@@ -431,6 +433,7 @@ async function planTree(opts: PreMigrationBackupOptions): Promise<Plan> {
 			if (
 				rel === "" &&
 				(NOT_BACKED_UP.has(e.name) ||
+					(e.isFile() && SNAPSHOT_TEMP_NAME.test(e.name)) ||
 					/^state-format\.json\.\d+\.tmp$/.test(e.name))
 			)
 				continue

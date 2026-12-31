@@ -10,6 +10,7 @@ import {
 	mkdtemp,
 	readdir,
 	readFile,
+	rename,
 	rm,
 	writeFile,
 } from "node:fs/promises"
@@ -28,7 +29,8 @@ import type {
 import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
 import type { SnapshotWorkerOptions } from "../../../../src/core/scanner/store/persistence.js"
 import { PreparedRecordingOperationsSchema } from "../../../../src/core/scanner/store/recording-operation.js"
-import type { SnapshotParts } from "../../../../src/core/scanner/store/snapshot-mirror.js"
+import * as output from "../../../../src/core/scanner/store/snapshot-output.js"
+import type { SnapshotParts } from "../../../../src/core/scanner/store/snapshot-output.js"
 import type { SnapshotWorkerPort } from "../../../../src/core/scanner/store/snapshot-writer.js"
 import {
 	defaultSnapshotWorkerFactory,
@@ -37,8 +39,14 @@ import {
 import type { Logger } from "../../../../src/utils/logger.js"
 import type { SnapshotWorkerRequest } from "../../../../src/core/scanner/store/snapshot-protocol.js"
 import { createLogger } from "../../../../src/utils/logger.js"
-import { counterIds } from "../../../mocks/scanner/observations.js"
-import { applySeededOps, mulberry32, OPS_T0 } from "./snapshot-mirror-ops.js"
+import { counterIds, makeObs } from "../../../mocks/scanner/observations.js"
+import {
+	applySeededOps,
+	mulberry32,
+	OPS_T0,
+	prepare,
+	seededStore,
+} from "./snapshot-mirror-ops.js"
 
 const logger = createLogger({ level: "fatal" })
 
@@ -88,6 +96,7 @@ beforeAll(async () => {
 		absWorkingDir: repository,
 		entryPoints: ["src/core/scanner/store/snapshot-worker.ts"],
 		bundle: true,
+		banner: { js: `(${limitSnapshotStrings.toString()})();` },
 		outfile,
 		platform: "node",
 		format: "esm",
@@ -117,6 +126,7 @@ async function harness(
 	worker: SnapshotWorkerOptions,
 	opts: {
 		appendFile?: (path: string, data: string) => Promise<void>
+		canPrune?: () => boolean
 		maxJournalBacklogBytes?: number
 	} = {},
 ): Promise<Harness> {
@@ -164,6 +174,13 @@ async function harness(
 	}
 }
 
+async function ready(h: Harness) {
+	await vi.waitFor(
+		() => expect(h.p.snapshotWorkerStatus()?.state).toBe("live"),
+		{ timeout: 5000, interval: 10 },
+	)
+}
+
 describe("snapshot worker (WG11 req 3.5)", () => {
 	it("writes the same text as the main path; the first snapshot resets the mirror on the main thread", async () => {
 		const h = await harness({})
@@ -171,8 +188,11 @@ describe("snapshot worker (WG11 req 3.5)", () => {
 			h.ops(40)
 			let want = h.expected()
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			expect(await h.file()).toBe(want)
 			expect(h.p.snapshotWorkerStatus()?.state).toBe("live")
+			const abandoned = output.snapshotTemp(join(h.dir, "discoveries.json"), 1)
+			await writeFile(abandoned, "interrupted worker")
 			for (let round = 0; round < 3; round++) {
 				h.ops(30)
 				want = h.expected()
@@ -181,10 +201,163 @@ describe("snapshot worker (WG11 req 3.5)", () => {
 			}
 			const status = h.p.snapshotWorkerStatus()
 			expect(status).toMatchObject({ state: "live", fallbacks: 0, failures: 0 })
+			await expect(readFile(abandoned)).rejects.toMatchObject({
+				code: "ENOENT",
+			})
 			expect(status?.lastTextBytes).toBe(Buffer.byteLength(want))
 			expect(status?.heapUsedBytes).toBeGreaterThan(0)
 			expect(status?.queuedBytes).toBe(0)
 		} finally {
+			await h.close()
+		}
+	})
+
+	it.each(["main", "worker"])(
+		"discards the %s stage if a new owner saved and pruned a Keep",
+		async path => {
+			let owned = true
+			const h = await harness(
+				{ enabled: path === "worker" },
+				{ canPrune: () => owned },
+			)
+			const staged = Promise.withResolvers<void>()
+			const resume = Promise.withResolvers<void>()
+			const publish = output.publishSnapshot
+			const spy = vi.spyOn(output, "publishSnapshot")
+			try {
+				h.ops(3)
+				await h.p.writeSnapshotOf(h.store)
+				if (path === "worker") await ready(h)
+				spy.mockImplementationOnce(async (...args) => {
+					staged.resolve()
+					await resume.promise
+					return publish(...args)
+				})
+				const stale = h.p.writeSnapshotOf(h.store)
+				await staged.promise
+				expect(h.p.mainSnapshotBuild().count).toBe(path === "worker" ? 1 : 2)
+				owned = false
+				const opts = { dir: h.dir, logger, now: () => h.clock.now }
+				const fresh = new ScannerPersistence(opts)
+				const loaded = await fresh.load()
+				const run = seededStore()
+				await run.store.restoreInSlices(loaded)
+				const id = run.store.snapshot().discoveries[0]!.id
+				run.store.setOperator(id, { keep: true, label: "new owner" })
+				const seq = await fresh.append(run.entries.at(-1)!)
+				await fresh.writeSnapshot(run.store.snapshot())
+				expect(
+					(await fresh.pruneJournal({ maxAgeDays: 0, maxBytes: 0 })).deleted
+						.length,
+				).toBeGreaterThan(0)
+				const saved = await h.file()
+				resume.resolve()
+				await expect(stale).rejects.toMatchObject({
+					code: "SCANNER_PERSIST_FAILED",
+				})
+				expect(await h.file()).toBe(saved)
+				expect((await readdir(h.dir)).filter(n => n.endsWith(".tmp"))).toEqual(
+					[],
+				)
+				const reopened = await new ScannerPersistence(opts).load()
+				expect(reopened.lastSeq).toBe(seq)
+				expect(
+					reopened.discoveries.find(d => d.id === id)?.operator,
+				).toMatchObject({ keep: true, label: "new owner" })
+			} finally {
+				resume.resolve()
+				spy.mockRestore()
+				await h.close()
+			}
+		},
+		20000,
+	)
+	it("pins the committed inode and buffers edits, removals and refused lines from capture", async () => {
+		let release = () => {}
+		const h = await harness(
+			{
+				factory: opts => {
+					const port = defaultSnapshotWorkerFactory(opts)
+					const held: SnapshotWorkerRequest[] = []
+					let stalled = true
+					release = () => {
+						stalled = false
+						for (const m of held) port.postMessage(m)
+					}
+					return {
+						...port,
+						postMessage: m => {
+							if (stalled) held.push(m)
+							else port.postMessage(m)
+						},
+					}
+				},
+			},
+			{ maxJournalBacklogBytes: 1 },
+		)
+		try {
+			h.ops(18)
+			const first = h.p.writeSnapshotOf(h.store)
+			h.ops(10)
+			await first
+			const file = join(h.dir, "discoveries.json")
+			const other = JSON.parse(await h.file()) as StoreSnapshot
+			other.discoveries[0]!.operator = { notes: "wrong inode" }
+			await writeFile(file + ".other", JSON.stringify(other))
+			await rename(file + ".other", file)
+			h.ops(14)
+			expect(h.p.snapshotWorkerStatus()?.state).toBe("stale")
+			expect(h.p.backlog().refusedLines).toBeGreaterThan(0)
+			release()
+			await ready(h)
+			await h.p.writeSnapshotOf(h.store)
+			expect(await h.file()).toBe(h.expected())
+			expect(h.p.snapshotWorkerStatus()).toMatchObject({
+				fallbacks: 0,
+				failures: 0,
+				queuedBytes: 0,
+			})
+			expect(h.p.mainSnapshotBuild().count).toBe(1)
+		} finally {
+			await h.close()
+		}
+	})
+
+	it("drops superseded and overflowing reset queues and never accepts a wrong sequence", async () => {
+		const h = await harness({})
+		const writer = new SnapshotWriter({
+			logger,
+			now: () => OPS_T0,
+			url: workerUrl,
+			maxQueuedBytes: 1024,
+		})
+		try {
+			h.ops(10)
+			const file = join(h.dir, "discoveries.json")
+			const counts = h.store.recordCounts()
+			const text = h.expected()
+			await writeFile(file, text)
+			const first = writer.beginReset(0, counts)!
+			writer.remove({ discoveries: ["old"], observations: [] })
+			const second = writer.beginReset(0, counts)!
+			await first(file, text.length)
+			expect(writer.status().queuedBytes).toBe(0)
+			writer.feed("x".repeat(1024))
+			await second(file, text.length)
+			expect(writer.status()).toMatchObject({
+				state: "stale",
+				overflows: 1,
+				queuedBytes: 0,
+			})
+			const wrong = writer.beginReset(0, counts)!
+			writer.remove({ discoveries: [], observations: [] })
+			await wrong(file, text.length)
+			await vi.waitFor(() => expect(writer.status().queuedBytes).toBe(0), {
+				timeout: 5000,
+			})
+			expect(writer.live()).toBe(false)
+		} finally {
+			await writer.close()
 			await h.close()
 		}
 	})
@@ -194,6 +367,7 @@ describe("snapshot worker (WG11 req 3.5)", () => {
 		try {
 			h.ops(40)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			const victim = h.store.snapshot().discoveries[0]
 			if (victim === undefined) throw new Error("fixture")
@@ -209,6 +383,7 @@ describe("snapshot worker (WG11 req 3.5)", () => {
 				fallbacks: 1,
 				divergences: 1,
 			})
+			await ready(h)
 			h.ops(20)
 			want = h.expected()
 			await h.p.writeSnapshotOf(h.store)
@@ -241,6 +416,7 @@ describe("snapshot worker (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store) // main path, mirror reset
+			await ready(h)
 			h.ops(5)
 			while (calls < 2) await new Promise<void>(r => setImmediate(r))
 			const pending: Promise<void>[] = []
@@ -374,7 +550,9 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store) // main path, worker 1 started
+			await ready(h)
 			for (let i = 0; i < 4; i++) {
+				if (i === 1) await ready(h)
 				h.ops(10)
 				const want = h.expected()
 				await h.p.writeSnapshotOf(h.store)
@@ -396,6 +574,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			const want = h.expected()
 			await h.p.writeSnapshotOf(h.store)
@@ -415,6 +594,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			const want = h.expected()
 			await h.p.writeSnapshotOf(h.store)
@@ -435,6 +615,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			const want = h.expected()
 			const done = h.p.writeSnapshotOf(h.store).then(() => {
@@ -458,6 +639,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			const want = h.expected()
 			await h.p.writeSnapshotOf(h.store)
@@ -474,6 +656,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(40) // far more than 2 KiB of lines before the worker can acknowledge them
 			expect(h.p.snapshotWorkerStatus()?.queuedBytes ?? 0).toBeLessThanOrEqual(
 				2048,
@@ -492,6 +675,7 @@ describe("snapshot worker failures (WG11 req 3.5)", () => {
 		try {
 			h.ops(5)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.store.corruptParts = true
 			await expect(h.p.writeSnapshotOf(h.store)).rejects.toMatchObject({
 				code: "SCANNER_JOURNAL_INVALID",
@@ -564,6 +748,7 @@ describe("abandoned snapshot worker (WG11 req 3.5, review m3)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store) // main path; worker started and reset
+			await ready(h)
 			h.ops(10)
 			await h.p.writeSnapshotOf(h.store) // worker capture held, commit times out, abandoned
 			expect(h.p.snapshotWorkerStatus()?.state).toBe("disabled")
@@ -601,6 +786,7 @@ describe("abandoned snapshot worker tmp sweep at close (WG11 review)", () => {
 		try {
 			h.ops(20)
 			await h.p.writeSnapshotOf(h.store)
+			await ready(h)
 			h.ops(10)
 			await h.p.writeSnapshotOf(h.store) // abandoned
 			expect(h.p.snapshotWorkerStatus()?.state).toBe("disabled")
@@ -659,3 +845,145 @@ describe("worker temporary file (WG11 req 3.5)", () => {
 		}
 	})
 })
+
+// Force the JSON limit below the size of one large store in both isolates.
+// Individual rows and output batches still fit; whole-body reads, resets and writes fail.
+function limitSnapshotStrings() {
+	const parse = JSON.parse
+	const stringify = JSON.stringify
+	const check = (s: string) => {
+		if (s?.length > 160 * 1024) throw new RangeError("test string ceiling")
+		return s
+	}
+	JSON.parse = (text, reviver) => parse(check(text), reviver)
+	JSON.stringify = ((...args: Parameters<typeof stringify>) =>
+		check(stringify(...args))) as typeof stringify
+	return () => {
+		JSON.parse = parse
+		JSON.stringify = stringify
+	}
+}
+
+it("crosses the string ceiling live, prunes, restarts, covers a crash and saves on shutdown", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "scanner-crossing-"))
+	const opts = { dir, logger, now: () => OPS_T0 }
+	const first = new ScannerPersistence({
+		...opts,
+		snapshotWorker: { url: workerUrl },
+	})
+	const second = new ScannerPersistence({
+		...opts,
+		snapshotWorker: {
+			url: workerUrl,
+			factory: wrapped({ crashOnCommit: true }, { count: 0 }),
+		},
+	})
+	const restoreJSON = limitSnapshotStrings()
+	try {
+		const { store } = seededStore()
+		const add = (i: number) =>
+			store.ingest(
+				makeObs({
+					id: "o" + i,
+					centreHz: 446000000 + (i % 8) * 12500,
+					startedAt: OPS_T0 + i * 3000,
+					cls: "analog-fm",
+					hypotheses: [["analog-fm", 0.9]],
+				}),
+			)
+		add(0)
+		const base = store.snapshot()
+		const id = base.discoveries[0]!.id
+		base.discoveries[0]!.operator = { keep: true, notes: "saved 🌊" }
+		base.observations[0]!.recordingIds = ["d_old~held.wav"]
+		base.observations[0]!.recording = "linked"
+		base.aliases = [{ id, aliases: ["d_old"] }]
+		base.heldRecordings = [
+			{ id: "d_old~held.wav", ownerId: id, observationId: "o0" },
+		]
+		base.heldOverflow = { folders: ["d_other"], all: false }
+		base.corrections = [{ sourceId: "src-2", hz: 123 }]
+		store.restore(base)
+		prepare(store, id, mulberry32(42))
+		await first.load()
+		await first.writeSnapshotOf(store)
+		await vi.waitFor(
+			() => expect(first.snapshotCadence().onWorker).toBe(true),
+			{ timeout: 5000 },
+		)
+		const writes: Promise<number>[] = []
+		store.on("mutation", (e: Omit<JournalEntry, "seq">) =>
+			writes.push(first.append(e)),
+		)
+		for (let i = 1; i <= 450; i++) add(i)
+		const seqs = await Promise.all(writes)
+		expect(seqs).toEqual(Array.from({ length: 450 }, (_, i) => i + 1))
+		await first.writeSnapshotOf(store)
+		expect(first.mainSnapshotBuild().count).toBe(1)
+		expect(first.snapshotCadence().snapshotBytes).toBeGreaterThan(160 * 1024)
+		expect(
+			(await first.pruneJournal({ maxAgeDays: 0, maxBytes: 0 })).deleted.length,
+		).toBeGreaterThan(0)
+		await first.closeSnapshotWorker()
+		const before = store.snapshot()
+		expect(before.recordingOperations).toHaveLength(1)
+		expect(before.heldRecordings).toHaveLength(1)
+		expect(before.aliases).toHaveLength(1)
+		expect(before.heldOverflow).toBeDefined()
+		const loaded = await second.load()
+		expect(loaded.lastSeq).toBe(450)
+		expect(loaded.entries).toEqual([])
+		const next = seededStore().store
+		await next.restoreInSlices(loaded)
+		expect(next.snapshot()).toStrictEqual(before)
+		const edits: Promise<number>[] = []
+		next.on("mutation", (e: Omit<JournalEntry, "seq">) =>
+			edits.push(second.append(e)),
+		)
+		next.setOperator(id, { label: "after restart" })
+		await second.writeSnapshotOf(next)
+		await vi.waitFor(
+			() => expect(second.snapshotCadence().onWorker).toBe(true),
+			{ timeout: 5000 },
+		)
+		next.setOperator(id, { notes: "before crash" })
+		const crashed = second.writeSnapshotOf(next)
+		next.setOperator(id, { label: "during fallback" })
+		await crashed
+		expect(second.snapshotWorkerStatus()?.failures).toBe(1)
+		expect(await Promise.all(edits)).toEqual([451, 452, 453])
+		// Check the fallback itself before shutdown can replace it.
+		const fallback = await new ScannerPersistence(opts).readOnlyDiscoveries()
+		expect(fallback?.snapshot.lastSeq).toBe(453)
+		expect(fallback?.entries).toEqual([])
+		const restored = seededStore().store
+		await restored.restoreInSlices(fallback!.snapshot)
+		expect(restored.snapshot()).toStrictEqual(next.snapshot())
+		await second.pruneJournal({ maxAgeDays: 0, maxBytes: 0 })
+		await second.writeSnapshotOf(next)
+		await second.closeSnapshotWorker()
+		const last = new ScannerPersistence(opts)
+		const reopened = await last.load()
+		expect(reopened.lastSeq).toBe(453)
+		expect(reopened.entries).toEqual([])
+		const final = seededStore().store
+		await final.restoreInSlices(reopened)
+		expect(final.snapshot()).toStrictEqual(next.snapshot())
+		// The separate direct caller must also work above the limit.
+		const shutdownBytes = await readFile(join(dir, "discoveries.json"))
+		await last.writeSnapshot(next.snapshot())
+		expect(
+			(await readFile(join(dir, "discoveries.json"))).equals(shutdownBytes),
+		).toBe(true)
+		expect(final.get(id)?.operator).toMatchObject({
+			keep: true,
+			label: "during fallback",
+			notes: "before crash",
+		})
+	} finally {
+		restoreJSON()
+		await first.closeSnapshotWorker()
+		await second.closeSnapshotWorker()
+		await rm(dir, { recursive: true, force: true })
+	}
+}, 30000)

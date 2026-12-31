@@ -1776,6 +1776,7 @@ export class ScannerService extends EventEmitter {
 				// The retention pass's guard, for the prunes a write past the journal cap queues too:
 				// after a lost lock, batches already queued must not delete a new owner's lines.
 				canPrune: () => this.stateLoaded && !this.ownershipLost(),
+				canPublish: () => !this.ownershipLost(),
 				// The recording keep store (RecordingKeepStore, `<stateDir>`) goes into the backup's outside/.
 				backup: { keepsFile: join(deps.stateDir, RECORDING_KEEPS_FILE_NAME) },
 			}
@@ -2285,9 +2286,11 @@ export class ScannerService extends EventEmitter {
 			} else this.unavailable.add("jobs")
 			this.unavailable.add("captures")
 			this.unavailable.add("discoveries")
-			if (this.stateIssue === "state-unreadable") return this.spectrum.start()
 			try {
-				const data = await this.persistence.readOnlyDiscoveries()
+				const data =
+					this.stateIssue === "state-unreadable"
+						? this.persistence.takeSalvage()
+						: await this.persistence.readOnlyDiscoveries(this.reading.signal)
 				if (data) {
 					await this.store.restoreInSlices(data.snapshot)
 					const slice = this.loadSliceClock()
@@ -10102,6 +10105,15 @@ export class ScannerService extends EventEmitter {
 			}
 			this.log.warn({ err }, "Journal append failed")
 		})
+		// The last safe number belongs to this edit. Refuse the next one before it
+		// changes the store or removes evidence, even while this append is pending.
+		if (this.persistence.journalExhausted) {
+			this.stateIssue = "state-unreadable"
+			this.configLoaded = false
+			this.stateLoaded = false
+			this.store.off("evicted", this.onStoreEvicted)
+			this.sealAdmission()
+		}
 		// The store publishes detached observations with their accepted evidence.
 		if (entry.op === "evidence" && this.unnamedParts.size) {
 			const { observations } = entry.payload as StoreMutation
@@ -10694,8 +10706,9 @@ export class ScannerService extends EventEmitter {
 	}
 
 	private async maintenance(): Promise<void> {
-		if (this.ownershipLost()) return
+		if (this.stateIssue || this.ownershipLost()) return
 		await this.spectrum.persist()
+		if (this.stateIssue || this.ownershipLost()) return
 		const s = this.settings()
 		// § 8 storage.discoveryMaxAgeDays (never operator `keep` or `lockout`)
 		const all = new Map(this.allDiscoveries({}).map(d => [d.id, d] as const))

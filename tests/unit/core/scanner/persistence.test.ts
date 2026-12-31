@@ -128,6 +128,11 @@ describe("ScannerPersistence journal", () => {
 		await withDir(async dir => {
 			const p = new ScannerPersistence({ dir, logger, now: () => T0 })
 			await p.load()
+			await p.writeSnapshot({
+				discoveries: [],
+				observations: [],
+				corrections: [],
+			})
 			await p.append(entry(T0))
 			const [file] = await journalFiles(dir)
 			const path = join(dir, "journal", file ?? "")
@@ -424,7 +429,7 @@ describe("ScannerPersistence lifecycle files", () => {
 		})
 	})
 
-	it("starts from defaults when files are corrupt or out of bounds, and never throws", async () => {
+	it("rejects corrupt history before moving or replacing any state", async () => {
 		await withDir(async dir => {
 			await writeFile(join(dir, "jobs.json"), "{bad json")
 			await writeFile(
@@ -435,19 +440,14 @@ describe("ScannerPersistence lifecycle files", () => {
 				join(dir, "discoveries.json"),
 				JSON.stringify({ version: 1, lastSeq: "x" }),
 			)
-			const loaded = await new ScannerPersistence({
-				dir,
-				logger,
-				now: () => T0,
-			}).load()
-			expect(loaded.jobs).toEqual([])
-			expect(loaded.settings).toEqual({})
-			expect(loaded.discoveries).toEqual([])
-			expect(loaded.lastSeq).toBe(0)
-			const names = await readdir(dir)
-			expect(names.some(n => n.startsWith("discoveries.json.invalid-"))).toBe(
-				true,
+			const p = new ScannerPersistence({ dir, logger, now: () => T0 })
+			await expect(p.load()).rejects.toMatchObject({
+				code: "SCANNER_PERSIST_FAILED",
+			})
+			expect(await readFile(join(dir, "discoveries.json"), "utf8")).toBe(
+				JSON.stringify({ version: 1, lastSeq: "x" }),
 			)
+			expect(await readFile(join(dir, "jobs.json"), "utf8")).toBe("{bad json")
 		})
 	})
 
@@ -840,56 +840,164 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 			.discoveries.map(d => d.frequencyHz)
 			.sort((a, b) => a - b)
 
-	it("an invalid snapshot with a pruned prefix replays the valid tail, and a snapshot of it survives pruning and a second restart", async () => {
-		await withDir(async dir => {
-			const clock = { now: T0 }
-			const first = await open(dir, clock)
-			for (let slot = 0; slot < 3; slot++) ingest(first.store, clock, slot)
-			await Promise.all(first.writes)
-			await first.p.writeSnapshot(first.store.snapshot())
-			const covered = first.store.snapshot().discoveries.length
-			clock.now += DAY
-			for (let slot = 10; slot < 14; slot++) ingest(first.store, clock, slot)
-			const tailSeqs = await Promise.all(first.writes.splice(0))
-			const tail = tailSeqs.slice(-4)
-			const top = Math.max(...tailSeqs)
-			// The snapshot covers day 1, so pruning deletes it; then the snapshot is corrupted.
-			expect(
-				await first.p.pruneJournal({ maxBytes: 0, maxAgeDays: 30 }),
-			).toEqual({ deleted: ["observations-20261009.jsonl"] })
-			await writeFile(join(dir, "discoveries.json"), "{not json")
-			const tailCentres = centres(first.store).slice(covered)
-			expect(tailCentres).toEqual(
-				[10, 11, 12, 13].map(slot => 446_000_000 + slot * 25_000),
-			)
+	it.each(["discoveries", "observations"] as const)(
+		"rejects duplicate ids in snapshot %s and preserves the original and journal",
+		async column => {
+			await withDir(async dir => {
+				const clock = { now: T0 }
+				const first = await open(dir, clock)
+				ingest(first.store, clock, 0)
+				ingest(first.store, clock, 1)
+				const snapshot = first.store.snapshot()
+				first.store.setOperator(snapshot.discoveries[0]!.id, { keep: true })
+				const seqs = await Promise.all(first.writes)
+				await first.p.writeSnapshot(first.store.snapshot())
+				const path = join(dir, "discoveries.json")
+				const saved = JSON.parse(
+					await readFile(path, "utf8"),
+				) as typeof snapshot
+				const rows = saved[column]
+				rows[1]!.id = rows[0]!.id
+				const damaged = JSON.stringify(saved)
+				await writeFile(path, damaged)
 
-			const second = await open(dir, clock)
-			expect(second.loaded.lastSeq).toBe(0)
-			expect(second.loaded.entries.map(e => e.seq)).toEqual(
-				expect.arrayContaining(tail),
-			)
-			expect(second.loaded.entries.at(-1)?.seq).toBe(top)
-			expect(second.loaded.recoveryHealth).toBe("degraded")
-			const firstTail = second.loaded.entries[0]?.seq ?? 0
-			expect(second.loaded.journalGap).toEqual({
-				firstMissing: 1,
-				missing: firstTail - 1,
+				const p = new ScannerPersistence({ dir, logger, now: () => T0 })
+				expect(await p.checkHistory()).toBe("state-unreadable")
+				expect(p.takeSalvage()?.entries.map(e => e.seq)).toEqual(seqs)
+				await expect(p.writeSnapshot(snapshot)).rejects.toThrow()
+				expect(await p.pruneJournal({ maxAgeDays: 0, maxBytes: 0 })).toEqual({
+					deleted: [],
+				})
+				expect(await readFile(path, "utf8")).toBe(damaged)
 			})
-			expect(centres(second.store)).toEqual(tailCentres)
-			// Appends are not refused, and the snapshot of the salvaged store covers the tail.
-			ingest(second.store, clock, 20)
-			expect(await Promise.all(second.writes.splice(0))).toEqual([top + 1])
-			await second.p.writeSnapshot(second.store.snapshot())
-			expect(
-				await second.p.pruneJournal({ maxBytes: 0, maxAgeDays: 30 }),
-			).toEqual({ deleted: ["observations-20261010.jsonl"] })
+		},
+	)
 
-			const third = await open(dir, clock)
-			expect(third.loaded.lastSeq).toBe(top + 1)
-			expect(third.loaded.entries).toEqual([])
-			expect(third.loaded.journalGap).toBeUndefined()
-			expect(centres(third.store)).toEqual(centres(second.store))
-			expect(centres(third.store)).toEqual(expect.arrayContaining(tailCentres))
+	it.each(["corrupt", "missing"])(
+		"keeps a %s base with a pruned prefix read-only through two restarts",
+		async kind => {
+			await withDir(async dir => {
+				const clock = { now: T0 }
+				const first = await open(dir, clock)
+				for (let slot = 0; slot < 3; slot++) ingest(first.store, clock, slot)
+				await Promise.all(first.writes.splice(0))
+				await first.p.writeSnapshot(first.store.snapshot())
+				clock.now += DAY
+				for (let slot = 10; slot < 14; slot++) ingest(first.store, clock, slot)
+				const tail = await Promise.all(first.writes.splice(0))
+				const caps = { maxBytes: 0, maxAgeDays: 30 }
+				expect(await first.p.pruneJournal(caps)).toEqual({
+					deleted: ["observations-20261009.jsonl"],
+				})
+				const path = join(dir, "discoveries.json")
+				if (kind === "missing") await rm(path)
+				else await writeFile(path, "{not json")
+				const part = join(dir, "journal", "observations-20261010.jsonl")
+				await appendFile(part, "{torn")
+				const before = await readFile(part)
+				for (let i = 0; i < 2; i++) {
+					const p = new ScannerPersistence({
+						dir,
+						logger,
+						now: () => clock.now,
+					})
+					expect(await p.checkHistory()).toBe("state-unreadable")
+					expect(p.takeSalvage()?.entries.map(e => e.seq)).toEqual(tail)
+					await expect(p.append(entry(clock.now))).rejects.toThrow()
+					await expect(
+						p.writeSnapshot(first.store.snapshot()),
+					).rejects.toThrow()
+					expect(await p.pruneJournal(caps)).toEqual({ deleted: [] })
+					expect(await readFile(part)).toEqual(before)
+					if (kind === "corrupt")
+						expect(await readFile(path, "utf8")).toBe("{not json")
+					else expect(await readdir(dir)).not.toContain("discoveries.json")
+				}
+			})
+		},
+	)
+
+	it.each(["invalid final line", "conflicting duplicate"])(
+		"never reuses a sequence without a base after a %s",
+		async kind => {
+			await withDir(async dir => {
+				const create = () =>
+					new ScannerPersistence({ dir, logger, now: () => T0 })
+				const first = create()
+				await first.load()
+				await first.append(entry(T0))
+				const [part] = await journalFiles(dir)
+				const path = join(dir, "journal", part!)
+				const bad =
+					kind === "invalid final line"
+						? { ...entry(T0), seq: 2, payload: {} }
+						: { ...entry(T0 + 1), seq: 1 }
+				await appendFile(path, JSON.stringify(bad) + "\n{torn")
+				const before = await readFile(path)
+				for (let i = 0; i < 2; i++) {
+					const next = create()
+					expect(await next.checkHistory()).toBe("state-unreadable")
+					expect(next.takeSalvage()?.entries.map(e => e.seq)).toEqual([1])
+					await expect(next.append(entry(T0))).rejects.toThrow()
+					await expect(
+						next.writeSnapshot({
+							discoveries: [],
+							observations: [],
+							corrections: [],
+						}),
+					).rejects.toThrow()
+					expect(
+						await next.pruneJournal({ maxAgeDays: 0, maxBytes: 0 }),
+					).toEqual({ deleted: [] })
+					expect(await readFile(path)).toEqual(before)
+					expect(await readdir(dir)).not.toContain("discoveries.json")
+				}
+			})
+		},
+	)
+
+	it("stops assigning numbers at the last safe integer and opens exhausted history read-only", async () => {
+		await withDir(async dir => {
+			const file = join(dir, "discoveries.json")
+			await writeFile(
+				file,
+				JSON.stringify({
+					version: 1,
+					savedAt: "x",
+					lastSeq: Number.MAX_SAFE_INTEGER - 1,
+					discoveries: [],
+					observations: [],
+				}),
+			)
+			const p = new ScannerPersistence({ dir, logger, now: () => T0 })
+			await p.load()
+			expect(await p.append(entry(T0))).toBe(Number.MAX_SAFE_INTEGER)
+			await expect(p.append(entry(T0))).rejects.toThrow("exhausted")
+			const again = new ScannerPersistence({ dir, logger, now: () => T0 })
+			expect(await again.checkHistory()).toBe("state-unreadable")
+			await expect(again.append(entry(T0))).rejects.toThrow()
+		})
+	})
+
+	it("requires a complete journal from the first sequence when there is no snapshot", async () => {
+		await withDir(async dir => {
+			const create = () =>
+				new ScannerPersistence({ dir, logger, now: () => T0 })
+			const p = create()
+			await p.load()
+			await p.append(entry(T0))
+			const [part] = await journalFiles(dir)
+			const path = join(dir, "journal", part!)
+			await appendFile(
+				path,
+				JSON.stringify({ seq: 3, ...entry(T0) }) + "\n{torn",
+			)
+			const before = await readFile(path)
+			const next = create()
+			expect(await next.checkHistory()).toBe("state-unreadable")
+			expect(next.takeSalvage()?.entries.map(e => e.seq)).toEqual([1, 3])
+			await expect(next.append(entry(T0))).rejects.toThrow()
+			expect(await readFile(path)).toEqual(before)
 		})
 	})
 
@@ -897,6 +1005,7 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 		await withDir(async dir => {
 			const clock = { now: T0 }
 			const first = await open(dir, clock)
+			await first.p.writeSnapshot(first.store.snapshot())
 			for (let slot = 0; slot < 6; slot++) {
 				ingest(first.store, clock, slot)
 				await Promise.all(first.writes.splice(0))

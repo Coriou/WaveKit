@@ -867,6 +867,7 @@ describe("ScannerService main-thread budget at the real fallback", () => {
 			const port: SnapshotWorkerPort = {
 				postMessage: (m: SnapshotWorkerRequest) => {
 					if (m.type === "commit") return
+					if (m.type === "reset") void m.file.close().catch(() => undefined)
 					const charged = m.charged
 					setImmediate(() => listener?.({ type: "applied", charged }))
 				},
@@ -896,13 +897,15 @@ describe("ScannerService main-thread budget at the real fallback", () => {
 		internals.store.ingest(
 			makeObs({ id: "o1", centreHz: 446_000_000, startedAt: clock.t }),
 		)
-		const snapshot = internals.store.snapshot.bind(internals.store)
+		const capture = internals.store.captureSnapshot.bind(internals.store)
 		const builds: number[] = []
-		vi.spyOn(internals.store, "snapshot").mockImplementation(() => {
-			builds.push(clock.t)
-			clock.t += BUILD_MS // the synchronous clone + stringify holds the main thread
-			return snapshot()
-		})
+		vi.spyOn(internals.store, "captureSnapshot").mockImplementation(
+			(seq, now) => {
+				builds.push(clock.t)
+				clock.t += BUILD_MS // the synchronous capture holds the main thread
+				return capture(seq, now)
+			},
+		)
 		const write = vi.spyOn(persistence, "writeSnapshotOf")
 		const warn = vi.spyOn(internals.log, "warn")
 		// Failed journal batches (no line reaches the mirror, so each reset leaves it live): every

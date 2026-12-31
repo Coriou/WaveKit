@@ -397,7 +397,7 @@ describe("Task42 real startup recovery", () => {
 	})
 
 	it.each(["snapshot", "journal"] as const)(
-		"a successfully degraded %s load keeps S1 evidence independent while denying Task42",
+		"a damaged %s prevents prepared recording recovery",
 		async fault => {
 			const h = await realHarness()
 			const fixture = await incompleteFixture(h)
@@ -424,7 +424,11 @@ describe("Task42 real startup recovery", () => {
 				)
 			}
 			await h.service.start()
-			expect(h.internals.stateLoaded).toBe(true)
+			// A complete snapshot stays writable when a journal line beside it is bad.
+			expect(h.internals.stateLoaded).toBe(fault === "journal")
+			if (fault === "snapshot")
+				expect(h.service.status().stateIssue).toBe("state-unreadable")
+			expect(h.service.getDiscovery(fixture.discoveryId)).toBeDefined()
 			expect(h.internals.persistence.recoveryHealth()).toBe("degraded")
 			expect(h.internals.recordingRecoveryHealthy).toBe(false)
 			expect(h.internals.evidence.analogAuthorityReady).toBe(false)

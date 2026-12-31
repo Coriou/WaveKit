@@ -15,13 +15,14 @@ import {
  */
 import { EventEmitter } from "node:events"
 import { mkdir } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { PassThrough, type Readable } from "node:stream"
 import { z } from "zod"
 import {
 	PROBE_UNAVAILABLE_MEMO_MS,
 	type ScannerProbeDecoderType,
 } from "@wavekit/api-types"
+import { containerDecoder } from "../../../decoders/decoder-process.js"
 import { DirewolfDecoder } from "../../../decoders/builtin/direwolf.js"
 import type { DsdFmeLinkLine } from "../../../decoders/builtin/dsd-fme-link.js"
 import { dsdFmeNativeWavMode } from "../../../decoders/options/dsd-fme.js"
@@ -1975,7 +1976,10 @@ export class ProbePool extends EventEmitter {
 				"dv",
 				`probe-${rec.probeId}`,
 			)
-			await mkdir(rec.recordDir, { recursive: true })
+			// In Docker, let the adapter create the leaf so only a new folder gets a group grant.
+			await mkdir(containerDecoder() ? dirname(rec.recordDir) : rec.recordDir, {
+				recursive: true,
+			})
 		}
 		if (this.isStopping(rec)) return
 		let config = buildProbeConfig({

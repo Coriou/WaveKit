@@ -78,6 +78,9 @@ export interface JournalRead {
 	maxSeq: number
 	/** Torn tails, invalid lines and differing duplicates. */
 	dropped: number
+	/** A complete line was invalid, contradicted another, or a sequence is missing.
+	 * A torn final append alone can still be repaired after the startup checks. */
+	incomplete: boolean
 	/** Something was dropped or seqs are missing between `fromSeq` and the last entry. */
 	degraded: boolean
 	/** UTF-8 bytes (newline included) of the uncovered valid lines. */
@@ -127,7 +130,7 @@ export async function readJournalFiles(
 	const files: JournalFileInfo[] = []
 	let maxSeq = 0
 	let dropped = 0
-	let degraded = false
+	let tornTails = 0
 	let uncoveredBytes = 0
 	let outOfOrder = false
 	/** Highest seq of the files read so far (out-of-order detection). */
@@ -163,7 +166,6 @@ export async function readJournalFiles(
 			} else if (JSON.stringify(previous) !== JSON.stringify(parsed)) {
 				// The same seq twice with different content: neither is trusted more; keep the first.
 				dropped++
-				degraded = true
 			}
 		}
 		let handle: FileHandle
@@ -225,8 +227,8 @@ export async function readJournalFiles(
 				size += bytesRead
 			}
 			if (carryBytes > 0 || carryOversize) {
+				tornTails++
 				dropped++
-				degraded = true
 				o.log.warn(
 					{ file: path, tornBytes: size - lastNewlineEnd },
 					"Dropping a torn final journal line",
@@ -241,7 +243,6 @@ export async function readJournalFiles(
 		}
 		if (invalid > 0) {
 			dropped += invalid
-			degraded = true
 			o.log.warn(
 				{ file: path, lines: invalid },
 				"Skipping invalid journal lines",
@@ -281,7 +282,6 @@ export async function readJournalFiles(
 		if (o.slice.due()) await o.slice.yield()
 	}
 	if (gap !== null) {
-		degraded = true
 		o.log.warn(
 			{
 				firstMissing: gap.firstMissing,
@@ -296,7 +296,8 @@ export async function readJournalFiles(
 		entries,
 		maxSeq,
 		dropped,
-		degraded,
+		incomplete: gap !== null || dropped > tornTails,
+		degraded: gap !== null || dropped > 0,
 		uncoveredBytes,
 		files,
 		gap,

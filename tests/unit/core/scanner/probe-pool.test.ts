@@ -103,6 +103,39 @@ describe("ProbePool", () => {
 		}
 	})
 
+	it("leaves a container probe's recording leaf for the decoder to create", async () => {
+		const uid = vi
+			.spyOn(process as { getuid: () => number }, "getuid")
+			.mockReturnValue(0)
+		vi.stubEnv("WAVEKIT_CONTAINER_DECODERS", "1")
+		try {
+			const h = poolHarness()
+			const result = h.pool.request(
+				probeRequest({ record: true, protocols: ["nxdn96"] }),
+			)
+			if (!("started" in result)) throw new Error("not started")
+			await vi.waitFor(() =>
+				expect(h.decoders.created.has(result.started)).toBe(true),
+			)
+			const leaf = join(
+				PROBE_STORAGE_DIR,
+				"recordings",
+				"dv",
+				"probe-" + result.started,
+			)
+			expect(
+				h.decoders.created.get(result.started)?.config.options[
+					"perCallRecordingDir"
+				],
+			).toBe(leaf)
+			expect(existsSync(leaf)).toBe(false)
+			await h.pool.release(result.started)
+		} finally {
+			uid.mockRestore()
+			vi.unstubAllEnvs()
+		}
+	})
+
 	it("records dsd-fme probe calls into a per-probe directory with pruning off", async () => {
 		const h = poolHarness()
 		const res = h.pool.request(

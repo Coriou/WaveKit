@@ -63,6 +63,36 @@ describe("dsd-fme crash restart", () => {
 		vi.useRealTimers()
 	})
 
+	it("overlapping starts install just one call timer", async () => {
+		const decoder = createDecoder()
+		const internals = decoder as unknown as Internals
+		const intervals = vi.spyOn(globalThis, "setInterval")
+		try {
+			await Promise.all([decoder.start(), decoder.start()])
+			expect(intervals.mock.calls.filter(([, ms]) => ms === 500)).toHaveLength(
+				1,
+			)
+		} finally {
+			intervals.mockRestore()
+			internals.process = null
+			await decoder.stop()
+		}
+	})
+
+	it("does not arm a late call timer when stop races the spawn acknowledgement", async () => {
+		const decoder = createDecoder()
+		const internals = decoder as unknown as Internals
+		const starting = decoder.start()
+		// The mock child has already been created. Let stop close it without signalling a real pid.
+		const child = internals.process as ChildProcess.ChildProcess
+		Object.defineProperty(child, "pid", { value: undefined })
+		const stopping = decoder.stop()
+		await starting
+		child.emit("exit", 0, null)
+		await stopping
+		expect(internals.callTimeoutTimer).toBeNull()
+	})
+
 	it("ends an open call exactly once with the restart flag, leaves no stray timer, and starts again", async () => {
 		const decoder = createDecoder()
 		const internals = decoder as unknown as Internals

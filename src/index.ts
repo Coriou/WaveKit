@@ -1380,6 +1380,7 @@ async function main(): Promise<void> {
 			logger,
 			now: Date.now,
 			canPrune: () => !lostOwnership(),
+			exclusive: protectedMode,
 		})
 		const reading = new AbortController()
 		admissionGates.push(() => reading.abort())

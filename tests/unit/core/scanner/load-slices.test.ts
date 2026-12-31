@@ -1,20 +1,11 @@
-/**
- * Regression guard for the startup load: no single synchronous step of the scanner state
- * load handles more than SCANNER_LOAD_SLICE_ITEMS items. Counts items and yields, never time:
- * the snapshot validation and the store restore yield every slice, and give the same
- * result as the one-shot parse and restore.
- */
+/** Snapshot validation yields on a deadline or after one slice of rows. Restore slices by count. */
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { z } from "zod"
 import { DiscoveryStore } from "../../../../src/core/scanner/store/discovery-store.js"
 import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
-import {
-	parseInSlices,
-	SCANNER_LOAD_SLICE_ITEMS,
-} from "../../../../src/core/scanner/store/slices.js"
+import { SCANNER_LOAD_SLICE_ITEMS } from "../../../../src/core/scanner/store/slices.js"
 import { createLogger } from "../../../../src/utils/logger.js"
 import { counterIds, makeObs } from "../../../mocks/scanner/observations.js"
 
@@ -56,51 +47,7 @@ function filledStore(channels: number, perChannel: number): DiscoveryStore {
 	return store
 }
 
-/** A yield that records how many items the counted step handled since the last yield. */
-function countingYield(counter: { items: number }) {
-	const slices: number[] = []
-	return {
-		slices,
-		yieldTurn: async () => {
-			slices.push(counter.items)
-			counter.items = 0
-		},
-	}
-}
-
 describe("scanner load slices", () => {
-	it("parseInSlices validates at most one slice per turn and matches z.array", async () => {
-		const counter = { items: 0 }
-		const schema = z
-			.object({ n: z.number() })
-			.transform(v => (counter.items++, v))
-		const items = Array.from({ length: 2_500 }, (_, n) => ({ n, extra: 1 }))
-		const y = countingYield(counter)
-		const result = await parseInSlices(items, schema, "items", y.yieldTurn)
-		y.slices.push(counter.items)
-		expect(result).toEqual({
-			success: true,
-			data: z.array(schema).parse(items),
-		})
-		// 2,500 items in slices of 1,024: two yields, no slice above the bound.
-		expect(y.slices.slice(0, 3)).toEqual([1_024, 1_024, 452])
-		expect(Math.max(...y.slices)).toBeLessThanOrEqual(SCANNER_LOAD_SLICE_ITEMS)
-	})
-
-	it("parseInSlices reports the issue path of the one-shot parse", async () => {
-		const items: unknown[] = Array.from({ length: 1_500 }, (_, n) => ({ n }))
-		items[1_300] = { n: "bad" }
-		const schema = z.object({ n: z.number() })
-		const sliced = await parseInSlices(items, schema, "items", async () => {})
-		const whole = z.object({ items: z.array(schema) }).safeParse({ items })
-		expect(sliced.success).toBe(false)
-		expect(whole.success).toBe(false)
-		if (sliced.success || whole.success) return
-		expect(sliced.issues.map(i => i.path)).toEqual(
-			whole.error.issues.map(i => i.path),
-		)
-	})
-
 	it("restoreInSlices yields every slice and restores what restore() restores", async () => {
 		const source = filledStore(40, 3)
 		const snapshot = source.snapshot()
@@ -202,13 +149,9 @@ describe("scanner load slices", () => {
 		expect(d).toBe(1_100)
 		expect(o).toBe(1_100)
 		expect(loaded.discoveries).toEqual(store.snapshot().discoveries)
-		// Slices of 1,024 in each array, plus one turn between the two arrays.
-		expect(yields).toBe(
-			Math.ceil(d / SCANNER_LOAD_SLICE_ITEMS) -
-				1 +
-				1 +
-				Math.ceil(o / SCANNER_LOAD_SLICE_ITEMS) -
-				1,
+		// A deadline can end the slice even sooner.
+		expect(yields).toBeGreaterThanOrEqual(
+			Math.floor((d + o) / SCANNER_LOAD_SLICE_ITEMS),
 		)
 		await reader.closeSnapshotWorker()
 	})

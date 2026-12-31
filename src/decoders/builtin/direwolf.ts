@@ -298,7 +298,8 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 
 		// Per-instance config: the base config plus this instance's KISSPORT/AGWPORT,
 		// written by start() before the pipeline spawns
-		args.push("-c", this.instanceConfigPath())
+		const config = this.instanceConfigPath()
+		args.push("-c", this.childFiles?.config(config) ?? config)
 
 		// Input from stdin (csdr pipeline pipes here)
 		// We explicitly tell direwolf to read from stdin with "-"

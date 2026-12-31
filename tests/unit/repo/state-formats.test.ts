@@ -106,6 +106,24 @@ const formats: Record<number, Record<string, [number, ...string[]]>> = {
 		RECORDING_KEEPS_SCHEMA_VERSION: [1, "core/recordings/keep-store"],
 	},
 }
+// The compact file stays v1. The revision reserves a rollback copy before an older
+// whole-string reader could be faced with a file too large for it to open.
+const {
+	["core/scanner/store/snapshot-mirror:FILE_VERSION"]: _oldWriter,
+	rootEntries,
+	...previous
+} = formats[1]!
+formats[2] = {
+	...previous,
+	rootEntries: [2, ...(rootEntries!.slice(1) as string[])],
+	SCANNER_STATE_FILE_VERSION: [
+		1,
+		"core/scanner/store/persistence",
+		"core/scanner/store/snapshot-output",
+		"core/scanner/store/snapshot-reader",
+	],
+}
+
 const instruction =
 	"Stored format changed. Raise SCANNER_STATE_REVISION, append a row in state-formats.test.ts and register the writer. Publish the marker before writing the new format."
 
@@ -203,7 +221,7 @@ it("binds every stored version to the published revision", () => {
 	const actual = inventory(sources)
 	expect(actual, instruction).toStrictEqual(formats[SCANNER_STATE_REVISION])
 	expect(CURRENT_SCANNER_STATE_FORMAT, instruction).toEqual({
-		fileVersion: actual["core/scanner/store/snapshot-mirror:FILE_VERSION"]?.[0],
+		fileVersion: actual["SCANNER_STATE_FILE_VERSION"]?.[0],
 		heldJournalFormat: actual["HELD_JOURNAL_FORMAT"]?.[0],
 		revision: SCANNER_STATE_REVISION,
 	})

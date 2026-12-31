@@ -453,6 +453,14 @@ client such as SDR++).
 ### State backup
 
 `src/core/state-backup.ts` checks the inventory before writable startup.
+Scanner revision 2 takes a rollback copy when upgrading an existing revision 1
+store. The snapshot stays at file version 1. Its total size can now exceed the
+single-string limit of earlier readers. Backups skip temporary snapshot files.
+The main writer reuses `discoveries.json.<pid>.tmp`. The worker adds
+`.worker-<id>` before `.tmp` so a late worker cannot overwrite the main
+writer's staged snapshot. Each removes its own previous file before
+opening the name exclusively. After a clean history load, the protected
+core checks the state lock before removing each abandoned snapshot file.
 `prepareStateForStartup` stages the files and recording links together. It flushes
 the tree and a receipt containing a digest of the recording list before changing
 the format marker. An interruption before the marker change restarts the copy.
@@ -883,10 +891,12 @@ not retried. Receptions and transmissions while the store is not open are
 counted (`droppedWhileClosed`), not buffered. The writer is never opened twice,
 and a timed-out writer is terminated, which frees its lock.
 
-The scanner validates its `discoveries.json` snapshot and restores the store in
-slices of 1,024 items with an event-loop turn between slices
-(`src/core/scanner/store/slices.ts`), so a large store does not hold the main
-thread for the whole load.
+The scanner reads `discoveries.json` one row at a time and checks an 8 ms
+deadline during validation. It trusts the saved sequence only after reaching
+the end of a valid file. Restore yields every 1,024 items. The main thread
+and snapshot worker use the same chunked writer. Only the main thread can
+rename a synced temporary file into place. It syncs the directory before
+using the new sequence for journal pruning.
 
 ### Activity presentation
 
@@ -1104,6 +1114,15 @@ wavekit-init (oneshot)
                                        ▼
                                    services (bundle)
 ```
+
+The supervisor, Node, SDR++ and the native WaveKit helpers retain the
+container's root identity. Node owns state and passes open streams to
+decoder children. The channelizer and IQ hub use private Unix sockets,
+and IQ capture uses private storage. The [decoder account](DOCKER-SETUP.md#decoder-permissions)
+applies to decoder processes, version probes and shell DSP stages.
+DSD-FME receives an open directory descriptor. The core leaves existing folder
+permissions intact. A pipeline can retain root if the decoder account cannot create
+a native recording in its configured folder.
 
 ### Build Targets
 

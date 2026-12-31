@@ -15,6 +15,25 @@ required hooks before you start.
 | `ExternalSdrDecoder` (`external-sdr-decoder.ts`)         | Opens its own SDR hardware                               | none built in                                   |
 | `BaseDecoder` (`base-decoder.ts`)                        | Raw stdin; the common lifecycle the others build on      | (base of all of the above)                      |
 
+In the core image all three spawn sites use `decoderOptions()`, as do version
+probes and live CSDR pipelines. The child runs as `decoder` (61031:61031).
+Use stdin or an inherited descriptor for private input. The core passes
+Dire Wolf its generated config this way. DSD-FME receives read-only copies
+of local group and channel CSV files (`-G` and `-C`). A symlink can select
+a private regular file, unless the link sits in the recording folder, where a
+compromised decoder could plant one. Such a link works only if the decoder
+account can read the list itself. Keep linked lists in a separate folder.
+For a custom decoder, check that
+extra files and device nodes it opens directly allow that account access.
+Native runs keep the invoking user.
+
+For native DSD-FME recordings in Docker, `-7` receives an open directory
+descriptor for the configured folder. DSD-FME renames each completed WAV
+there. The adapter only grants group access when it creates the folder.
+Only a permission denial on a test write can select root for that
+pipeline. See [Decoder permissions](DOCKER-SETUP.md#decoder-permissions)
+for the mount requirements and the risk to existing files.
+
 A decoder with `useChannelizer` and a channel request (`getChannelRequest`, which
 `AudioDemodDecoder` and `IqDecimateDecoder` provide) reads a `wavekit-chan` channel on stdin
 instead of the raw source stream. By default the channel socket itself is the decoder's stdin,

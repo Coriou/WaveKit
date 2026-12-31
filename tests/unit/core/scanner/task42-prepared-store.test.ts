@@ -392,12 +392,13 @@ describe("Task42 persistence authority health", () => {
 			expect(store.preparedRecordingOperations()).toEqual([])
 		}))
 
-	it("rejects unreadable history but salvages malformed snapshot and journal contents", async () =>
+	it("protects malformed snapshots and rejects unreadable journals", async () =>
 		withDir(async dir => {
 			await writeFile(join(dir, "discoveries.json"), "{broken")
 			const persistence = new ScannerPersistence({ dir, logger, now })
-			expect((await persistence.load()).recoveryHealth).toBe("degraded")
+			await expect(persistence.load()).rejects.toThrow()
 			expect(persistence.recoveryHealth()).toBe("degraded")
+			await rm(join(dir, "discoveries.json"))
 			await writeFile(join(dir, "journal"), "not a directory")
 			const blocked = new ScannerPersistence({ dir, logger, now })
 			await expect(blocked.load()).rejects.toMatchObject({
@@ -410,9 +411,9 @@ describe("Task42 persistence authority health", () => {
 				join(dir, "journal/observations-20231114.jsonl"),
 				"bad\n{torn",
 			)
-			const state = await new ScannerPersistence({ dir, logger, now }).load()
-			expect(state.recoveryHealth).toBe("degraded")
-			expect(state.droppedLines).toBe(2)
+			const damaged = new ScannerPersistence({ dir, logger, now })
+			await expect(damaged.load()).rejects.toThrow()
+			expect(damaged.recoveryHealth()).toBe("degraded")
 		}))
 
 	it("marks conflicting prepared journal authority degraded without overwriting it in replay", async () =>

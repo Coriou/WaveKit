@@ -241,3 +241,45 @@ it("a failed overlapping save cannot reset a successful recovery to defaults", a
 		await h.service.stop()
 	}
 })
+
+it("refuses a deletion before it can erase evidence after the last journal number", async () => {
+	const { dir, id, file } = await seed()
+	const path = join(dir, "discoveries.json")
+	const snapshot = JSON.parse(await readFile(path, "utf8")) as {
+		lastSeq: number
+	}
+	snapshot.lastSeq = Number.MAX_SAFE_INTEGER - 1
+	await writeFile(path, JSON.stringify(snapshot))
+	const h = await start(dir)
+	try {
+		expect(h.service.status().stateIssue).toBeUndefined()
+		// The attempted deletion arrives before the final edit finishes writing.
+		await Promise.all([
+			h.service.patchDiscovery(id, { label: "last edit" }),
+			expect(h.service.deleteDiscovery(id)).rejects.toMatchObject({
+				statusCode: 503,
+			}),
+		])
+		await expect(
+			h.service.patchDiscovery(id, { keep: true }),
+		).rejects.toMatchObject({ statusCode: 503 })
+		expect(h.service.status().stateIssue).toBe("state-unreadable")
+		expect(h.service.getDiscovery(id)?.operator).toEqual({ label: "last edit" })
+		expect(await readFile(file, "utf8")).toBe("{}")
+	} finally {
+		await h.service.stop()
+	}
+	const reopened = await start(dir)
+	try {
+		expect(reopened.service.status().stateIssue).toBe("state-unreadable")
+		expect(reopened.service.getDiscovery(id)?.operator).toEqual({
+			label: "last edit",
+		})
+		await expect(reopened.service.deleteDiscovery(id)).rejects.toMatchObject({
+			statusCode: 503,
+		})
+	} finally {
+		await reopened.service.stop()
+	}
+	expect(await readFile(file, "utf8")).toBe("{}")
+})

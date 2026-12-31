@@ -61,6 +61,7 @@ import {
 	type AudioRoute,
 	type StreamFormat,
 } from "./audio-stream-server.js"
+import { decoderOptions } from "../decoders/decoder-process.js"
 import { csdrChildEnv } from "../decoders/csdr-buffers.js"
 import { signalDecoder } from "../decoders/process-tools.js"
 import { safeErrorFields } from "../decoders/safe-error-fields.js"
@@ -1874,7 +1875,7 @@ export class LiveDemodulator extends EventEmitter {
 	private spawnStage(command: string): ChildProcess {
 		if (this.options.spawnStage) return this.options.spawnStage(command)
 		return spawn("/bin/sh", ["-c", command], {
-			env: csdrChildEnv(),
+			...decoderOptions(csdrChildEnv()),
 			stdio: ["pipe", "pipe", "pipe"],
 			detached: process.platform !== "win32",
 		})

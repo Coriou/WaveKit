@@ -45,7 +45,7 @@ const uuid = (rand: () => number): string =>
 	`${hex(rand, 8)}-${hex(rand, 4)}-4${hex(rand, 3)}-8${hex(rand, 3)}-${hex(rand, 12)}`
 
 /** A prepared recording operation on `discoveryId` (journaled with the discovery, as Task 42). */
-function prepare(
+export function prepare(
 	store: DiscoveryStore,
 	discoveryId: string,
 	rand: () => number,

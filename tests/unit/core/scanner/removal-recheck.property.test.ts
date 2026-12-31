@@ -82,6 +82,8 @@ type FsPromises = typeof FsPromisesModule
 const sched = vi.hoisted(() => ({
 	count: 0,
 	due: [] as { at: number; run: () => void }[],
+	/** Calls that carry a step and have not settled: a caller may return before its last call does. */
+	carrying: new Set<Promise<unknown>>(),
 	tick: null as (() => Promise<void>) | null,
 	onUnlink: null as ((path: string) => void) | null,
 	onRecursive: null as ((path: string) => void) | null,
@@ -109,7 +111,7 @@ vi.mock("node:fs/promises", async importOriginal => {
 		const run = (): void => {
 			for (const step of due) step()
 		}
-		return result.then(
+		const carried = result.then(
 			value => {
 				run()
 				return value
@@ -119,6 +121,10 @@ vi.mock("node:fs/promises", async importOriginal => {
 				throw err
 			},
 		)
+		sched.carrying.add(carried)
+		const settled = (): boolean => sched.carrying.delete(carried)
+		void carried.then(settled, settled)
+		return carried
 	}
 	const gated =
 		<A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
@@ -914,6 +920,8 @@ async function interleaved<T>(
 		return await task()
 	} finally {
 		const late = sched.due.splice(0)
+		// A step carried by a call nobody waited for still belongs to this step, not the next one.
+		await Promise.allSettled(sched.carrying)
 		// The task made fewer calls: the rest run after it (sequentially).
 		for (const d of late) d.run()
 	}
@@ -1110,25 +1118,50 @@ const fromOld = (il: Interleave | null): Interleave[] =>
  * an analog publication revisiting an older observation, then a delete that reached a file
  * another live discovery still listed.
  */
-const FIXED: { name: string; run: Run; steps: Step[] }[] = [false, true].map(
-	protection => ({
-		name: `seed 155921 counterexample (${protection ? "with" : "without"} a protection port)`,
-		run: { protection, full: null },
+interface Fixed {
+	name: string
+	run: Run
+	steps: Step[]
+}
+const FIXED: Fixed[] = [
+	...[false, true].map(
+		(protection): Fixed => ({
+			name: `seed 155921 counterexample (${protection ? "with" : "without"} a protection port)`,
+			run: { protection, full: null },
+			steps: [
+				{ k: "ingest" },
+				{ k: "merge", s: 1, m: 0 },
+				{
+					k: "retention",
+					mode: "age",
+					victim: 0,
+					il: fromOld({ at: 0, step: { k: "list", f: 0, by: 7 } }),
+				},
+				{ k: "recAnalog", d: 0, by: null },
+				{ k: "delete", d: 0, il: fromOld(null) },
+				{ k: "mark", d: 0 },
+			],
+		}),
+	),
+	{
+		// On Linux the 24th call of the first removal settles after that removal returned.
+		name: "seed -1858836384 counterexample (a step carried past the end of a removal)",
+		run: { protection: false, full: null },
 		steps: [
 			{ k: "ingest" },
-			{ k: "merge", s: 1, m: 0 },
 			{
-				k: "retention",
-				mode: "age",
-				victim: 0,
-				il: fromOld({ at: 0, step: { k: "list", f: 0, by: 7 } }),
+				k: "delete",
+				d: 4,
+				il: [
+					{ at: 23, step: { k: "drop", d: 1 } },
+					{ at: 0, step: { k: "list", f: 0, by: 3 } },
+				],
 			},
-			{ k: "recAnalog", d: 0, by: null },
-			{ k: "delete", d: 0, il: fromOld(null) },
-			{ k: "mark", d: 0 },
+			{ k: "recAnalog", d: 3, by: null },
+			{ k: "delete", d: 0, il: [{ at: 0, step: { k: "drop", d: 0 } }] },
 		],
-	}),
-)
+	},
+]
 
 async function scenario(opts: Run, steps: readonly Step[]): Promise<void> {
 	const base = await realpath(

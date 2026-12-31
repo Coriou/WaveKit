@@ -12,6 +12,8 @@ x-logging: &logging
 services:
   # ---------- standalone Docker application (no SDR++ dependency) ----------
   wavekit-app:
+    cap_drop: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
     profiles: ["app"]
     image: ${WAVEKIT_APP_IMAGE:-wavekit:local-core}
     build:
@@ -77,6 +79,8 @@ services:
       start_period: 60s
 
   wavekit-api:
+    cap_drop: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
     profiles: ["dev"]
     image: wavekit:dev-core
     build:
@@ -119,12 +123,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-    cap_add:
-      - SYS_NICE
-      - NET_RAW
 
   # ---------- prod-single-host profile ----------
   wavekit-full:
+    cap_drop: [NET_RAW]
     profiles: ["prod-single-host"]
     image: ghcr.io/coriou/wavekit:latest
     container_name: wavekit
@@ -158,9 +160,6 @@ services:
         limits:
           cpus: "2"
           memory: 1G
-    cap_add:
-      - SYS_NICE
-      - NET_RAW
     security_opt:
       - "no-new-privileges:true"
 
@@ -186,6 +185,7 @@ services:
       start_period: 20s
 
   wavekit-core-prod:
+    cap_drop: [NET_RAW]
     profiles: ["prod-distributed"]
     image: ghcr.io/coriou/wavekit:latest-core
     container_name: wavekit-core-prod
@@ -216,9 +216,6 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
-    cap_add:
-      - SYS_NICE
-      - NET_RAW
     security_opt:
       - "no-new-privileges:true"
 
@@ -247,6 +244,8 @@ services:
   # Caddy shares this service's network namespace, so the three HTTPS ports are
   # published here. Backend HTTP, raw audio TCP and the RTL-TCP relay are not.
   wavekit-protected:
+    cap_drop: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
     profiles: ["protected"]
     image: ${WAVEKIT_APP_IMAGE:-wavekit:local-core}
     build:

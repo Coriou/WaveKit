@@ -3,7 +3,9 @@
  * Both sides validate what they receive; an invalid message is a worker failure (main) or a
  * broken mirror (worker), never a crash of the core.
  */
-import type { MirrorCounts, SnapshotHead } from "./snapshot-mirror.js"
+import type { FileHandle } from "node:fs/promises"
+import type { SnapshotHead } from "./snapshot-output.js"
+import type { MirrorCounts } from "./snapshot-mirror.js"
 
 /**
  * Journal lines in seq order. Every request but `commit` is acknowledged by one `applied`
@@ -20,10 +22,12 @@ export interface RemoveRequest {
 	observations: string[]
 	charged: number
 }
-/** Replace the mirror with a snapshot file text the main thread wrote, at `seq`. */
+/** Read the committed inode and apply the changes buffered since capture. */
 export interface ResetRequest {
 	type: "reset"
-	text: string
+	file: FileHandle
+	counts: MirrorCounts
+	deltas: (LinesRequest | RemoveRequest)[]
 	seq: number
 	charged: number
 }
@@ -61,6 +65,7 @@ export type SnapshotFailReason =
 
 export interface AppliedResponse {
 	type: "applied"
+	broken?: boolean
 	charged: number
 }
 export interface WrittenResponse {
@@ -90,7 +95,8 @@ interface Loose {
 	charged?: unknown
 	discoveries?: unknown
 	observations?: unknown
-	text?: unknown
+	file?: unknown
+	deltas?: unknown
 	seq?: unknown
 	head?: unknown
 	counts?: unknown
@@ -131,10 +137,10 @@ function isHead(v: unknown): v is SnapshotHead {
 		isRecord(v) &&
 		nonNegInt(v.lastSeq) &&
 		typeof v.savedAt === "string" &&
-		(v.corrections === undefined || typeof v.corrections === "string") &&
-		typeof v.recordingOperations === "string" &&
-		(v.aliases === null || typeof v.aliases === "string") &&
-		(v.heldRecordings === undefined || typeof v.heldRecordings === "string") &&
+		(v.corrections === undefined || strings(v.corrections)) &&
+		strings(v.recordingOperations) &&
+		(v.aliases === undefined || strings(v.aliases)) &&
+		(v.heldRecordings === undefined || strings(v.heldRecordings)) &&
 		(v.heldOverflow === undefined || typeof v.heldOverflow === "string")
 	)
 }
@@ -154,7 +160,20 @@ export function isSnapshotWorkerRequest(
 			)
 		case "reset":
 			return (
-				typeof v.text === "string" && nonNegInt(v.seq) && nonNegInt(v.charged)
+				isRecord(v.file) &&
+				"createReadStream" in v.file &&
+				isRecord(v.counts) &&
+				nonNegInt(v.counts.discoveries) &&
+				nonNegInt(v.counts.observations) &&
+				Array.isArray(v.deltas) &&
+				v.deltas.every(
+					(d: unknown) =>
+						isRecord(d) &&
+						(d.type === "lines" || d.type === "remove") &&
+						isSnapshotWorkerRequest(d),
+				) &&
+				nonNegInt(v.seq) &&
+				nonNegInt(v.charged)
 			)
 		case "snapshot":
 			return (

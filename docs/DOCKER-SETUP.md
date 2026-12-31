@@ -56,6 +56,37 @@ normal runtime; `protected` is the opt-in TLS reference deployment.
 | `demod-test`       | `demod-test`                                    | Interactive shell with decoder + audio tooling                                     |
 | `protected`        | `wavekit-protected` + `wavekit-protected-caddy` | Opt-in protected mode behind Caddy TLS ([reference](#protected-reference-profile)) |
 
+### Decoder permissions
+
+In `final-core` and `final`, Node launches decoder processes and their shell
+pipelines under the `decoder` account (UID and GID 61031). The core services
+drop `NET_RAW` and prevent privilege gains on exec. The USB profile still
+opens the dongle in the separate SDR host. The relay uses ordinary TCP.
+
+Node stays root so it can read, link and prune recordings from earlier
+images. For native per-call WAVs, DSD-FME creates its temporary file and
+renames it directly in `wavDir` or `perCallRecordingDir`. Give each decoder
+a dedicated recording folder. A compromised decoder can replace or delete
+files in that folder, including old calls. Decoders share the same account.
+
+Node grants group write and search access only when it creates a recording
+folder, including a scanner probe folder. It passes the folder by descriptor
+so parent folders can stay private. Node leaves the owner, group and mode
+of existing folders unchanged. On an existing folder or if the grant fails,
+Node tries to create a file as UID 61031. If permission is denied, it logs a
+warning and runs just that DSD-FME pipeline as root.
+
+To keep the pipeline unprivileged on a Linux bind mount, grant UID 61031
+write and search access to the dedicated recording directory on the host.
+For example, on a filesystem with POSIX ACLs, run
+`setfacl -m u:61031:wx ./decoded_calls` from the Compose directory. Check
+that UID 61031 is appropriate on the host first. The mount must support
+file creation and renaming. Changing images does not undo permissions you
+grant or change the owners of files already recorded.
+
+The [state format rules](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state)
+still apply across releases.
+
 ### dev profile
 
 The Makefile wraps the common lifecycle:
@@ -342,6 +373,26 @@ the SDR dongle. It is NOT part of the root `compose.yaml` and uses its own
 `Dockerfile` plus the `make sdr-host-*` Makefile targets. See
 [SDR host setup](SDR-HOST-SETUP.md) and the
 [fresh-card Pi guide](../packages/sdr-host/README.md).
+
+## Refreshing image and CI pins
+
+Both Dockerfiles use Docker Hub image **index** digests. To update a base,
+run `docker buildx imagetools inspect debian:bookworm-slim` (or the chosen
+Node or Rust tag). Check for both `linux/amd64` and `linux/arm64` and copy
+the top-level `Digest` after `@` in the matching image arguments. Keep
+the two Dockerfiles in sync. The Dockerfile frontend uses the same procedure
+with `docker/dockerfile:1.7`.
+
+For s6-overlay choose a [publisher release](https://github.com/just-containers/s6-overlay/releases).
+Update the version and the SHA-256 values in [the shared installer](../docker/scripts/install-s6.sh)
+from its `s6-overlay-{noarch,x86_64,aarch64}.tar.xz.sha256` assets. The
+build checks both downloads before extracting either. Native sources use
+Git commit IDs. Package repositories still supply distribution updates.
+
+For each action in the two [CI workflows](../.github/workflows/), open
+the desired release in its upstream repository and copy the full commit
+SHA for that tag into `uses`. Keep the version comment alongside it.
+Run `pnpm exec vitest run tests/unit/docker/build-inputs.test.ts`.
 
 ## Service architecture
 

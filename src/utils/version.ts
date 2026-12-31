@@ -7,6 +7,7 @@
  * - 27.3: THE Configuration SHALL support specifying minimum and maximum versions per decoder type
  */
 
+import { decoderOptions } from "../decoders/decoder-process.js"
 import { execSync } from "node:child_process"
 
 /**
@@ -224,6 +225,7 @@ export function detectDecoderVersion(
 	try {
 		// Execute the version command
 		const output = execSync(`${config.command} ${config.args.join(" ")}`, {
+			...decoderOptions(),
 			encoding: "utf-8",
 			timeout: 5000,
 			stdio: ["pipe", "pipe", "pipe"],
