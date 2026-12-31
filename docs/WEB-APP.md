@@ -538,6 +538,8 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   for a wait over 10 s. Each wait is the one the core asked for (at least 0.25 s; 0.5, 1, then 2 s
   when it names none) plus up to 20 % random jitter, so a single wait can reach 12 s. If retrying
   stops, Activity shows `rate limited, retry in N s` (or `rate limited, retry later`).
+  The open list keeps trying in the background. Closing the drawer or changing the search
+  cancels outstanding page requests and their retries.
   While the core is still opening its Activity store, the drawer says `Activity is starting…`; if
   an open failed and the core is retrying, it says `Activity store unavailable, retrying`. It checks
   again every 3 s and loads the list by itself once the store opens.
@@ -741,6 +743,13 @@ answer within 15 s in all it says so with **Retry**, so it never stays on `Loadi
 Recordings, the list's count and its **All / Kept** switch are hidden until you go Back, so Back
 returns to the list exactly as you left it.
 
+For a digital call just ended, the Activity details stay visible during **Saving**. Once
+the file settles, the view checks that exact recording with the receiver. It checks again
+each time you open the call, including from Recordings or the player's next step. Only a
+confirmed file gets **Play**, **Keep** and **Download**. If the receiver cannot answer,
+choose **Retry**. A missing file leaves the Activity details without a player. A kept
+call still opens from Recordings after its Activity entry expires.
+
 From the top: what it is (`FM voice`, `DMR voice`) and the time it began (with the date when it is
 not today; the start of the signal when the core measured it, else the recording's own start, from
 its Recordings entry; an older scanner recording whose file is not listed says `Kept at` and that
@@ -853,8 +862,9 @@ for the full player shrinks it to one line: play/pause, the title over a progres
 Known gap: an Activity row of a scanner recording whose file was deleted since still shows its play
 disc, and playing it fails with `This recording is no longer on the receiver`.
 
-**Keep** works when WaveKit can name the file, which for a digital-voice call needs it loaded in
-Recordings; otherwise it says to keep it from there. When WaveKit does not know yet whether a file
+**Keep** works when WaveKit can name the file. The digital call view gets that name from
+the receiver even for an older file outside the loaded list. Other controls can ask you
+to keep the file from Recordings. When WaveKit does not know yet whether a file
 is kept, **Keep** never shows it as not kept: pressing it keeps the file and shows the answer.
 
 Live audio in this tab is muted while a recording plays or loads to play, and comes back as soon as

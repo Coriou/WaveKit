@@ -633,6 +633,52 @@ describe("ActivityFeed panel states (slow and failing core)", () => {
 		vi.useRealTimers()
 	})
 
+	it.each(["stop", "replace"] as const)(
+		"cancels a throttled snapshot on %s",
+		async change => {
+			vi.useFakeTimers()
+			const { feed, urls, subscribes } = setup(url =>
+				url.includes("old")
+					? new Response("{}", { status: 429, headers: { "Retry-After": "1" } })
+					: page([summary(1)], null, 1),
+			)
+			const pending = feed.setQuery({ text: "old" })
+			await vi.advanceTimersByTimeAsync(100)
+			if (change === "stop") feed.stop()
+			else await feed.setQuery({ text: "new" })
+			await vi.advanceTimersByTimeAsync(6000)
+			await pending
+			expect(urls.filter(url => url.includes("old"))).toHaveLength(1)
+			expect(subscribes()).toHaveLength(change === "stop" ? 0 : 1)
+			feed.dispose()
+		},
+	)
+
+	it("restores the open list and its live subscription after the client's 429 retries run out", async () => {
+		vi.useFakeTimers()
+		let reads = 0
+		const { feed, subscribes } = setup(() =>
+			++reads <= 4
+				? new Response("{}", { status: 429, headers: { "Retry-After": "1" } })
+				: page([summary(1)], null, 1),
+		)
+		const pending = feed.setQuery({})
+		await vi.advanceTimersByTimeAsync(3800)
+		await pending
+		expect(feed.get().status).toBe("error")
+		expect(subscribes()).toHaveLength(0)
+		await vi.advanceTimersByTimeAsync(2000)
+		expect(feed.get()).toMatchObject({
+			status: "live",
+			error: null,
+			retryAt: null,
+		})
+		expect(feed.get().items).toHaveLength(1)
+		expect(subscribes()).toHaveLength(1)
+		expect(reads).toBe(5)
+		feed.dispose()
+	})
+
 	it("does not retry by itself when Activity is off, and stop() clears a planned retry", async () => {
 		vi.useFakeTimers()
 		let status = 404

@@ -1,6 +1,7 @@
 {
 	"$comment": "Which documentation page describes which code. scripts/check-docs.mjs fails when code changes without its page, unless each commit that touched it carries a 'Docs: none' or 'Docs: <page>' trailer. Paths are prefixes from the repository root; a file belongs to the entry with the longest matching prefix, and any one page of that entry satisfies it. tests/unit/repo/doc-map-coverage.test.ts fails when a code area has no entry.",
 	"entries": [
+		{ "code": ["scripts/bench/symbol-clock."], "docs": ["docs/PERFORMANCE.md"] },
 		{
 			"code": [
 				"web/build/",

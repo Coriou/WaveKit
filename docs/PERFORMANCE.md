@@ -1531,3 +1531,24 @@ fill only while their reader is behind, so neither adds latency in steady state.
 - Each channel's output queue (`channelizer.channelQueueMs`, bound 50-2 000 ms) is meant to hold
   1 000 ms: 384 KB for a 48 kHz cf32 channel (384 KB/s), 96 KB for s16 audio, 3.8 MB for ten cf32
   channels. That is its default; the budget harness can override it with `--channel-queue-ms`.
+
+### Checking the symbol clock with synthetic IQ
+
+[The clock probe](../scripts/bench/symbol-clock.py) measures sample counts and symbol timing
+separately. Bundle [the adapters](../scripts/bench/symbol-clock.mjs) from the repository root
+with the build command below. Put the bundle and the Python script together in an isolated
+core image and run `python3 symbol-clock.py` there. It needs no network or receiver.
+
+```sh
+pnpm exec esbuild scripts/bench/symbol-clock.mjs --bundle --platform=node --format=cjs \
+  --define:import.meta.url='"file:///app/dist/trial.cjs"' --outfile=trial.cjs
+```
+
+The input repeats four deviations at 4,800 symbols/s for a minute. Their 1,200 Hz
+fundamental survives the 8 kHz voice path. The probe fits its phase in five intact
+eight-second spans and checks a +490 ppm control. A short file alone cannot establish a
+fast clock. For example, six missing 14 ms blocks remove 4,032 frames at 48 kHz, even
+when the remaining symbols are exactly on time. The wideband scanner fills those gaps
+with silence. The channel recorder marks them and writes only complete 10 ms blocks.
+The raw csdr mixer and filter also retain a short tail at EOF. The probe prints the
+actual counts before and after SoX so this loss can be distinguished from drift.

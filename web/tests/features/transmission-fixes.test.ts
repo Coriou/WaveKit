@@ -12,6 +12,7 @@ import type {
 import type { TransmissionMember } from "../../src/features/transmission/contract.ts"
 import { refText } from "../../src/features/transmission/contract.ts"
 import {
+	callDetails,
 	firstTime,
 	groupOf,
 	loadTransmission,
@@ -250,21 +251,129 @@ describe("3. the dock opens what plays", () => {
 		expect(playingTransmission({ id: null, queue: null }, lists([]))).toBeNull()
 	})
 
-	it("a recording the list has not loaded is read with a keyed recordings query", async () => {
+	const name = "20261231_142000_00001_YSF_GROUP_TGT_2081_SRC_103.wav"
+	const key = `dsd~${name}`
+	const id = `dsd:0~${name}`
+	const exact = `/api/transmissions/rec%3A${key}`
+	const startedAt = "2026-11-23T17:30:36.000Z"
+	const file = recording({ id, key, startedAt })
+	const served = {
+		kind: "voice-digital",
+		privacy: "clear",
+		raw: { recording: file },
+		artefacts: [{ kind: "audio", id: key, inventoryId: id }],
+	}
+	const call = () =>
+		row({
+			kind: "decoder-reception",
+			protocol: "ysf",
+			recording: { id: key, durationMs: 4000 },
+			fields: [{ key: "talkgroup", label: "Talkgroup", value: "2081" }],
+		})
+
+	it("checks the exact digital key on every open, even beyond the newest page or on a cached player step", async () => {
 		expect(recordingQueryOf("scan:d_A~x.wav")).toEqual({
 			discoveryId: "d_A",
 			limit: 200,
 		})
-		expect(recordingQueryOf("dsd~call-1")).toEqual({ limit: 200 })
-		const { api, calls } = scripted(call => {
-			const url = new URL(call.url, "http://core")
-			if (url.pathname === "/api/recordings")
-				return json(200, { items: [recording()], nextCursor: null })
-			return json(404, { error: { code: "NOT_FOUND", message: "x" } })
+		let status = 200
+		const { api, calls } = scripted(() => json(status, served))
+		const ref = { recording: key }
+		const deps = { api, recordings: () => [file], cached: true }
+		const t = await loadTransmission(ref, deps)
+		expect(t.artefacts[0]).toMatchObject({ id: key, inventoryId: id })
+		status = 404
+		await expect(loadTransmission(ref, deps)).rejects.toBeInstanceOf(
+			TransmissionNotFoundError,
+		)
+		status = 503
+		await expect(loadTransmission(ref, deps)).rejects.toMatchObject({
+			status: 503,
 		})
-		const t = await loadTransmission({ recording: "dsd~call-1" }, { api })
-		expect(t.refs.recordingKeys).toEqual(["dsd~call-1"])
-		expect(calls[0]?.url).toContain("limit=200")
+		expect(calls.map(c => c.url)).toEqual([exact, exact, exact])
+	})
+
+	it("checks a held kept file even after its Activity link has been pruned", async () => {
+		const url = `/api/recordings/${encodeURIComponent(id)}/file`
+		let status = 200
+		const { api, calls } = scripted(
+			c => new Response(null, { status: c.url === url ? status : 404 }),
+		)
+		const kept = { ...file, kept: true, activityEventId: null }
+		const open = () =>
+			loadTransmission(
+				{ recording: key },
+				{ api, recordings: () => [kept], cached: true },
+			)
+		expect((await open()).artefacts[0]).toMatchObject({ id: key, kept: true })
+		status = 404
+		await expect(open()).rejects.toBeInstanceOf(TransmissionNotFoundError)
+		status = 503
+		await expect(open()).rejects.toMatchObject({ status: 503 })
+		expect(calls.map(c => [c.method, c.url])).toEqual(
+			Array(3).fill(["HEAD", url]),
+		)
+	})
+
+	it("shows the recording start from both entry points when Activity dates the call end", async () => {
+		const summary = call()
+		const { api } = scripted(c =>
+			c.url === exact ? json(200, served) : json(404, {}),
+		)
+		const times = { startedAt, endedAt: summary.producedAt, durationMs: 4000 }
+		expect(await loadTransmission({ recording: key }, { api })).toMatchObject(
+			times,
+		)
+		expect(
+			await loadTransmission({ event: summary.eventId }, { api, summary }),
+		).toMatchObject(times)
+	})
+
+	it("keeps the call details through Saving, one confirmation, removal and a retryable outage", async () => {
+		const summary = call()
+		const preview = callDetails(summary)
+		expect(preview.artefacts).toEqual([])
+		expect(preview.identity?.talkgroup).toBe("2081")
+		let status = 200
+		const { api, calls } = scripted(c =>
+			c.url === exact ? json(status, served) : json(404, {}),
+		)
+		const open = () =>
+			loadTransmission(
+				{ event: summary.eventId },
+				{ api, summary, cached: true, recordings: () => [file] },
+			)
+		const t = await open()
+		expect(t.artefacts[0]).toMatchObject({ id: key, inventoryId: id })
+		expect(t.identity).toEqual(preview.identity)
+		expect(t.channel).toEqual(preview.channel)
+		status = 404
+		const missing = await open()
+		expect(missing.artefacts).toEqual([])
+		expect(missing.noAudioReason).toBe("not-listed")
+		status = 503
+		await expect(open()).rejects.toMatchObject({ status: 503 })
+		expect(calls.filter(c => c.url === exact)).toHaveLength(3)
+		expect(calls.some(c => c.url.startsWith("/api/recordings"))).toBe(false)
+	})
+
+	it.each([
+		{ privacy: "unproven" },
+		{ privacy: "encrypted" },
+		{ artefacts: [] },
+		{ raw: { recording: { ...file, key: "dsd~other" } } },
+		{ raw: { recording: { ...file, activityEventId: "other" } } },
+		{ artefacts: [{ kind: "audio", id: key, inventoryId: "other" }] },
+	])("withholds unconfirmed call audio (%j)", async override => {
+		const summary = call()
+		const { api } = scripted(c =>
+			c.url === exact ? json(200, { ...served, ...override }) : json(404, {}),
+		)
+		const t = await loadTransmission(
+			{ event: summary.eventId },
+			{ api, summary },
+		)
+		expect(t.artefacts).toEqual([])
 	})
 
 	it('says "Not found" with a reason, never "no longer kept"', async () => {

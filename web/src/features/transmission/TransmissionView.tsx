@@ -37,7 +37,11 @@ import { RecIcon } from "../recordings/icons.tsx"
 import { formatBytes } from "../recordings/model.ts"
 import type { TransmissionDto, TransmissionMember } from "./contract.ts"
 import { parseRef, refText } from "./contract.ts"
-import { loadTransmission, TransmissionNotFoundError } from "./load.ts"
+import {
+	callDetails,
+	loadTransmission,
+	TransmissionNotFoundError,
+} from "./load.ts"
 import type { OpenTransmission } from "./nav.ts"
 import {
 	activityLists,
@@ -327,7 +331,7 @@ export function retryGate(): {
 
 type LoadState =
 	| { status: "loading" }
-	| { status: "ready"; t: TransmissionDto }
+	| { status: "ready"; t: TransmissionDto; checking?: boolean; failed?: string }
 	| { status: "missing"; reason: string }
 	| { status: "error"; error: string }
 
@@ -349,6 +353,13 @@ export function TransmissionView({
 	const back = useRef<HTMLButtonElement>(null)
 	const view = useRef<HTMLElement>(null)
 	const key = refText(open.ref)
+	const callKey = open.summary?.recording?.id
+	const digital = callKey?.startsWith("dsd~") === true
+	const settling = useRecordingSaving(digital ? callKey : null)
+	const retry = () => {
+		gate.retry()
+		setAttempt(n => n + 1)
+	}
 	// the ref's text is its identity; the summary only seeds the first read
 	const opened = useRef(open)
 	opened.current = open
@@ -384,8 +395,19 @@ export function TransmissionView({
 	}, [])
 
 	useEffect(() => {
+		// The row already holds the facts. Wait for the shared settle timer or a
+		// catalogue notice, then keep Saving in place through the exact lookup.
+		const preview =
+			digital && opened.current.summary
+				? callDetails(opened.current.summary)
+				: null
+		setState(
+			preview
+				? { status: "ready", t: preview, checking: true }
+				: { status: "loading" },
+		)
+		if (settling) return
 		const abort = new AbortController()
-		setState({ status: "loading" })
 		loadTransmission(opened.current.ref, {
 			api: data.api,
 			recordings: () => data.recordings.get().items,
@@ -400,6 +422,10 @@ export function TransmissionView({
 			},
 			(e: unknown) => {
 				if (abort.signal.aborted) return
+				if (preview) {
+					setState({ status: "ready", t: preview, failed: errorMessage(e) })
+					return
+				}
 				setState(
 					e instanceof TransmissionNotFoundError
 						? { status: "missing", reason: e.reason }
@@ -408,7 +434,7 @@ export function TransmissionView({
 			},
 		)
 		return () => abort.abort()
-	}, [data, key, attempt])
+	}, [data, key, attempt, callKey, settling])
 
 	const host = open.origin.host
 	const audioId =
@@ -461,20 +487,21 @@ export function TransmissionView({
 						data-wk-load-failed=""
 					>
 						Could not load this transmission: {state.error}{" "}
-						<button
-							type="button"
-							className="wkt-link"
-							onClick={() => {
-								gate.retry()
-								setAttempt(n => n + 1)
-							}}
-						>
+						<button type="button" className="wkt-link" onClick={retry}>
 							Retry
 						</button>
 					</p>
 				)}
 				{state.status === "ready" && (
-					<Ready t={state.t} host={host} onPicked={focusBack} />
+					<Ready
+						t={state.t}
+						host={host}
+						onPicked={focusBack}
+						checking={state.checking === true}
+						failed={state.failed ?? null}
+						retry={retry}
+						call={digital}
+					/>
 				)}
 			</div>
 		</section>
@@ -483,10 +510,18 @@ export function TransmissionView({
 
 function Ready({
 	t,
+	checking,
+	failed,
+	retry,
+	call,
 	host,
 	onPicked,
 }: {
 	t: TransmissionDto
+	checking: boolean
+	failed: string | null
+	retry: () => void
+	call: boolean
 	host: "recordings" | "activity"
 	/** A Conversation row was picked: focus goes to Back (that row turns disabled). */
 	onPicked: () => void
@@ -540,8 +575,12 @@ function Ready({
 				{name !== null && mhz !== null && <p className="wkt-sub">{mhz} MHz</p>}
 			</header>
 
-			<section className="wkt-listen" aria-label="Listen">
-				{audio !== null && saving ? (
+			<section
+				className="wkt-listen"
+				data-call={call || undefined}
+				aria-label="Listen"
+			>
+				{checking || (audio !== null && saving) ? (
 					<div className="wkt-listen-row">
 						<SavingDisc />
 						{/* the waveform's height, held: the swap to Play moves nothing */}
@@ -565,14 +604,39 @@ function Ready({
 						</div>
 					</div>
 				) : (
-					<p className="wkt-note">{noAudio}</p>
+					<p
+						className="wkt-note"
+						data-tone={failed ? "warn" : undefined}
+						role="status"
+					>
+						{failed ? (
+							<>
+								Could not load this transmission: {failed}{" "}
+								<button type="button" className="wkt-link" onClick={retry}>
+									Retry
+								</button>
+							</>
+						) : (
+							noAudio
+						)}
+					</p>
 				)}
 			</section>
 
-			<div className="wkt-actions">
+			<div className="wkt-actions" data-call={call || undefined}>
+				{call && audio === null && (
+					<>
+						<span aria-hidden="true" />
+						<span aria-hidden="true" />
+					</>
+				)}
 				{audio !== null && !saving && (
 					<>
-						<KeepButton id={audio.id} title={title} kept={audio.kept} />
+						<KeepButton
+							id={audio.inventoryId ?? audio.id}
+							title={title}
+							kept={audio.kept}
+						/>
 						<a
 							className="wk-btn"
 							data-variant="outline"

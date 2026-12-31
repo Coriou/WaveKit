@@ -99,7 +99,7 @@ const path = (route: string, id: string) =>
 	route.replace(":id", encodeURIComponent(id))
 
 const nullableString = z.string().nullable().catch(null)
-const itemSchema = z
+export const recordingItemSchema = z
 	.object({
 		id: z.string(),
 		kind: z.enum(RECORDING_INVENTORY_KINDS as [RecordingInventoryKind]),
@@ -406,7 +406,7 @@ export class RecordingsStore extends PagedFeed<
 					})
 				const items: RecordingInventoryItem[] = []
 				for (const raw of page.data.items) {
-					const item = itemSchema.safeParse(raw)
+					const item = recordingItemSchema.safeParse(raw)
 					if (item.success) items.push(item.data as RecordingInventoryItem)
 				}
 				// a listed file is served: a row linking it plays now

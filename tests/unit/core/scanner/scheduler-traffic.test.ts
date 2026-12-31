@@ -660,8 +660,18 @@ describe("carriers flapping in short gaps are never followed as traffic", () => 
 		// hold hears a flap (flapHolds). One that starts after its hop's first visit ended
 		// ((hop + 1) dwells) is a call whose onset was seen: its first flap may be unpaired (one
 		// flap in its first hold), so that hold rests once its length (KNOWN_CALL_REST_FACTOR) and
-		// the flap rest starts with its second hold: one hold more.
-		const known = startMs >= (hop + 1) * DWELL_MS ? 1 : 0
+		// the flap rest starts with its second hold: one hold more. So does one whose gap falls in
+		// that first visit: its reopening is an onset too.
+		const firstEndMs = (hop + 1) * DWELL_MS
+		const firstStartMs = firstEndMs - DWELL_MS
+		const lastOffMs =
+			startMs +
+			Math.floor((firstEndMs - startMs) / (onMs + offMs)) * (onMs + offMs) -
+			offMs
+		const offInFirst = [lastOffMs, lastOffMs + onMs + offMs].some(
+			t => t >= startMs + onMs && t < firstEndMs && t + offMs > firstStartMs,
+		)
+		const known = startMs >= firstEndMs || offInFirst ? 1 : 0
 		const most =
 			onMs + offMs < Math.min(hops * DWELL_MS, WATCH_MS)
 				? flapHolds(hops, 300_000) + known
@@ -694,6 +704,13 @@ describe("carriers flapping in short gaps are never followed as traffic", () => 
 	// the reopening 581 ms later (a flap) and the carrier rests: 4 holds in 300 s.
 	it("a carrier flapping 2 s on / 581 ms off is not probed on every visit", () => {
 		flapCase(4, 2, 2_000, 581, 16_991)
+	})
+
+	// Regression (fast-check seed 707899016, path "69:14:7:6:6"): 7 hops, 5532 ms on / 442 ms off
+	// from the start. Its first gap falls in its hop's first visit (4600 to 5750 ms), so the
+	// reopening is a call's onset: one hold more (5), then the flap rest.
+	it("a carrier whose first gap falls in its hop's first visit gets one hold more", () => {
+		flapCase(7, 4, 5_532, 442, 0)
 	})
 
 	// Regressions (fast-check seed -258117743, path "61:17:7:7:27:12", and seed 1911586836): 6

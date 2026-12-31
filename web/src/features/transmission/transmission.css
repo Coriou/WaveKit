@@ -69,6 +69,14 @@
 		color: var(--wk-text-2);
 		font-variant-numeric: tabular-nums;
 	}
+	/* Hold the waveform, its times line and the actions through a call lookup or refusal. */
+	.wkt-listen[data-call] {
+		font-size: var(--wk-fs-2xs);
+		min-height: calc(72px + 4px + 1lh);
+	}
+	.wkt-actions[data-call] {
+		min-height: var(--wk-h-lg);
+	}
 	.wkt-listen-row {
 		display: flex;
 		align-items: flex-start;

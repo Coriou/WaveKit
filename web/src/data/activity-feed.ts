@@ -311,6 +311,8 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 	private inbox: ActivitySummary[] = []
 	private timer: ReturnType<typeof setTimeout> | null = null
 	private generation = 0
+	/** Snapshot and older pages share a lifetime, including waits between 429 retries. */
+	private reads = new AbortController()
 	private subId = ""
 	/** The snapshot's page token, kept while paging continues from the cache's own (see reopenPaging). */
 	private fallbackToken: string | null = null
@@ -406,6 +408,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 	async reload(): Promise<void> {
 		const generation = ++this.generation
 		this.stopLive()
+		this.reads.abort()
 		this.clearTimers()
 		const query = this.get().query
 		if (query === null) {
@@ -419,6 +422,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 			}))
 			return
 		}
+		this.reads = new AbortController()
 		// A reload invalidates any older-page request in flight (its generation check drops it), so the
 		// paging flag it set must clear here or loadMore() would stay blocked.
 		this.update(s => ({
@@ -641,6 +645,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 	stop(): void {
 		this.generation += 1
 		this.stopLive()
+		this.reads.abort()
 		this.clearTimers()
 		if (this.get().busy || this.get().retryAt !== null)
 			this.update(s => ({ ...s, busy: false, retryAt: null }))
@@ -687,6 +692,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		return this.api
 			.request<unknown>("GET", "/api/activity", undefined, {
 				query: q,
+				signal: this.reads.signal,
 				timeoutMs: this.timeoutMs,
 			})
 			.then(body => {

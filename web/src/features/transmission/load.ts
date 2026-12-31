@@ -1,10 +1,9 @@
 // loadTransmission(ref): one transmission as the Transmission DTO, composed in the web from the recording, its Activity
 // record, its discovery, its observation and its neighbours. The core serves the same DTO at
-// GET /api/transmissions/:ref, but the view reads only its `copy` from it so far (transmissionCopy: optional, absent
-// from a core without the route). Only the first reads are required, under one overall deadline (they fail, the
-// read still running is aborted, and the view offers Retry); each optional one has its own short deadline and fails to "absent", so the view never waits
-// on it. One open reads a channel's recordings once (the file's folder is also its neighbours). This composition is
-// the only place that knows these calls, and it goes once the view reads the core's DTO whole.
+// GET /api/transmissions/:ref, which confirms digital calls by exact key and supplies analog copy links.
+// Required reads share a deadline. On failure, outstanding reads are aborted and the view offers Retry.
+// Optional reads have short individual deadlines and fall back to "absent".
+// One open reads a channel's recordings once (the file's folder is also its neighbours).
 import type {
 	ActivityRecord,
 	ActivitySummary,
@@ -14,6 +13,12 @@ import type {
 	RecordingInventoryPage,
 } from "@wavekit/api-types"
 
+import {
+	RECORDING_INVENTORY_ID,
+	RECORDINGS_FILE_ROUTE,
+} from "@wavekit/api-types"
+import { z } from "zod/v4"
+import { recordingItemSchema } from "../../data/recordings-store.ts"
 import type { ApiClient } from "../../data/api-client.ts"
 import {
 	noteRecordingItems,
@@ -128,14 +133,13 @@ export class TransmissionNotFoundError extends Error {
 /** The reasons a ref is not found, in words. */
 export const NOT_FOUND_WORDS = {
 	recordingInFolder: "The receiver does not list this recording in its channel",
-	recordingNewest:
-		"This recording is not among the receiver's newest, and the receiver cannot look one up by name yet",
+	recordingNewest: "Its recording is not listed on the receiver",
 	event: "Activity holds no event under this name",
 	observation: "Only an observation of a recording loaded here can be opened",
 } as const
 
 export interface LoadTransmissionDeps {
-	api: Pick<ApiClient, "get">
+	api: Pick<ApiClient, "get"> & Partial<Pick<ApiClient, "request">>
 	/** Recordings already loaded on screen (the Recordings list), searched before any read. */
 	recordings?: () => readonly RecordingInventoryItem[]
 	/** The Activity row it was opened from, when it was. */
@@ -160,6 +164,9 @@ export async function loadTransmission(
 	deps: LoadTransmissionDeps,
 ): Promise<TransmissionDto> {
 	const now = deps.now ?? Date.now
+	// A held row or an earlier player step can outlive a call's recording.
+	const call = "recording" in ref ? ref.recording : deps.summary?.recording?.id
+	if (call?.startsWith("dsd~")) return compose(ref, deps)
 	if (deps.cached === true) {
 		const hit = cachedTransmission(ref, now())
 		if (hit !== undefined) return hit
@@ -167,6 +174,24 @@ export async function loadTransmission(
 	const dto = await compose(ref, deps)
 	remember(ref, dto, now())
 	return dto
+}
+
+const servedCall = z.object({
+	kind: z.literal("voice-digital"),
+	privacy: z.literal("clear"),
+	raw: z.object({ recording: recordingItemSchema }),
+	artefacts: z.array(
+		z.object({
+			kind: z.string(),
+			id: z.string(),
+			inventoryId: z.string().nullable(),
+		}),
+	),
+})
+
+/** Keep the call's own time, channel and parties when only its audio changes. */
+export function callDetails(summary: ActivitySummary): TransmissionDto {
+	return freezeDto(fromActivity(null, summary, new Set()))
 }
 
 async function compose(
@@ -206,9 +231,26 @@ async function composeWith(
 		const eventId = ref.event
 		let key: string | null
 		if (summary !== null) {
-			// with the row in hand both reads are optional and run at once, each under the optional deadline: the
-			// view renders from the row when they fail or are slow
 			const rowKey = summary.recording?.id ?? null
+			if (rowKey?.startsWith("dsd~")) {
+				const [read, file] = await Promise.all([
+					ctx.optional(() => ctx.activity(eventId, true)),
+					ctx.required(() => ctx.call(rowKey, eventId)),
+				])
+				if (!read) gone.add("activity")
+				if (!file) gone.add("audio")
+				const details = fromActivity(read, summary, gone)
+				if (file) {
+					Object.assign(details, recordingTimes(file, read, factsOf(file)))
+					details.recordingKind = file.kind
+					details.refs.recordingKeys = [rowKey]
+					details.raw.recording = structuredClone(file)
+					details.artefacts = [audioOf(file)]
+					details.noAudioReason = null
+				}
+				return freezeDto(details)
+			}
+			// For other rows both reads are optional. The view can render from the row alone.
 			const [read, rowItem] = await Promise.all([
 				ctx.optional(() => ctx.activity(eventId, true)),
 				rowKey !== null
@@ -407,14 +449,58 @@ class Reads {
 		}
 	}
 
+	/** One exact, fresh read, even when the file is older than the newest 200. */
+	async call(
+		key: string,
+		eventId?: string,
+	): Promise<RecordingInventoryItem | null> {
+		try {
+			// A kept clear file can outlive its Activity link. For that Recordings
+			// row, confirm the exact inventory file without downloading its audio.
+			const kept =
+				eventId === undefined
+					? this.loaded().find(r => r.kept && matchesCall(r, key))
+					: undefined
+			if (kept && this.#deps.api.request) {
+				await this.#deps.api.request(
+					"HEAD",
+					RECORDINGS_FILE_ROUTE.replace(":id", encodeURIComponent(kept.id)),
+					undefined,
+					this.#options(false),
+				)
+				return kept
+			}
+			const body = await this.#deps.api.get<unknown>(
+				`/api/transmissions/${encodeURIComponent(`rec:${key}`)}`,
+				this.#options(false),
+			)
+			const parsed = servedCall.safeParse(body)
+			if (!parsed.success) return null
+			const item = parsed.data.raw.recording as RecordingInventoryItem
+			if (
+				!matchesCall(item, key) ||
+				(eventId && item.activityEventId && item.activityEventId !== eventId)
+			)
+				return null
+			return parsed.data.artefacts.some(
+				a => a.kind === "audio" && a.id === key && a.inventoryId === item.id,
+			)
+				? item
+				: null
+		} catch (error) {
+			if ((error as { status?: number }).status === 404) return null
+			throw error
+		}
+	}
+
 	/**
-	 * A recording by key or id: the loaded list first, else the /api/recordings page its key names (its
-	 * channel's folder for a scanner key, the newest page for any other: the route has no by-key read).
+	 * Digital calls need fresh confirmation. Other recordings use the loaded list or their folder.
 	 */
 	async recording(
 		key: string,
 		optional = false,
 	): Promise<RecordingInventoryItem | null> {
+		if (key.startsWith("dsd~")) return this.call(key)
 		const match = (r: RecordingInventoryItem) => r.key === key || r.id === key
 		const known = this.loaded().find(match)
 		if (known) return known
@@ -558,6 +644,15 @@ function isCall(item: RecordingInventoryItem): boolean {
 	return item.kind === "dsd-fme-call" || item.kind === "dv-call"
 }
 
+function matchesCall(item: RecordingInventoryItem, key: string): boolean {
+	return (
+		isCall(item) &&
+		item.key === key &&
+		RECORDING_INVENTORY_ID.test(item.id) &&
+		item.id.replace(/^dsd:\d+~/, "dsd~") === key
+	)
+}
+
 /**
  * The recorder's tone, three states: from the facts; else, when the file was kept for its tone (`keptBy`
  * "own-tone"), heard but not stored; else not measured (and why).
@@ -687,6 +782,27 @@ const FLAG_NAMES: readonly (keyof Observation["flags"])[] = [
 	"edge",
 ]
 
+function recordingTimes(
+	item: RecordingInventoryItem,
+	record: ActivityRecord | null,
+	facts: RecordingFacts | null,
+) {
+	const timing =
+		item.signal ??
+		(record?.kind === "recording-change"
+			? (record.payload.signal ?? null)
+			: null)
+	const startedAt = timing?.startedAt ?? audioStartOf(item, facts)
+	const durationMs =
+		timing?.durationMs ?? item.durationMs ?? facts?.durationMs ?? null
+	const endedAt =
+		(timing === null ? facts?.endedAt : null) ??
+		(durationMs !== null
+			? new Date(Date.parse(startedAt) + durationMs).toISOString()
+			: null)
+	return { startedAt, durationMs, endedAt }
+}
+
 async function fromRecording(
 	item: RecordingInventoryItem,
 	record: ActivityRecord | null,
@@ -719,19 +835,6 @@ async function fromRecording(
 		gone.add("observation")
 	// A direct recording link can bypass the list store, and the optional Activity read can fail.
 	noteRecordingItems([item])
-	const timing =
-		item.signal ??
-		(record?.kind === "recording-change"
-			? (record.payload.signal ?? null)
-			: null)
-	const startedAt = timing?.startedAt ?? audioStartOf(item, facts)
-	const durationMs =
-		timing?.durationMs ?? item.durationMs ?? facts?.durationMs ?? null
-	const endedAt =
-		(timing === null ? facts?.endedAt : null) ??
-		(durationMs !== null
-			? new Date(Date.parse(startedAt) + durationMs).toISOString()
-			: null)
 	const cut = facts?.finish.cut ?? null
 	const measuredHz =
 		facts?.frequencyHz ??
@@ -772,9 +875,7 @@ async function fromRecording(
 			measuredHz,
 			name: discovery?.operator?.label?.trim() || null,
 		},
-		startedAt,
-		endedAt,
-		durationMs,
+		...recordingTimes(item, record, facts),
 		close:
 			cut !== null
 				? {
@@ -890,7 +991,10 @@ function fromActivity(
 		null
 	const talkgroup = field("talkgroup")
 	const radio = field("source")
-	const rec = summary?.recording ?? null
+	// A digital link names a candidate. Only the exact call read may supply audio.
+	const rec = summary?.recording?.id.startsWith("dsd~")
+		? null
+		: (summary?.recording ?? null)
 	const recordingKeys = rec ? [rec.id] : kept !== null ? [kept.recordingId] : []
 	return {
 		id: null,

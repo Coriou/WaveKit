@@ -334,9 +334,12 @@ describe("m6. the required read gives up, and the view offers Retry", () => {
 	})
 
 	it("the error state has a Retry button", () => {
-		expect(src("features/transmission/TransmissionView.tsx")).toMatch(
-			/setAttempt\(n => n \+ 1\)\s*\}\}\s*>\s*Retry/,
+		const view = src("features/transmission/TransmissionView.tsx")
+		expect(view).toMatch(
+			/const retry = \(\) => \{\s*gate\.retry\(\)\s*setAttempt\(n => n \+ 1\)\s*\}/,
 		)
+		// Both the page that failed to load and a call whose sound could not be checked.
+		expect(view.match(/onClick=\{retry\}\s*>\s*Retry/g)).toHaveLength(2)
 	})
 })
 
