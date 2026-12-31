@@ -3,6 +3,8 @@
 # `fixtures` are verified (sha256, rate, centre, license, expected decodes).
 # `candidates` are known sources that are not verified yet; nothing reads them automatically.
 # Private own captures: license "private", fetch.kind "private", never committed.
+# Standalone D-STAR, P25-I, NXDN48/96 and dPMR samples are generated in a
+# temporary directory by the replay tests. See digital-voice/README.md.
 version: 2
 
 fixtures:
@@ -109,17 +111,31 @@ fixtures:
     duration_s: 12
     # marginal_keys (ruling QH-14): the known multimon-ng bare-address stray, not in the sidecar (QH-13).
     expected:
-      {
-        min_count: 4,
-        payloads:
-          [
-            { address: 1234567, function: 3 },
-            { address: 1122334, function: 0 },
-            { address: 2000016, function: 3 },
-          ],
-        key_fields: ["address", "function"],
-        marginal_keys: ["[1690848,3]"],
-      }
+      min_count: 4
+      output_types: ["message"]
+      payloads:
+        - protocol: POCSAG1200
+          address: 1234567
+          function: 3
+          messageType: alpha
+          message: "WAVEKIT CHANNELIZER TEST 1200"
+        - protocol: POCSAG512
+          address: 1122334
+          function: 0
+          messageType: numeric
+          message: "0123456789"
+        - protocol: POCSAG1200
+          address: 1500001
+          function: 0
+          messageType: numeric
+          message: "466075"
+        - protocol: POCSAG512
+          address: 2000016
+          function: 3
+          messageType: alpha
+          message: "POCSAG 512 OK"
+      key_fields: ["address", "function"]
+      marginal_keys: ["[1690848,3]"]
 
   - id: composed_aprs_144800k_2048k
     role: channelizer-golden
@@ -177,10 +193,12 @@ fixtures:
   - id: composed_ism_433920k_2048k
     role: channelizer-golden
     decoder: rtl433
+    decoder_options:
+      extraArgs: ["-X", "n=sdrflex_fixture,m=OOK_PWM,s=252,l=500,g=800,r=6248"]
     license: "composed: unstated (rtl_433_tests Acurite sample; fetched from origin; not redistributed; local test use only) + CC0-1.0 (sdr-flex rtl433-ook-pwm) + synthetic noise (WaveKit, AGPL-3.0-or-later)"
     provenance:
       url: https://github.com/merbanan/rtl_433_tests/tree/1aa8c29d6b9383739d1aeed495dbc5069b704392/tests/acurite/Acurite_3-in-1/02
-      notes: "rtl_433_tests Acurite 3-in-1 capture (signal near 433.93 MHz, 4 repeats) and the sdr-flex OOK PWM render at 433.95 MHz (3 repeats; rtl_433 decodes it only with its flex spec, which the rtl433 decoder cannot pass). Local check 2026-10-10 (rtl_433 25.12): Acurite-3n1 id 7992 8/8 on the 433.92 MHz channel and on a 1.024 Msps decimation of the whole capture; OOK codes with -X."
+      notes: "rtl_433_tests Acurite 3-in-1 capture (signal near 433.93 MHz, 4 repeats) and the sdr-flex OOK PWM render at 433.95 MHz (3 repeats; rtl_433 decodes it only with the -X flex spec from the recipe). Local check 2026-10-10 (rtl_433 25.12): Acurite-3n1 id 7992 8/8 on the 433.92 MHz channel and on a 1.024 Msps decimation of the whole capture; OOK codes with -X."
     fetch: { kind: generated, recipe: recipes/composed_ism_433920k_2048k.json }
     file: raw/composed_ism_433920k_2048k.cu8
     sha256: d9937b2523a95a6c491314f4c780603d4b2c256891e8cab216679c6da72bd05f
@@ -190,11 +208,14 @@ fixtures:
     duration_s: 10
     channel: { center_hz: 433920000 }
     expected:
-      {
-        min_count: 6,
-        payloads: [{ model: "Acurite-3n1", id: 7992 }],
-        key_fields: ["model", "id"],
-      }
+      # min_count remains the sensor floor. Each PWM code repeats three times.
+      min_count: 6
+      output_types: ["signal"]
+      payloads:
+        - { model: "Acurite-3n1", id: 7992 }
+        - { model: "sdrflex_fixture", code: "{24}4cca99" }
+        - { model: "sdrflex_fixture", code: "{24}3559a6" }
+      key_fields: ["model", "id", "code"]
 
   - id: composed_vdl2_136800k_2048k
     role: channelizer-golden
@@ -317,6 +338,7 @@ fixtures:
   - id: sdrangel_adsb
     role: tail-golden
     decoder: readsb
+    decoder_options: { outputFormat: beast }
     license: "unstated (fetched from origin; not redistributed; local test use only)"
     provenance:
       url: https://www.sdrangel.org/iq-files/
@@ -334,7 +356,8 @@ fixtures:
     center_hz: 1090000000
     duration_s: 102.088
     large: true
-    expected: { min_count: 1, payloads: [], key_fields: ["icao"] }
+    # Record count unknown. One validated ADS-B frame is the presence check.
+    expected: { min_count: 1, output_types: ["aircraft"], key_fields: ["icao"] }
 
   - id: sigid_pocsag
     role: tail-golden

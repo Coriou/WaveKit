@@ -115,8 +115,28 @@ export interface DigitalVoiceDecoderStatus {
 	lastCall?: DigitalVoiceCall
 }
 
+/** Since startup. Clear counts calls that became clear at least once, even if later revoked. */
+export interface DigitalRecordingStatus {
+	seen: number
+	clear: number
+	saved: number
+	lost: {
+		noSamples: number
+		skew: number
+		noEnd: number
+		tooShort: number
+		noClearance: number
+		quota: number
+		disk: number
+		memory: number
+		off: number
+		portNotListening: number
+	}
+}
+
 /** GET /api/digital-voice/status and `digital-voice:status`. */
 export interface DigitalVoiceStatus {
+	recordings?: DigitalRecordingStatus
 	enabled: boolean
 	running: boolean
 	config: DigitalVoiceConfig

@@ -28,7 +28,7 @@ import {
 	input as trackInput,
 	snapshot,
 } from "./wideband-recorder-harness.js"
-import { voicePitchDeviation } from "./wideband-nfm-fixtures.js"
+import { dcsDeviation, voicePitchDeviation } from "./wideband-nfm-fixtures.js"
 
 const seen = vi.hoisted(() => ({
 	calls: [] as { coverage: unknown; result: unknown }[],
@@ -162,6 +162,48 @@ const blocksIn = (seconds: number) =>
 /** The weakest tone ruled out (254.1 Hz at 250 Hz) hidden under a voice pitch 4 times its level. */
 const HIDDEN_HZ = 254.1
 const hiddenPitch = voicePitchDeviation(1000)
+
+describe("file-local tones on one channel", () => {
+	const plain = { seconds: 4, ctcssAt: () => null, gapAfter: 4.1 }
+	const coded = { ...plain, subAudible: dcsDeviation("732") }
+
+	it("starts fresh on either side of a coded call", async () => {
+		const { files, ops } = await scene([plain, coded, plain])
+		expect(ops.map(o => o.outcome)).toEqual([
+			"finalized",
+			"finalized",
+			"finalized",
+		])
+		expect(files.map(f => f.result.tone)).toEqual([
+			null,
+			{ kind: "dcs", code: "732", polarity: "normal" },
+			null,
+		])
+	}, 120_000)
+
+	it("uses the last confirmed code across two joined calls", async () => {
+		const { result } = await oneFile([
+			{ ...coded, gapAfter: 1 },
+			{ ...plain, subAudible: dcsDeviation("754") },
+		])
+		expect(result.tone).toEqual({
+			kind: "dcs",
+			code: "754",
+			polarity: "normal",
+		})
+	}, 120_000)
+
+	it("keeps a brief code on a longer call even when the rest is untoned", async () => {
+		const { result } = await oneFile([
+			{ ...coded, seconds: 8, subAudibleOn: t => t >= 3 && t < 4 },
+		])
+		expect(result.tone).toEqual({
+			kind: "dcs",
+			code: "732",
+			polarity: "normal",
+		})
+	}, 120_000)
+})
 
 describe("recorder tone path across source gaps", () => {
 	it("the gaps are under the silence limit the file survives", () => {

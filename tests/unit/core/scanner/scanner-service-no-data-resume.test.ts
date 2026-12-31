@@ -301,11 +301,14 @@ describe("automatic resume without data", () => {
 	}, 20_000)
 
 	/** A sweep preempted by a running job, with a hook on the moment the free lease is handed back. */
-	async function handingBack() {
+	async function handingBack(autoAfterIdleMs: number | null = null) {
 		const h = serviceHarness({ patch: noPassive })
 		await h.service.start()
 		h.sources.emit("payload-started", "rtl")
-		const low = await h.service.createJob(sweep)
+		const low = await h.service.createJob({
+			...sweep,
+			resume: { autoAfterIdleMs },
+		})
 		await untilRunning(h, low.id)
 		const high = await h.service.createJob({
 			...sweep,
@@ -325,6 +328,64 @@ describe("automatic resume without data", () => {
 		const dispatch = driver.dispatch.bind(driver)
 		return { h, low: low.id, high: high.id, driver, dispatch }
 	}
+
+	it.each([null, 60_000])(
+		"describes a displaced waiter's retry after a hand tune and offline cancellation (idle %s)",
+		async delay => {
+			const { h, low, high } = await handingBack(delay)
+			try {
+				await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+				await settled(h.service)
+				h.sources.emit("disconnected", "rtl")
+				await settled(h.service)
+				await h.service.cancelJob(high)
+				await expect(
+					h.service.resumeJob(low, { takeover: false }),
+				).rejects.toMatchObject({
+					statusCode: 409,
+					code: "SCANNER_SOURCE_DOWN",
+					message: expect.stringContaining(
+						delay === null
+							? "resume this job again once data returns"
+							: "the tuner has been idle for its resume delay",
+					) as string,
+				})
+				h.sources.emit("payload-started", "rtl")
+				await settled(h.service)
+				expect(h.service.getJob(low)).toMatchObject({
+					state: "paused",
+					reason: "preempted-job",
+				})
+				expect(h.decoders.held.size).toBe(0)
+				await h.service.resumeJob(low, { takeover: false })
+				expect(h.service.getJob(low)?.state).toBe("running")
+			} finally {
+				await h.service.stop()
+			}
+		},
+		20_000,
+	)
+
+	it("ignores a stale preemptor loss after the waiter has taken the tuner back", async () => {
+		const { h, low, high, driver, dispatch } = await handingBack()
+		try {
+			await h.service.cancelJob(high)
+			expect(h.service.getJob(low)?.state).toBe("running")
+			const losses: Promise<unknown>[] = []
+			driver.dispatch = e => {
+				const result = dispatch(e)
+				if (e.type === "preemptor-lost") losses.push(result)
+				return result
+			}
+			await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+			await settled(h.service)
+			await Promise.all(losses)
+			expect(h.service.getJob(low)?.reason).toBe("preempted-operator")
+			expect(h.decoders.held.size).toBe(0)
+		} finally {
+			await h.service.stop()
+		}
+	}, 20_000)
 
 	it("a hand-back already past its check waits when the data stops, and runs on the next payload", async () => {
 		const { h, low, high, driver, dispatch } = await handingBack()

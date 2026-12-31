@@ -1,4 +1,6 @@
-// The time an Activity row shows. A row for a kept recording (a scanner file, a call with audio) shows when its
+// The time an Activity row shows. A scanner recording whose row carries its signal's timing (`signalDurationMs`)
+// shows producedAt, when the signal began, as the Recordings list does. Any other row for a kept recording
+// (a scanner file, a call with audio) shows when its
 // audio starts, as the Recordings list does: the loaded recording's real start first (its receipt's first sample or
 // its facts' start, so the two lists agree), else the start its stored record carries (a live transmission's
 // startedAt) once that record was read here, else the row's producedAt. A kept scanner file's record carries no
@@ -47,20 +49,30 @@ export function noteRecordStart(record: ActivityRecord | null): void {
 	recordStarts.set(next)
 }
 
+/** Whether the row carries its signal's own timing: its producedAt is then the start of the signal. */
+export function hasSignalTiming(item: ActivitySummary): boolean {
+	return (
+		item.kind === "recording-change" &&
+		item.fields.some(
+			f => f.key === "signalDurationMs" && typeof f.value === "number",
+		)
+	)
+}
+
 /** A row for a kept recording: it links a file, or it is a kept scanner file's change. */
 export function isKeptRecordingRow(item: ActivitySummary): boolean {
 	return item.recording !== undefined || item.kind === "recording-change"
 }
 
 /**
- * The time a row shows: for a kept recording, its loaded recording's start, else its record's start, else
+ * The time a row shows: with its signal's timing, the start of the signal (producedAt); for another kept recording, its loaded recording's start, else its record's start, else
  * producedAt; for any other row, producedAt.
  */
 export function rowTimeOf(
 	item: ActivitySummary,
 	known: { recording: string | null; record: string | null },
 ): string {
-	if (!isKeptRecordingRow(item)) return item.producedAt
+	if (!isKeptRecordingRow(item) || hasSignalTiming(item)) return item.producedAt
 	for (const t of [known.recording, known.record])
 		if (typeof t === "string" && Number.isFinite(Date.parse(t))) return t
 	return item.producedAt

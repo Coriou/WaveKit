@@ -15,6 +15,8 @@ import {
 	type BandPlanStoreUnavailableReason,
 } from "./contract.js"
 
+export const BAND_PLAN_STATE_VERSION = 1
+
 export type StorageStage =
 	| "parent-open"
 	| "parent-sync"
@@ -133,7 +135,7 @@ export function validateBandPlanState(value: unknown): BandPlanState {
 
 function createEmptyState(storeId: string): BandPlanState {
 	return validateBandPlanState({
-		version: 1,
+		version: BAND_PLAN_STATE_VERSION,
 		storeId,
 		revision: 0,
 		stack: null,

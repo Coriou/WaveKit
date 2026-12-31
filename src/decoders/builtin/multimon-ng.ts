@@ -106,14 +106,6 @@ export const MULTIMON_MODES: readonly MultimonMode[] = [
 	"DTMF",
 ] as const
 
-// Output parsing regex patterns
-/** The modes multimon-ng runs with when none (or none valid) are configured. */
-const MULTIMON_DEFAULT_MODES: readonly MultimonMode[] = [
-	"POCSAG512",
-	"POCSAG1200",
-	"POCSAG2400",
-]
-
 /**
  * Paging-only modes (decoder-enablement 3.18): POCSAG and FLEX are heard only
  * on paging channels. EAS, AFSK1200, FSK9600 and DTMF can be on any band.
@@ -127,13 +119,13 @@ export const MULTIMON_PAGING_MODES: readonly MultimonMode[] = [
 
 /**
  * The modes a raw `modes` option runs (the adapter's own reading, without
- * its warnings): absent, empty, not a list or no valid entry gives the POCSAG
+ * its warnings): absent, empty, not a list or no valid entry gives the paging
  * default; otherwise the first MULTIMON_MODES_MAX entries that are known
  * modes, deduplicated in order.
  */
 export function effectiveMultimonModes(value: unknown): MultimonMode[] {
 	if (!Array.isArray(value) || value.length === 0)
-		return [...MULTIMON_DEFAULT_MODES]
+		return [...MULTIMON_PAGING_MODES]
 	const valid = [
 		...new Set(
 			value
@@ -143,7 +135,7 @@ export function effectiveMultimonModes(value: unknown): MultimonMode[] {
 				),
 		),
 	]
-	return valid.length > 0 ? valid : [...MULTIMON_DEFAULT_MODES]
+	return valid.length > 0 ? valid : [...MULTIMON_PAGING_MODES]
 }
 
 /** Every mode the option runs is a paging mode (then the paging band applies). */
@@ -365,13 +357,10 @@ export class MultimonDecoder extends AudioDemodDecoder {
 	 * Validates and filters modes to only include supported ones.
 	 */
 	private validateModes(value: MultimonMode[] | undefined): MultimonMode[] {
-		if (value !== undefined && value !== null && !Array.isArray(value)) {
-			this.optionWarn("modes", "invalid")
-			return ["POCSAG512", "POCSAG1200", "POCSAG2400"]
-		}
-		if (!value || value.length === 0) {
-			// Default to all POCSAG modes if none specified
-			return ["POCSAG512", "POCSAG1200", "POCSAG2400"]
+		if (!Array.isArray(value) || value.length === 0) {
+			if (value != null && !Array.isArray(value))
+				this.optionWarn("modes", "invalid")
+			return effectiveMultimonModes(value)
 		}
 
 		// WG7 HW.2: at most one entry per known mode is read (MULTIMON_MODES_MAX);

@@ -1345,6 +1345,19 @@ export function previewPlan(
 	ctx: PreviewContext,
 ): PlanPreview {
 	const { spec: n, source, issues } = normaliseSpec(spec, ctx)
+	let result: ReturnType<typeof planJob>
+	let emptyReason =
+		"the sweep plan has no hops: no channel or free span is left to scan"
+	try {
+		result = planJob(n, ctx)
+	} catch (err) {
+		if (!(err instanceof WaveKitError) || err.code !== "SCANNER_PLAN_TOO_LARGE")
+			throw err
+		emptyReason = err.message
+		result = {
+			plan: { hops: [], usableHalfSpanHz: 0, dcGuardHz: 0, ppmMarginHz: 0 },
+		}
+	}
 	const {
 		plan,
 		lockoutExclusions,
@@ -1352,19 +1365,13 @@ export function previewPlan(
 		decodedElsewhereIssues,
 		bandPlanSkips,
 		bandPlanSkipIssues,
-	} = planJob(n, ctx)
+	} = result
 	if (decodedElsewhereIssues) issues.push(...decodedElsewhereIssues)
 	if (bandPlanSkipIssues) issues.push(...bandPlanSkipIssues)
 	const s = ctx.settings
 	const explained = issues.some(i => PLAN_EMPTY_CAUSES.has(i.code))
 	if (n.mode === "sweep" && plan.hops.length === 0 && !explained) {
-		issues.push(
-			issue(
-				"plan-empty",
-				"error",
-				"the sweep plan has no hops: no channel or free span is left to scan",
-			),
-		)
+		issues.push(issue("plan-empty", "error", emptyReason))
 	}
 	const adjacent = plan.hops.filter(h => h.dcAdjacentChannelsHz.length > 0)
 	if (adjacent.length > 0) {

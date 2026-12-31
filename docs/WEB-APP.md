@@ -11,15 +11,25 @@ and talks to the core over its REST API and WebSocket. The code lives in [`web/`
   and open <http://localhost:5173>. The mock plays a station with aircraft, ships, pagers, DMR and
   more ([`web/mock/README.md`](../web/mock/README.md)).
 - **With your core:** `WAVEKIT_WEB_API=http://<core-host>:9000 pnpm --filter @wavekit/web dev`.
-  When the core runs on another machine, set its `liveDemod.publicOrigin`
-  (`WAVEKIT_LIVE_DEMOD__PUBLIC_ORIGIN`) so live audio reaches your browser
-  ([core reference](CORE-REFERENCE.md)).
-- **Protected core:** the first visit shows a **Pair this browser** chip. Pair once, and the
-  browser stays signed in. Signed-in devices are listed in the ⌘K palette. A session lasts 30 days
-  from its last refresh: the app refreshes it when it opens and when its window comes back to the
-  front, once less than 29 days are left (at most once an hour), so a browser used at least once
-  every 30 days never has to pair again. A browser whose session ran out (or was signed out from another
-  device) shows **Session expired, pair again** instead of the bare pairing prompt.
+  If a local page plays live audio from a remote legacy core, set
+  `liveDemod.publicOrigin` on the core to the reachable audio address,
+  for example `http://192.0.2.10:8081`. The browser fetches audio directly.
+  Add the page's exact origin (for example `http://localhost:5173`) to
+  [`api.cors.origins`](API.md#cors) on the core and restart it. Use the
+  address in the browser, including its port.
+- **Protected core** — On **Pair this browser**, enter a [pairing code](#get-a-pairing-code)
+  and press **Pair**. The page reloads when pairing succeeds, including when you pair in another
+  tab. A wrong, used or expired code gets a message below the field. Find signed-in devices in ⌘K.
+  A session lasts 30 days by default from pairing or the last successful renewal. Ordinary reads
+  do not extend it. With fewer than 29 days left, the app requests renewal on launch or return
+  to the tab, at most once an hour. An open page also tries halfway through the remaining time.
+  If the browser sleeps past expiry or another device signs it out, the page asks for a new
+  code under **Pair this browser again**. Rotating the machine credential also ends sessions
+  unless you use [`--keep-sessions`](API.md#protected-runtime-opt-in).
+  When your session ends, the browser offers to download any recording in progress under
+  **Listen**. You lose settings you typed but haven’t saved or applied.
+  If the core switches to legacy mode at the same address, the tab stops
+  playback and reloads when it confirms the change.
 - **One address:** a protected core accepts the address named in its access settings and no
   other. `localhost` and `127.0.0.1` reach the same server, but to the browser and to the core they
   are two sites, each with its own sign-in. Opened under the one the core refuses, the app shows
@@ -31,7 +41,49 @@ and talks to the core over its REST API and WebSocket. The code lives in [`web/`
   core refuses is sent to the loopback name it accepts. Only `localhost`, `127.0.0.1` and `[::1]`
   are ever tried, and the core still decides which one it accepts.
 - **Opened before the core:** a page opened while the core is down or restarting shows **Can't
-  reach the receiver · Retrying…** and loads by itself once the core answers.
+  reach the receiver · Retrying…** and loads by itself once the core answers. `No receiver` and
+  `No source connected` appear only when the core answered and has no source.
+
+### Run the built page locally
+
+For everyday use, stop the dev server and run this from the repository root with the
+same core address you used for development. Omit the variable for the local mock.
+
+```sh
+WAVEKIT_WEB_API=http://127.0.0.1:9000 pnpm --filter @wavekit/web start
+```
+
+Open <http://127.0.0.1:5173> with the same browser profile. The server binds to that
+loopback address and refuses to move to another port if it is busy. Keep the same
+host name to retain pairing, cookies and local settings. A connected dev tab reloads
+into the build when the server comes up. Live audio still uses the core's advertised URL.
+
+To update while the server runs, use `pnpm --filter @wavekit/web start --build-only`
+in another terminal in the same checkout. A second start or update in that checkout
+stops immediately if a build is already running. When the build ends or is interrupted,
+you can try again.
+The server switches to the completed build in one step. The next navigation gets it,
+and a tab left open can still fetch its own drawer files. The local build directory
+(`web/node_modules/.wavekit-page`) keeps old hashed assets for those tabs. You can
+remove it with the server stopped and all tabs closed. This command requires a
+filesystem with symbolic links and hard links.
+
+To go back, stop the built server and run the [dev command](#open-it) with the same
+core address. See [Install it](#install-it) for how the browser updates its offline copy.
+
+### Get a pairing code
+
+A code comes from the machine the core runs on, works once and lasts 10 minutes. How to ask for one
+depends on how the core runs:
+
+- **Docker, protected profile:** the `pair` command in
+  [Docker setup](DOCKER-SETUP.md#protected-reference-profile), run while the core is up.
+- **`make dev-protected`** prints a code when the server is ready. While it runs, you can
+  [ask for another code](LOCAL-SETUP.md#protected-mode-locally) from a second terminal.
+  The optional `--keep` flag on `node scripts/dev-protected.mjs` preserves the private directory
+  after the server exits.
+- **Without Docker, your own access directory:** next to the running core,
+  `node dist/access-command.js pair --private-directory <access directory> --api-origin <core address>`.
 
 ## The screen
 
@@ -42,8 +94,11 @@ Decoded messages as cards live in Activity's **Cards** layout (the Messages view
 
 Nothing moves when a drawer opens. The Tuner (top left), the Receiver (top right), Listen (bottom
 left) and the dock (bottom centre) keep their places at every width; the drawer opens on the right
-under the Receiver, down to the bottom of the window when it clears the dock and above the dock
-row otherwise. Below 1100 px wide, and on a phone, a drawer spans the window between the top
+under the Receiver, every one at the same size: from just right of the dock to the window's edge, down
+to the bottom. On a window too narrow for that (under about 1290 px) it is 420 px wide and stops above
+the dock row. A side pane (Activity's **Columns**, the Scanner's **Scan a band**) fills everything left
+of it and never moves it. On the map, the scale, the Live chip and the map credits step left of an open
+drawer. Below 1100 px wide, and on a phone, a drawer spans the window between the top
 islands and Listen. While a recording is loaded, the player sits just above Listen at full width
 and the tuned card above it; the drawer never reaches that column. The dock hides on windows too
 narrow to hold it beside Listen; the search button takes its place. The spectrum keeps its signal
@@ -148,8 +203,8 @@ Receiver panel for 5 minutes.
   page missed it (another browser resumed, or the page's connection dropped meanwhile); a resume,
   a retune, a sample-rate change or returning to the tab checks at once. If the page cannot reach
   the stream from the start, it reads `Spectrum stream not reachable · retrying…`. When the core
-  says this browser is no longer signed in, it stops and says so: pair the browser again and the
-  spectrum comes back, with no reload.
+  confirms that this browser is signed out, the page reloads and asks you to pair again.
+  If sign-out fails while offline, the app stays open so you can retry.
 - While the spectrum starts the plot reads `Starting the spectrum…`. On a busy machine the
   renderer can take seconds to come up; the stream is subscribed meanwhile, and the rows received
   in between are drawn as soon as it is ready.
@@ -255,8 +310,9 @@ first, then the operator's label, the proven protocol (`POCSAG pager`, `FM voice
 one (`Likely DMR`), then what was measured (`Unidentified · FM ~25 kHz`). A saved frequency
 names the channel within half a raster step of it (the band plan's step at that frequency, 12.5
 kHz outside any band), so a carrier measured a little off the raster still gets its name, and a
-neighbouring channel never does. NFM is only the demodulator setting: what was heard on an
-analog channel reads `FM voice`. Every door that opens a channel's history (the tag detail, the
+neighbouring channel never does. NFM is only the demodulator setting: an analog
+channel the scanner identified reads `FM voice`, and one recording or transmission on it reads by what it
+holds (see [Drawers](#drawers)). Every door that opens a channel's history (the tag detail, the
 tuned card, the palette, Recordings) opens the same Activity window, and its search chip states
 the width, for example `Club net · 145.6125 ±6.25 kHz`.
 
@@ -351,7 +407,7 @@ The bar's title says what you hear, in one line:
 
 - **Quiet**: nothing passes the squelch (or a tone squelch waits for its tone, or Source is Digital
   and no decoded call is playing, between calls or with no decoder on the channel).
-- **Waiting for voice**, with **Play anyway**: a carrier is up and Voice only holds it until someone
+- **Waiting for voice**, with **Play anyway** beside it: a carrier is up and Voice only holds it until someone
   talks. **Play anyway** turns Voice only off so every carrier plays; the toast has **Undo**, which
   turns Voice only back on unless the squelch was changed again since.
 - **Listening**: audio is playing. A decoded call says so under it, for example `DMR voice · TG …`.
@@ -453,9 +509,24 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   each, up to three), for reading pages and packets side by side; **Collapse** brings it back.
   This replaces the old Messages view: `#/messages`, a link with `view=messages` and the ⌘K
   **Messages** row (`G` `D`) open Activity in Cards. A scanner recording's row is a transmission:
-  it reads `FM voice` (or the channel's saved name, with `FM voice` under it), never
-  `Recording 145.5625 MHz`. A row for a kept recording (a scanner recording, a call with audio)
-  shows when its audio starts, the same time as its Recordings row: the Recordings list's time when
+  it reads by what the core measured in the file (or the channel's saved name, with that under it):
+  `FM voice` only when it holds speech, `Digital signal` when its sound is digital but nothing decoded it, `POCSAG`, `FLEX` or `APRS`
+  when that was decoded, else `FM transmission`, never `Recording 145.5625 MHz`. A row an older core
+  stored without that measurement reads `FM transmission`, unless its title already said `FM voice`. A
+  live analog transmission reads `FM transmission` (`AM transmission` on AM): nothing says yet that it
+  is voice. The same recording has the same name in Activity, its detail, the tuned card, Recordings,
+  the Transmission view and the player. **Pagers** includes confirmed POCSAG and FLEX recordings,
+  and **APRS** includes confirmed APRS recordings. Recordings labelled `Digital signal` or `Data` appear in the full
+  list and **With audio** under Other, which has no filter chip. **Voice** still includes ambiguous
+  transmissions and recordings stored by an older core.
+  If WaveKit identifies a recording later, an open list updates its name and category in place.
+  For example, a recording identified as **POCSAG** stays in **Voice** until that part of the list
+  loads again. The chip counts can change sooner. If the drawer was closed or the connection
+  dropped when the name changed, the old name can remain until the row loads again.
+  A new name can split a folded stack. Keyboard focus may stay on the other recording.
+  A scanner recording's row shows when the signal began and how long it lasted, without the short
+  lead-in and tail in the file. A row for any other kept recording (a call with audio, a scanner
+  recording from an older core) shows when its audio starts, the same time as its Recordings row: the Recordings list's time when
   that list has it loaded, else the start a live transmission's stored event carries once you have
   opened it, else the time it was stored (a scanner recording's stored event holds only when its
   transmission started, which a later part or a second over shares, so it never stands in for the
@@ -484,24 +555,37 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   search, the same unit and digit grouping as the category filters (not the folded rows on screen); past the core's counting cap
   (50,000 events) it reads `50,000+`, at least that many. A pinned column shown in its
   place, or a core that cannot count, shows the loaded events instead, with `+` while older ones
-  are not loaded; so does a new search, time range or **With audio** until the core has counted
+  are not loaded; so does a new search or time range until the core has counted
   it, and a count the core failed to answer. **With audio** keeps only the events that have a recording to play, in every
-  category. A row or card with a recording has a play disc with its length; see
+  category; the core's counts can include events it leaves out, so the title counts the loaded
+  events and the category filters show no count. A row or card with a recording has a play disc with its length; see
   [Playing recordings](#playing-recordings).
 - **Scanner:** watch the band in view or plan a scan, see the signals found, skip the ones you do
   not care about, save presets. A row the core suspects is a receiver spur says so on its second
   line: `Receiver spur` once confirmed, `Possible spur (unverified)` while the suspicion is not yet
   confirmed (for example just after a restart).
-- **Recordings:** recordings kept by the core, to play, search and keep, including one scanner
-  recording per analog voice transmission the scanner finds. Every recording the core holds is
+  **Automatic cleanup paused** means WaveKit couldn't read the saved storage limits.
+  [Restore the settings](SCANNER.md#settings) to resume cleanup.
+  **A newer WaveKit saved this state** means scanning and saving are paused. You can
+  still listen. [Install the newer version again](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state)
+  to resume. If WaveKit could not save the state format, check storage and restart.
+  **WaveKit could not read scanner history** means your finds are protected until
+  you [restore access and restart](SCANNER.md#troubleshooting). Activity and listening still work.
+- **Recordings:** recordings kept by the core, to play, search and keep, including scanner
+  recordings of analog transmissions. Every recording the core holds is
   listed, newest first: the list reads a page at a time as you scroll (up to 10 000 in the
   browser; past that it asks you to search) and keeps only the rows on screen in the page, so it
   stays quick with thousands. The header count comes from the core (`2,350`, or `50,000+` when the
   core left the oldest out), and so does Kept. The search runs on the core: one chip per kind
   (talkgroup, radio, frequency, kind, text; a new chip replaces the one of its kind), and typed
   text matches the talkgroup, radio, decoder, kind, start time or frequency in MHz, never the file
-  size or the recording's internal id. A scanner recording is named like its channel (the saved
-  name, else `FM voice`), with the frequency in the line under it. Where a file sits in its
+  size or the recording's internal id. Digital calls show their starting frequency under
+  the title when Activity has it. Search by frequency to find those calls alongside
+  analog recordings. A scanner recording is named like its channel (the saved
+  name, else the name Activity gives it, such as `FM voice` or `Digital signal`), with the frequency in the line
+  under it. The list includes the linked recording's measured content, so you can open Recordings
+  first and see the same name. Without that measurement, the list falls back to the file's speech
+  check or an older Activity title. Where a file sits in its
   transmission, and why the transmission ended, is said in words, never `Cut`: the parts of a long
   transmission split into files read `Part 1 of 3 · continues` up to the last one, which says how
   it ended (`Part 3 of 3 · Scanner moved on, may be incomplete`, or `Part 5 of 5 · continues` when
@@ -514,10 +598,11 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   (the [Transmission view](#the-transmission-view) in this drawer), **⋯** (Download, Tune, **Open in
   Scanner**, Delete with Undo) and one channel link, **History of …**, which opens the channel's list
   in Activity and nothing over it. **Open in Scanner** says so in a notice when the core can no
-  longer give the channel's discovery. A row's time is when its audio starts, not when it was kept,
-  so Recordings and the Transmission view agree. **Copies** (the same audio heard again on another
+  longer give the channel's discovery. The time shows when the signal began, as in Activity, or
+  when the audio started if the signal timing is unavailable. The play button gives the full file
+  length, including any lead-in and tail. **Copies** (the same audio heard again on another
   frequency, a receiver ghost the scanner marked, see
-  [SCANNER.md](SCANNER.md#analog-voice-recordings)) stay in the list, each row carrying a `copy`
+  [copy detection](engineering/scanner-rules.md#copies-ghosts)) stay in the list, each row carrying a `copy`
   chip that opens its original's Transmission view. The footer's quiet **Hide copies (n)** leaves
   them out (**Show copies (n)** lists them again) until you reload; a copy you kept is never left
   out, and `n` counts only the copies it leaves out (`copiesTotal`, which leaves out Kept copies).
@@ -525,7 +610,10 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   in it is kept, or with a core older than copies. Copies stay on disk, play and
   download like any recording. New recordings
   appear on their own (the core announces each change on the socket; nothing polls); while you
-  scroll down or play one from this list, they wait under an `↑ N new` pill. A slow core shows the same states as Activity: nothing for the first second,
+  scroll down or play one from this list, they wait under an `↑ N new` pill.
+  If more than a page arrived, choosing the pill restarts paging from the newest
+  recordings so the next scroll includes the rows in between.
+  A slow core shows the same states as Activity: nothing for the first second,
   then the placeholder, `Still loading. WaveKit is busy.` after 3 s, and after 10 s (or an error)
   what failed, **Try again**, and a retry on its own after 2, 4, 8, 16 then every 30 s, the last
   rows kept and marked with their time. While the core is still indexing its recordings after a
@@ -614,7 +702,7 @@ waterfall frozen · 3 decoders waiting` with **Resume**; the island's head reads
   names them on its first button, so one click resumes it. If anyone else has arrived by the time you
   click, nothing is interrupted and the button names them instead. The Resume in the scan plan's footer
   and the Scanner drawer's footer works the same way. A scan that keeps its place by itself has no Resume: `Paused by Marine VHF · carries on
-  when it ends` and `Source down · waits for it to return`. A Resume clicked on a paused scan while the source sends no data does nothing and says to try
+  when it ends` and `Source down · waits for it to return`. If you tuned while the other scan ran, the first one does not take the receiver back when that scan ends: it reads `Scan paused` with **Resume**. A Resume clicked on a paused scan while the source sends no data does nothing and says to try
   again once data returns. In the ⌘K palette, a Resume scan that would interrupt someone asks you to choose Resume in the scan row. The resumed scan hops without a band gain, and when it ends nothing is put
   back: the receiver keeps whatever it was last tuned to. With more than one
   receiver, the Receiver island, the palette's receiver commands (pause, resume, gain, sample rate,
@@ -653,12 +741,15 @@ answer within 15 s in all it says so with **Retry**, so it never stays on `Loadi
 Recordings, the list's count and its **All / Kept** switch are hidden until you go Back, so Back
 returns to the list exactly as you left it.
 
-From the top: the recording's icon (as on its Recordings row; a live transmission has none), the
-time the audio starts (with the date when it is not today; the recording's own start, from its
-Recordings entry; a scanner recording whose file is not listed shows no time here, and **What we
-know** says when its **Transmission started** and when it was **Kept at** instead), the channel in MHz
-on its raster and the length in seconds; the waveform and play disc (or one sentence when there is
-no audio, such as `The recording was deleted`); **What we know**, a few short rows in words:
+From the top: what it is (`FM voice`, `DMR voice`) and the time it began (with the date when it is
+not today; the start of the signal when the core measured it, else the recording's own start, from
+its Recordings entry; an older scanner recording whose file is not listed says `Kept at` and that
+time instead, and **Technical details** says when its **Transmission started**); then, large, the
+channel's saved name with its frequency under it, or the frequency in MHz on its raster (a call with
+no known channel shows its talkgroup). Then the play disc and the waveform (or one sentence when
+there is no audio, such as `The recording was deleted`), and the actions: **Keep**, **Download** (the
+sound file, WAV) and **Tune**. The page is the same for an analog transmission and a digital call;
+only the facts under the actions differ, one tile each:
 
 - **Tone**, always for analog FM and never for AM: `CTCSS 88.5 Hz`, `DCS 023` (`DCS 023 inverted`
   for an inverted reading; under the standard code set the core reports every code normal, since
@@ -678,8 +769,8 @@ no audio, such as `The recording was deleted`); **What we know**, a few short ro
   whose stored reading holds no tone, or a stored tone this web app cannot read). A live
   transmission never says `No tone heard`: the live demodulator stores the same empty reading when
   the audio was too short, its detector failed, or the core predates the check.
-- **Signal** (`Strong, 24 dB over the noise`), **Ended** (`The transmission ended`,
-  `Cut: the receiver was retuned`) and **Kept** (`Speech heard over a tone`), each only when known.
+- **Talkgroup** (when the title is not already it) and **Radio**, for a digital call.
+- **Signal**: `Strong`, `Clear` or `Weak` with bars and the dB over the noise, only when it was measured.
 
 For a scanner analog recording the scanner marked as a copy, a link **Copy of 156.8 MHz** opens its
 original; an original lists each copy as **Also heard on 156.9137 MHz (copy)** (at most 8, then
@@ -691,11 +782,11 @@ or off; recordings of the same channel close in time are titled
 `Around this time on this channel`, since WaveKit cannot yet tell they were one exchange. Choosing
 one shows it in place; Back still returns to where you came from. While it shows the recording that
 plays, the player's **Next**, **Previous** and **Auto-next** move the view along with it, without
-moving your focus (focus goes to Back only when the view opens). **On this
-channel** says how often the channel was heard and its usual tone, with three doors: **History of
-…** and **Open in Scanner** close the view and show that place (Back does not come back to it), and
-**Tune** (one row, or whole buttons wrapped onto a second). **Details**, collapsed (remembered per
-browser), says everything in words, the important first: when it **Started** and **Ended** (your
+moving your focus (focus goes to Back only when the view opens). **This
+channel** has two ways on, each closing the view (Back does not come back to it): **Everything heard
+here** opens the channel's list in Activity, and says how often the channel was heard and its usual
+tone when known; **What the scanner found** opens the scanner's own page for this signal, its kind,
+habits and measurements. **Technical details**, collapsed (remembered per browser), says everything in words, the important first: when it **Started** and **Ended** (your
 clock, with the same time in UTC under it and in its tooltip), the **Channel** and **Measured**
 frequency in MHz (with its offset from the channel), the **Duration** (and its part), **Speech**,
 **Tone**, **Why kept**, **Copy of**, then how it ended, the signal in dB to one decimal, the
@@ -704,17 +795,18 @@ signal flags (such as `Off the channel raster`), the file size, and how the reco
 measured levels, rounded). A code WaveKit has no sentence for shows in plain words (a newer
 code such as `carrierDrop` would read `Carrier drop`), never as the raw code. **Identifiers**, collapsed under it, lists
 every id (transmission, recording key, observation, discovery, owner discovery, Activity event, operation, receiver), each with a
-copy icon; a long id wraps between its parts. **Download WAV** and **Stored JSON** (collapsed too;
-its header reads like `JSON · 6 lines · 83 B`, with Wrap and Copy beside it) close it. Copy
+copy icon; a long id wraps between its parts. **Stored JSON** (collapsed too;
+its header reads like `JSON · 6 lines · 83 B`, with Wrap and Copy beside it) closes it. Copy
 says `Copied`, or that the browser blocked it.
 
 A scanner recording's event detail in Activity speaks the same way: **Channel** in MHz,
-**Transmission started** (when the transmission it belongs to began: a later part or a second over
-of the same session shares it, so it is not the file's own start), **Duration** in seconds and
-**Kept at**, never its ids or ISO times. Those are under **Ids and raw values**, collapsed, the
+**Started** and **Duration** (the signal's own start and length) and **Kept at**,
+or, from an older core, **Transmission started** (when the transmission it belongs to began: a later
+part or a second over of the same session shares it, so it is not the file's own start) and the file's
+length, never its ids or ISO times. Those are under **Ids and raw values**, collapsed, the
 important first: what happened (**Change**, in words), the channel's exact **Channel frequency**
 and the **Measured** frequency in MHz, the times on your clock with the same time in UTC under
-them, the duration in words, then every id (recording, receiver, discovery, owner discovery,
+them, the duration in words (and the **File length** when the signal's is known), then every id (recording, receiver, discovery, owner discovery,
 observation) and the stored JSON. A live analog
 transmission's detail says its length in seconds and how it ended in words.
 
@@ -732,8 +824,10 @@ receiver finishes writing its file (it lists a file once it has been quiet for 1
 the disc's own place and size (the open event and the Transmission view keep the waveform's
 height too); it turns into the play disc by itself, and a play started meanwhile (by Next or
 Auto-next) waits for the file instead of saying it is gone, even when the receiver's clock and
-this browser's disagree. The recording playing is marked the same way in every list that shows
-it. On the tuned card a scanner recording's disc sits on the transmission it recorded, which
+this browser's disagree. For scanner recordings the wait starts when Activity receives
+the keep, even for a long transmission that began much earlier. The recording playing
+is marked the same way in every list that shows it. The tuned card also uses the
+receipt time to match a scanner recording to the transmission it recorded, which
 keeps its tone and transcript. A long transmission recorded as several files sits on that one
 transmission and plays its first file (Recordings lists every file). A recording is a row of its own
 when its transmission is not in the list, or when WaveKit cannot tell which of two transmissions on
@@ -801,8 +895,10 @@ aircraft's final row) is dated when that reception was heard. Counts are for the
 never totals: the list footer says `312 events in 41 rows, loaded so far.`, and the header counts
 rows (its tooltip says `41 rows in the 312 loaded events`). Folding runs in the browser over the
 rows already loaded (at most 5 000), and each live update folds again only the stacks its decodes
-touched; with a short folded list, Activity loads up to 10 older pages of 100 by itself to fill the
-view.
+touched. While the end of the list or of the cards is near the view, Activity loads up to 10 older
+pages of 100 by itself, also when a page brings few events or none; then **Load older** at the end
+loads more. Scrolling down to the end does the same. If an older page fails, use **Load older**
+to retry it. Live updates can continue. `Nothing matches yet` appears only after the last page.
 
 The core already merges an aircraft's, vessel's, station's or sensor's repeats into one row per
 minute (its `coalesced` count and first reception; see [API.md](API.md#activity)). Folding counts
@@ -1014,7 +1110,7 @@ where N counts distinct confirmed ICAOs in the last 60 seconds (up to 4096).
 The label sits at its nominal channel, independently of nearby narrow carriers.
 Its identification is proven by decodes; API spectrum fields contain unmeasured zero placeholders.
 The drawer hides RF measurements and transmission history for anchors. Aircraft counts
-update through live discovery events when confirmations expire, without a new decode. See [decode-anchored ADS-B](SCANNER.md#decode-anchored-ads-b).
+update through live discovery events when confirmations expire, without a new decode. See [decode-anchored ADS-B](engineering/scanner-rules.md#decode-anchored-ads-b).
 
 Digital voice tags distinguish sync hints from decoded identities. DMR sync-only
 activity is labelled `DMR?`; its detail summary says DMR-like sync, not decoded,
@@ -1024,4 +1120,4 @@ Checked TG/SRC voice with unknown CC uses the tag `DMR` and detail
 VC/IDLE/MBCC sync never earns a proven tag or `DMR · CC n` identity. A decoded DMR
 identity requires repeated checked content, with checked talkgroup/source voice
 link control additionally required inside the tuner-centre DC guard. See
-[Digital voice identity checks](SCANNER.md#digital-voice-identity-checks).
+[Digital voice identity checks](engineering/scanner-rules.md#digital-voice-identity-checks).

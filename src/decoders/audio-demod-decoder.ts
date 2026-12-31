@@ -23,6 +23,7 @@ import type { DecoderReach } from "./enablement/contract.js"
  */
 
 import { z } from "zod"
+import { WaveKitError } from "../utils/errors.js"
 import { shellCommand } from "./process-tools.js"
 import { boundCsdrPipeline } from "./csdr-buffers.js"
 import {
@@ -508,7 +509,17 @@ export abstract class AudioDemodDecoder extends BaseDecoder {
 		if (this.inputIsChannelIq()) {
 			return { convert: null, shift: null, decimate: null }
 		}
-		const offsetHz = this.getOffsetHz()
+		const channelHz = readChannelHz(this.config.options)
+		const centre = this.config.options["inputCenterFreq"]
+		let offsetHz = this.getOffsetHz()
+		if (channelHz !== undefined) {
+			if (typeof centre !== "number" || !Number.isFinite(centre) || centre <= 0)
+				throw new WaveKitError(
+					"Raw channelHz requires a known capture centre",
+					"CHANNEL_CENTRE_UNKNOWN",
+				)
+			offsetHz = channelHz - centre
+		}
 		if (offsetHz !== 0) {
 			validateChannelOffset(offsetHz, inputSampleRate, config.bandwidth)
 		}

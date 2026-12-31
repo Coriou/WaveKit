@@ -22,6 +22,7 @@
 import { z } from "zod"
 import { MAX_RECOVERY_OPERATIONS } from "./recording-operation.js"
 
+const COPY_FACTS_VERSION = 1
 /** The marks' directory, directly under the scanner storage root. */
 export const COPY_MARKS_DIR = "copies"
 /** See the module comment for the arithmetic. */
@@ -57,7 +58,7 @@ export const CopyEvidenceSchema = z.enum(["intermod", "off-raster"])
 
 export const CopyFactsSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(COPY_FACTS_VERSION),
 		operationId: z.string().regex(UUID),
 		of: z
 			.object({
@@ -99,7 +100,7 @@ export function copyFactsBytes(
 	at: number,
 ): Buffer | null {
 	const parsed = CopyFactsSchema.safeParse({
-		version: 1,
+		version: COPY_FACTS_VERSION,
 		operationId,
 		of: { key: input.of.key, operationId: input.of.operationId },
 		score: { ...input.score },

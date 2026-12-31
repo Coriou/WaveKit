@@ -1162,6 +1162,63 @@ describe("tone-only sessions keep the lowest slot priority, with a bounded hold"
 		expect(of("v")).toEqual(["shadow", "voiced", "classed", "finalized"])
 	}, 300_000)
 
+	it("six operations elsewhere and two own-audio sessions fill the store: an analog-fm arrival still takes the older one's slot and records", async () => {
+		let ref: Harness | null = null
+		const mine = () =>
+			ref === null ? 0 : ref.ops.filter(o => o.outcome === null).length
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			source: { amp: 0 },
+			analogActive: () => 6 + mine(),
+		})
+		ref = h
+		const keyed = (hz: number): Keyed => ({
+			src: new NoSpeechSource("keyed", 0.2, hz),
+			on: true,
+		})
+		const voice: Keyed = {
+			src: new NfmSource({
+				fs: LOW_FS,
+				offsetHz: LOW_OFFSET,
+				amp: 0.25,
+				seed: 3,
+				...SPEECH,
+			}),
+			on: false,
+		}
+		const mix = [keyed(-20_000), keyed(0), voice]
+		await feedMix(h, mix, 1, () => undefined)
+		const onset = h.engine.liveEdge()
+		let voiceAt = 0
+		const report = () => {
+			const edge = h.engine.liveEdge()
+			for (const [id, hz] of [
+				["a", CENTRE - 20_000],
+				["b", CENTRE],
+			] as const)
+				h.rec.track(
+					input(id, snapshot(id, onset, edge, { centreHz: hz }), DIGITAL),
+				)
+			if (voice.on && edge - voiceAt >= 0.1 * LOW_FS)
+				h.rec.track(input("v", snapshot("v", voiceAt, edge, LOW)))
+		}
+		await feedMix(h, mix, 10, report)
+		expect(owner(h)).toEqual(["a", "b"])
+		expect(mine()).toBe(2)
+		voice.on = true
+		voiceAt = h.engine.liveEdge()
+		await feedMix(h, mix, 4, report)
+		expect(h.rec.owns("a")).toBe(false)
+		expect(h.rec.owns("b")).toBe(true)
+		expect(h.rec.owns("v")).toBe(true)
+		expect(h.ops.map(o => o.input.observationId).sort()).toEqual([
+			"a",
+			"b",
+			"v",
+		])
+	}, 300_000)
+
 	// Two data shadows (4FSK, no CTCSS tone) take both slots at the start of each visit of the
 	// same channel; a 5 s voice read as digital comes 2 s into each visit.
 	it("two unclassed data shadows give their slots to a waiting 5 s voice on every visit: once their file can no longer pass the tone test, and at once when they expired unclassed before", async () => {

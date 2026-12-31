@@ -17,7 +17,7 @@ import type {
 	TransmissionPrivacy,
 	TransmissionTone,
 } from "@wavekit/api-types"
-import { redactCallRecordingRefs } from "./redact.js"
+import { callRowKeepsRecording, redactCallRecordingRefs } from "./redact.js"
 import { deriveTone } from "./tone.js"
 import { isTxId } from "./types.js"
 import type { TxToneReading, TxView } from "./types.js"
@@ -236,7 +236,7 @@ function privacyOf(
 	if (kind !== "voice-digital") return null
 	if (view?.refusal === "encrypted" || call?.encrypted === true)
 		return "encrypted"
-	// Only a call the decoder proved clear links its file; nothing else is ever clear.
+	if (view?.refusal === "unclean") return "unproven"
 	return linked.length > 0 ? "clear" : "unproven"
 }
 
@@ -280,7 +280,10 @@ function rawActivityOf(
 	keep: (key: string) => boolean,
 ): ActivityRecord | null {
 	if (record === undefined) return null
-	return redactCallRecordingRefs(record, keep)
+	return redactCallRecordingRefs(
+		record,
+		key => keep(key) && callRowKeepsRecording(record, key),
+	)
 }
 
 export function buildTransmissionDto(

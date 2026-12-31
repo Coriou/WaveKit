@@ -92,6 +92,7 @@ function stampLegacyGate(
 export function serviceHarness(
 	opts: {
 		dir?: string
+		host?: string
 		patch?: (s: ScannerSettings) => void
 		liveCaps?: boolean
 		decoderConfigs?: DecoderConfig[]
@@ -175,7 +176,7 @@ export function serviceHarness(
 			{
 				id: "rtl",
 				type: "rtl_tcp",
-				host: "127.0.0.1",
+				host: opts.host ?? "127.0.0.1",
 				port: 1234,
 				loop: false,
 				playbackSpeed: 1,

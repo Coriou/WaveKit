@@ -10,6 +10,7 @@ fixtures/
 ├── download.sh        # Download script
 ├── convert.sh         # Format conversion script
 ├── compose.py         # Wideband composer for generated fixtures
+├── digital-voice/     # Expected metadata for temporary digital voice samples
 ├── generators/        # Synthetic POCSAG / ACARS baseband generators
 ├── recipes/           # Composer recipes (committed; the outputs are not)
 ├── test-decoders.sh   # Manual test runner

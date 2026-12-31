@@ -5,7 +5,10 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import pino from "pino"
 import { ThreadPipelineHost } from "../../../../src/core/spectrum/pipeline-host.js"
-import { buildPipelineConfig } from "../../../../src/core/spectrum/spectrum-engine.js"
+import {
+	buildPipelineConfig,
+	DEFAULT_TUNING,
+} from "../../../../src/core/spectrum/spectrum-engine.js"
 import type { PipelineEvent } from "../../../../src/core/spectrum/types.js"
 import { testSettings } from "../../../mocks/scanner/engine-fakes.js"
 
@@ -28,6 +31,31 @@ parentPort.on("message", m => {
 `
 
 describe("ThreadPipelineHost wire decode", () => {
+	it("reports a forced termination when a worker never handles close", async () => {
+		const file = join(dir, "stalled-worker.mjs")
+		writeFileSync(
+			file,
+			'import { parentPort } from "node:worker_threads"\nparentPort.on("message", () => {})',
+		)
+		const host = new ThreadPipelineHost(
+			buildPipelineConfig(
+				"rtl",
+				"U8_IQ",
+				1_024_000,
+				testSettings(),
+				DEFAULT_TUNING,
+			),
+			{
+				events: () => undefined,
+				buffer: () => undefined,
+				error: () => undefined,
+			},
+			pathToFileURL(file),
+			pino({ level: "silent" }),
+		)
+		expect(await host.close()).toBe(false)
+	}, 15_000)
+
 	it("decodes int16 summaries to number[] and refuses a length mismatch", async () => {
 		const file = join(dir, "fake-worker.mjs")
 		writeFileSync(file, FAKE)
@@ -60,7 +88,7 @@ describe("ThreadPipelineHost wire decode", () => {
 		const deadline = Date.now() + 3000
 		while (errors.length === 0 && Date.now() < deadline)
 			await new Promise(r => setTimeout(r, 10))
-		await host.close()
+		expect(await host.close()).toBe(true)
 		expect(events).toHaveLength(2)
 		const [a, b] = events
 		if (a?.kind !== "block-summary" || b?.kind !== "block-summary")

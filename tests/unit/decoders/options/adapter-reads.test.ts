@@ -79,6 +79,17 @@ const NOT_OPTION_READS: Record<string, string[]> = {
 	],
 }
 
+/**
+ * Keys the decoder manager alone writes, from the source's capture, before each start: never
+ * configured for these types, so their schema must keep reporting them as unknown.
+ */
+const MANAGER_KEYS: Record<string, string[]> = {
+	"dsd-fme": ["inputCenterFreq"],
+	"multimon-ng": ["inputCenterFreq"],
+	acarsdec: ["inputCenterFreq"],
+	direwolf: ["inputCenterFreq"],
+}
+
 interface AdapterCase {
 	type: string
 	file: string
@@ -252,7 +263,9 @@ describe("decoder option schemas cover every adapter read", () => {
 		// Guard: a refactor must not make the extraction vacuous.
 		expect(own.length).toBeGreaterThan(0)
 		const shape = schemaKeys(c.schema)
-		expect(all.filter(key => !shape.includes(key))).toEqual([])
+		const injected = MANAGER_KEYS[c.type] ?? []
+		expect(all).toEqual(expect.arrayContaining(injected))
+		expect(all.filter(key => !shape.includes(key))).toEqual(injected)
 	})
 
 	it("base classes still read the keys the extraction expects", () => {

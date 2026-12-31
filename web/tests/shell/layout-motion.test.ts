@@ -77,7 +77,6 @@ describe("motion: the card's glide never crosses a slot", () => {
 		const before = computeLayout(input(1440, 900, { card }))
 		const drawer = {
 			id: "activity" as const,
-			wantedW: 420,
 			expanded: false,
 			pane: null,
 			hasNoticeSlot: true,
@@ -88,7 +87,6 @@ describe("motion: the card's glide never crosses a slot", () => {
 		expect(after.card?.anchor).toBe("tr")
 		expect(after.card!.x).toBeLessThan(before.card!.x)
 		expect(after.held).toContain("drawer")
-		expect(after.held).toContain("grip")
 	})
 
 	it("a glide that crosses no slot holds nothing", () => {
@@ -237,13 +235,12 @@ describe("the map's chrome", () => {
 	}
 	const activity = {
 		id: "activity" as const,
-		wantedW: 420,
 		expanded: false,
 		pane: null,
 		hasNoticeSlot: true,
 	}
 
-	it("1280 x 800: the Live chip stays on the bottom rail right of the dock when Activity opens", () => {
+	it("1280 x 800: the Live chip steps left of the column when Activity opens, and the column keeps its foot", () => {
 		const a = computeLayout(input(1280, 800, { map: MAP }))
 		const b = computeLayout(input(1280, 800, { map: MAP, drawer: activity }))
 		expect(a.map?.cornerOnRail).toBe(true)
@@ -252,12 +249,14 @@ describe("the map's chrome", () => {
 		// the attribution line above, from a gutter right of the dock (452 + 492 + 16 = 960: the dock reserves Listen's
 		// open 420, LY rules §2.2) to the window's gutter (1280 − 16 − 960 = 304)
 		expect(a.map?.footer).toEqual(r(960, 717, 304, 15))
-		expect(b.map?.live).toEqual(a.map?.live)
-		expect(b.map?.scale).toEqual(a.map?.scale)
-		expect(b.map?.footer).toEqual(a.map?.footer)
+		// a gutter left of the column (844), a gutter above the bottom rail (720)
+		expect(b.map?.cornerOnRail).toBe(false)
+		expect(b.map?.live).toEqual(r(764, 660, 64, 44))
+		expect(b.map?.scale).toEqual(r(666, 684, 90, 20))
+		expect(b.map?.footer).toEqual(r(448, 637, 380, 15))
 		expect(intersects(b.map!.live!, b.dock!)).toBe(false)
-		// the column stands a gutter above the attribution line
-		expect(box(b.drawer)).toEqual(r(844, 88, 420, 613))
+		// the same column as over the spectrum
+		expect(box(b.drawer)).toEqual(r(844, 88, 420, 616))
 		// the rail under the Receiver; the drawer covers it (hidden, never moved)
 		expect(a.map?.rail).toEqual(r(1108, 88, 156, 300))
 		expect(b.map?.rail).toBeNull()

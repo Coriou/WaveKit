@@ -215,7 +215,7 @@ describe("speech-content: the burst veto on the NFM chain (clearlyNoise only)", 
 })
 
 describe("speechHeard: a short file of a no-voice channel must show speech (any length)", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	/** The first `seconds` of one 3 s chain run of `signal` (an over starts with its voice). */
 	async function heard(
 		signal: ContentSignal,

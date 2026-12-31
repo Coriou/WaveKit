@@ -81,7 +81,7 @@ const UNNAMED_JOB: TunerLeaseJob = {
 
 /**
  * A job paused for these reasons keeps that pause after losing the lease, whatever its
- * `resume.autoAfterIdleMs`: only POST /api/scanner/jobs/:id/resume moves it (SCANNER.md).
+ * `resume.autoAfterIdleMs`: only POST /api/scanner/jobs/:id/resume moves it (docs/engineering/scanner-rules.md#lifecycle).
  */
 const PAUSED_UNTIL_RESUMED: ReadonlySet<string> = new Set([
 	"operator",

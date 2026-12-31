@@ -11,6 +11,7 @@
 import type { FileHandle } from "node:fs/promises"
 import { open, truncate as truncateFile } from "node:fs/promises"
 import { join } from "node:path"
+import { WaveKitError } from "../../../utils/errors.js"
 import type { Logger } from "../../../utils/logger.js"
 import type { JournalEntry } from "./discovery-store.js"
 import type { SliceClock } from "./slices.js"
@@ -101,6 +102,8 @@ export interface JournalReadOptions {
 	parseLine: (line: string) => JournalEntry | null
 	slice: SliceClock
 	log: Logger
+	readOnly?: boolean
+	progress?: () => void
 	/** Injectable for tests; `fs/promises.truncate` by default. */
 	truncate?: (path: string, bytes: number) => Promise<void>
 	chunkBytes?: number
@@ -178,9 +181,15 @@ export async function readJournalFiles(
 			let carry: Buffer[] = []
 			let carryBytes = 0
 			let carryOversize = false
-			for (;;) {
+			// A zero read proves EOF only at the known length. Never repair a short read.
+			const info = await handle.stat()
+			if (!info.isFile() || !Number.isSafeInteger(info.size) || info.size < 0)
+				throw new WaveKitError("No journal size", "SCANNER_PERSIST_FAILED")
+			while (size < info.size) {
 				const { bytesRead } = await handle.read(chunk, 0, chunkBytes, size)
-				if (bytesRead === 0) break
+				if (bytesRead === 0 || size + bytesRead > info.size)
+					throw new WaveKitError("Short journal", "SCANNER_PERSIST_FAILED")
+				o.progress?.()
 				const data = chunk.subarray(0, bytesRead)
 				let start = 0
 				for (;;) {
@@ -226,7 +235,7 @@ export async function readJournalFiles(
 		} finally {
 			await handle.close()
 		}
-		if (size > lastNewlineEnd) {
+		if (size > lastNewlineEnd && !o.readOnly) {
 			await cut(path, lastNewlineEnd)
 			size = lastNewlineEnd
 		}

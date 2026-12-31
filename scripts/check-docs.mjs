@@ -31,6 +31,7 @@ export function userDocs(repo = root) {
 		"AGENTS.md",
 		...md("docs"),
 		...md("docs/web"),
+		"docs/engineering/scanner-rules.md",
 	]
 	for (const pkg of readdirSync(join(repo, "packages")))
 		if (existsSync(join(repo, "packages", pkg, "README.md")))

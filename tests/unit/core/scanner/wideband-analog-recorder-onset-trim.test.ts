@@ -35,15 +35,9 @@ import {
 	harness,
 	input,
 	snapshot,
+	transmission,
 } from "./wideband-recorder-harness.js"
-import { FskSource } from "./wideband-nfm-fixtures.js"
-import {
-	DISCOVERY_NOISE_GATE,
-	DISCOVERY_NOISE_LATCH_MS,
-	NOISE_EVIDENCE_PER_HOUR,
-	type DiscoveryNoiseRate,
-	type NoiseEvidenceBudget,
-} from "../../../../src/core/scanner/channel/noise-evidence.js"
+import { dcsDeviation, FskSource } from "./wideband-nfm-fixtures.js"
 import { DcsDecoder } from "../../../../src/core/audio-tones/dcs.js"
 
 type OnsetTrimModule = typeof OnsetTrimModuleNs
@@ -81,7 +75,6 @@ function recorder(
 	more: {
 		admission?: boolean
 		prior?: VoicePrior
-		clock?: () => number
 		decodedLabel?: () => DecodedLabel | null
 		copies?: CopyDetector
 		readyHold?: Promise<void>
@@ -106,7 +99,6 @@ function recorder(
 		...(more.copies ? { copies: more.copies } : {}),
 		...(more.readyHold ? { readyHold: more.readyHold } : {}),
 		liveClock: true,
-		...(more.clock ? { clock: more.clock } : {}),
 		logger: pino({ level: "info" }, sink),
 		...(more.admission !== undefined ? { admission: more.admission } : {}),
 		beginWrap:
@@ -222,6 +214,27 @@ const wallOf = (sample: number): string | null =>
 	wallIso(HARNESS_T0 + (sample * 1000) / LOW_FS)
 
 describe("the recorder's head trim (modelled)", () => {
+	it("keeps the last 500 ms when a disconnect cuts the file during rollover holdback", async () => {
+		const { h, written, lines } = recorder()
+		const trackStart = await over(h, {
+			// 300 ms pre-roll + 800 ms static + 119.4 s voice = 120.5 s of input.
+			leadS: 0.8,
+			voiceS: 119.4,
+			afterSignal: () => {
+				h.rec.reportsThrough("rtl", h.engine.epoch, Infinity)
+				h.rec.endStream(h.engine)
+			},
+		})
+		expect(h.ops.map(o => o.outcome)).toEqual(["finalized"])
+		expect(h.ops[0]!.cut).toBe("stream-changed")
+		expect(keptTrims(lines)[0]).toBeGreaterThan(500)
+		expect(h.ops[0]!.frames).toBeLessThan(120 * 8000)
+		expect(written[0]!.facts?.signal).toEqual({
+			startedAt: wallOf(trackStart),
+			durationMs: 120_200,
+		})
+	}, 120_000)
+
 	it("0.8 s of static in the track before the carrier: at most 150 ms of it kept, faded, startedAt at the first written sample", async () => {
 		const { h, written, lines } = recorder()
 		const trackStart = await over(h, { leadS: 0.8, voiceS: 4 })
@@ -243,6 +256,91 @@ describe("the recorder's head trim (modelled)", () => {
 		// startedAt is the first written sample: the file's opening start plus the cut.
 		const opened = trackStart - 0.3 * LOW_FS
 		expect(w.facts?.startedAt).toBe(wallOf(opened + (trimmed! * LOW_FS) / 1000))
+		expect(w.facts?.signal).toEqual({
+			startedAt: wallOf(trackStart),
+			durationMs: 4800,
+		})
+	}, 120_000)
+
+	it("drops DCS heard only in the cut head, even when the writer opens late", async () => {
+		const { promise: readyHold, resolve } = Promise.withResolvers<void>()
+		const { h, written, lines } = recorder({ readyHold })
+		// A stationary high-frequency lead triggers the same trim as hiss.
+		// The DCS encoder stops before even the retained 150 ms of lead.
+		const code = dcsDeviation("732")
+		h.src.setVoice(false)
+		h.src.setSubAudible(
+			t => (t < 1.65 ? code(t) : 0) + 2400 * Math.sin(2 * Math.PI * 2600 * t),
+		)
+		await over(h, {
+			leadS: 0,
+			voiceS: 5,
+			keyedBefore: true,
+			beforeIdle: async () => {
+				resolve()
+				await h.feed(1, false)
+			},
+			at: {
+				s: 0.85,
+				run: () => {
+					h.src.setSubAudible(null)
+					h.src.setVoice(true)
+				},
+			},
+		})
+		expect(h.ops.map(op => op.outcome)).toEqual(["finalized"])
+		expect(keptTrims(lines)[0]).toBeGreaterThan(950)
+		expect(written[0]!.facts?.tone).toBeFalsy()
+	}, 120_000)
+
+	it("drops the code of a late-rejected join cut off before the first write", async () => {
+		const { promise: readyHold, resolve } = Promise.withResolvers<void>()
+		const { h, written } = recorder({ readyHold })
+		await h.feed(1, false)
+		await transmission(h, "o", 4, {}, LOW)
+		const start = h.engine.liveEdge()
+		h.src.setSubAudible(dcsDeviation("754"))
+		await h.feed(2.5, true, () => {
+			const edge = h.engine.liveEdge()
+			h.rec.track(
+				input("j", snapshot("j", start, edge, LOW), { discoveryId: "d_2" }),
+			)
+		})
+		h.rec.track(
+			input("j", snapshot("j", start, h.engine.liveEdge(), LOW), {
+				discoveryId: "d_2",
+				analogFm: false,
+				nonAnalog: true,
+				digitalClass: true,
+			}),
+		)
+		resolve()
+		await h.feed(3.5, false)
+		await h.rec.idle()
+		expect(h.ops.map(op => op.outcome)).toEqual(["finalized"])
+		expect(h.ops[0]!.frames).toBeLessThanOrEqual(4.9 * 8000)
+		expect(written[0]!.facts?.tone).toBeFalsy()
+	}, 120_000)
+
+	it("keeps a quiet code after a trimmed lead", async () => {
+		const { h, written, lines } = recorder()
+		h.src.setSubAudible(dcsDeviation("026", false, 150))
+		await over(h, { leadS: 0.8, voiceS: 4 })
+		expect(keptTrims(lines)[0]).toBeGreaterThan(800)
+		expect(written[0]!.facts?.tone).toEqual({
+			kind: "dcs",
+			code: "026",
+			polarity: "normal",
+		})
+	}, 120_000)
+
+	it("measures CTCSS over the retained call when the static lead would dilute its vote", async () => {
+		const { h, written, lines } = recorder()
+		h.src.setCtcss(114.8)
+		await over(h, { leadS: 0.85, voiceS: 1.1 })
+		expect(keptTrims(lines)[0]).toBeGreaterThan(900)
+		expect(written[0]!.facts?.tone).toEqual({ kind: "ctcss", hz: 114.8 })
+		expect(h.tones.map(t => t.hz)).toEqual([114.8])
 	}, 120_000)
 
 	it("a voice already on the air at the file's start loses nothing (no trim), and is faded", async () => {
@@ -257,6 +355,10 @@ describe("the recorder's head trim (modelled)", () => {
 		expect(keptTrims(lines)).toEqual([0])
 		expect(joined(w.pcm)[0]).toBe(0)
 		expect(w.facts?.startedAt).toBe(wallOf(trackStart - 0.3 * LOW_FS))
+		expect(w.facts?.signal).toEqual({
+			startedAt: wallOf(trackStart),
+			durationMs: 4000,
+		})
 	}, 120_000)
 
 	it("a data buzz with no static head is not trimmed but faded (admission off: kept)", async () => {
@@ -302,83 +404,11 @@ describe("the recorder's head trim (modelled)", () => {
 	}, 240_000)
 })
 
-describe("the recorder's noise evidence budget on a channel with proven analog voice (modelled)", () => {
-	it("data buzz overs: kept while the discovery made under 15 noise reads in the hour; at 15 the 1st and 2nd kept as noise-evidence, the 3rd discarded:noise; the latch holds the gate past the hour and opens it 24 h after it was reached", async () => {
-		let clock = 0
-		const { h, written } = recorder({
-			prior: { ...analogFm, analogVoice: () => true },
-			clock: () => clock,
-		})
-		// 14 earlier noise reads of the discovery at clock 0 (white box: as many earlier buzz overs).
-		const rate = (h.rec as unknown as { noiseRate: DiscoveryNoiseRate })
-			.noiseRate
-		for (let i = 0; i < DISCOVERY_NOISE_GATE - 1; i++) rate.note("d_1", 0)
-		clock = 1_000
-		// "a": 14 reads before it, kept as before the rule, and counted (15 now).
-		for (const id of ["a", "b", "c", "d"])
-			await over(h, { leadS: 0, voiceS: 6, keyedBefore: true, buzz: true, id })
-		expect(rate.before("d_1", clock)).toBe(DISCOVERY_NOISE_GATE + 1)
-		// "a" reached the gate at 1 000 (its note left 15 reads): the latch closes it for 24 h.
-		expect(rate.latched("d_1", clock)).toBe(true)
-		// The seeded reads leave the hour (3 600 000 ms): 4 reads remain, under the gate, but the
-		// latch holds it closed and the evidence budget (b and c, under the hour) has no room.
-		clock = 3_600_000
-		expect(rate.before("d_1", clock)).toBe(4)
-		await over(h, {
-			leadS: 0,
-			voiceS: 6,
-			keyedBefore: true,
-			buzz: true,
-			id: "e",
-		})
-		// 24 h after the gate was last reached ("e" left 5 reads: no refresh), it opens.
-		clock = 1_000 + DISCOVERY_NOISE_LATCH_MS
-		expect(rate.latched("d_1", clock)).toBe(false)
-		await over(h, {
-			leadS: 0,
-			voiceS: 6,
-			keyedBefore: true,
-			buzz: true,
-			id: "f",
-		})
-		expect(h.ops.map(op => op.outcome)).toEqual([
-			"finalized",
-			"finalized",
-			"finalized",
-			"aborted",
-			"aborted",
-			"finalized",
-		])
-		expect(written.map(w => w.facts?.keptBy)).toEqual([
-			"prior-none",
-			"noise-evidence",
-			"noise-evidence",
-			undefined,
-			undefined,
-			"prior-none",
-		])
-		// The discarded ones go to the noise quarantine with their facts.
-		expect(h.ops[3]!.noise).toMatchObject({ reason: "noise" })
-		expect(h.ops[4]!.noise).toMatchObject({ reason: "noise" })
-		expect(h.rec.diagnostics().counts["discarded:noise"]).toBe(2)
-	}, 240_000)
-
-	it("a DCS-coded over on a latched discovery with no evidence room is kept and not counted; the same buzz uncoded is discarded:noise; both lines carry the rate", async () => {
-		const clock = 1_000
+describe("noise quarantine on a channel with proven analog voice", () => {
+	it("the first uncoded buzz goes to quarantine while confirmed DCS protects the same signal", async () => {
 		const { h, written, lines } = recorder({
 			prior: { ...analogFm, analogVoice: () => true },
-			clock: () => clock,
 		})
-		const white = h.rec as unknown as {
-			noiseRate: DiscoveryNoiseRate
-			noiseEvidence: NoiseEvidenceBudget
-		}
-		// The gate reached at 0 (latched) and the evidence budget spent: a judged file is discarded.
-		for (let i = 0; i < DISCOVERY_NOISE_GATE; i++)
-			white.noiseRate.note("d_1", 0)
-		for (let i = 0; i < NOISE_EVIDENCE_PER_HOUR; i++)
-			white.noiseEvidence.spend("d_1", 0)
-		expect(white.noiseRate.latched("d_1", clock)).toBe(true)
 		// The DCS decoder confirms code 023 over the buzz (injected tone coverage: the modelled
 		// 4FSK buzz carries no sub-audible code; its sample count is the real one, 6 s at 8 kHz).
 		const dcs = vi
@@ -395,8 +425,6 @@ describe("the recorder's noise evidence budget on a channel with proven analog v
 		} finally {
 			dcs.mockRestore()
 		}
-		// Not counted: a decoded tone is never a noise read (FinishPath.noiseCounted false).
-		expect(white.noiseRate.before("d_1", clock)).toBe(DISCOVERY_NOISE_GATE)
 		await over(h, {
 			leadS: 0,
 			voiceS: 6,
@@ -410,18 +438,10 @@ describe("the recorder's noise evidence budget on a channel with proven analog v
 		})
 		expect(written[0]!.facts?.keptBy).not.toMatch(/noise/)
 		expect(h.ops[1]!.noise).toMatchObject({ reason: "noise" })
-		// The uncoded buzz is judged and counted (16 reads now, capped at gate + 1).
-		expect(white.noiseRate.before("d_1", clock)).toBe(DISCOVERY_NOISE_GATE + 1)
-		const kept = lines.find(l => l["msg"] === "Analog file kept")
-		const gone = lines.find(l => l["msg"] === "Analog file discarded as noise")
-		expect(kept).toMatchObject({
-			discoveryNoiseReads: DISCOVERY_NOISE_GATE,
-			latched: true,
-		})
-		expect(gone).toMatchObject({
-			discoveryNoiseReads: DISCOVERY_NOISE_GATE,
-			latched: true,
-		})
+		expect(h.rec.diagnostics().counts["discarded:noise"]).toBe(1)
+		expect(
+			lines.find(l => l["msg"] === "Analog file discarded as noise"),
+		).toMatchObject({ reason: "noise", branch: h.ops[1]!.noise?.branch })
 	}, 240_000)
 })
 

@@ -43,6 +43,7 @@ import { join } from "node:path"
 import { ZodError } from "zod"
 import type {
 	DiscoveryCompactPage,
+	RecordingContent,
 	ScanJobCompact,
 	TunePreemptionWaiter,
 } from "@wavekit/api-types"
@@ -72,6 +73,8 @@ import type {
 	ScannerPassiveReason,
 	ScannerRecorderDiscovery,
 	ScannerRecorderStatus,
+	AnalogTrialRefusal,
+	ScannerAnalogTrialsStatus,
 } from "@wavekit/api-types"
 import {
 	RECORDING_KEEPS_FILE_NAME,
@@ -79,7 +82,7 @@ import {
 	SOURCE_PAUSED_MESSAGE,
 	TUNE_WAITERS_MAX,
 } from "@wavekit/api-types"
-import { backupStatusOf } from "../state-backup.js"
+import { backupStatusOf, type StateBackupOutcome } from "../state-backup.js"
 import type {
 	RecordingProtection,
 	ScannerRecordingDeleter,
@@ -114,7 +117,12 @@ import {
 	createBandRangeCache,
 	withBandBurstPrior,
 } from "./band-scan-burst-prior.js"
-import { classifySpectral, leakOrIntermod } from "./classify/classifier.js"
+import {
+	classifySpectral,
+	familyOf,
+	leakOrIntermod,
+} from "./classify/classifier.js"
+import { identityFitsProtocol } from "./classify/label-from-evidence.js"
 import { ScannerApiError } from "./errors.js"
 import {
 	CaptureRecorder,
@@ -218,7 +226,6 @@ import {
 	planJob,
 	previewPlan,
 	type PreviewContext,
-	type PreviewMeasured,
 } from "./plan/plan-preview.js"
 import {
 	AmbientEvidence,
@@ -268,10 +275,12 @@ import { MAX_REAL_RANGES } from "../spectrum/spur-map.js"
 import { confirmedRealRange } from "./real-ranges.js"
 import {
 	DiscoveryStore,
+	EditReceipt,
 	estimateFrequencyError,
 	type DiscoveryFilter,
 	type RecordingCommitPlan,
 	type StoreChange,
+	type VoiceProofStoreRefusal,
 } from "./store/discovery-store.js"
 import {
 	DISCOVERY_ID,
@@ -283,6 +292,7 @@ import {
 	SCANNER_JOURNAL_BACKLOG_CODE,
 	SCANNER_SNAPSHOT_DEFERRED_CODE,
 	ScannerPersistence,
+	startupStateIssue,
 	type ConsolidationPlanFile,
 	type LoadedState,
 	type PersistedJob,
@@ -300,6 +310,7 @@ import { MEASURING_REASON, PassiveGuard } from "./passive-guard.js"
 import { PASSIVE_COST_LIMIT_DEFAULT } from "./passive-cost-contract.js"
 import {
 	SCANNER_SETTINGS_BOUNDS,
+	ScannerSettingsPatchSchema,
 	applySettingsPatch,
 	mergeScannerSettings,
 	type EffectiveScannerSettings,
@@ -343,6 +354,7 @@ import type {
 	ScannerSettings,
 	UndecodedReason,
 } from "./types.js"
+import type { StoreMutation } from "./store/schemas.js"
 import { AMBIENT_PAIR_MS } from "./types.js"
 import {
 	DQ_ANALOG_EARLY_CAPTURE_MS,
@@ -371,6 +383,8 @@ import {
 	WidebandAnalogRecorder,
 	widebandToneEvidence,
 	type RecordingCpuReading,
+	type VoiceProofAnswer,
+	type VoiceProofRequest,
 } from "./channel/wideband-analog-recorder.js"
 import type {
 	ObservedDecoderEligibility,
@@ -537,7 +551,36 @@ export const DECODE_TIMES_MAX = 2_048
  */
 export const REFUSED_LOGGED_MAX = 256
 
+/**
+ * User-deleted discovery ids a voice proof refuses (`deleted`) when a recording session still
+ * names one (VoiceProofRequest.discoveryId): its observations may have aged out of `recent`, so
+ * their `evidenceDeleted` mark is gone, and a joined one would prove the deleted row back. Ids are
+ * never reused, and only a session alive when its discovery was deleted can name one, so the
+ * newest 1 024 user deletions cover every such session unless the user deletes over a thousand
+ * discoveries while one session lasts; about 40 bytes each (40 KiB at the bound). Oldest dropped
+ * past it (noteDeletedProofId).
+ */
+export const PROOF_DELETED_IDS_MAX = 1_024
+
+/**
+ * Remembers `id` as user-deleted in `ids` (insertion order: oldest first), dropping the oldest
+ * while the set holds more than PROOF_DELETED_IDS_MAX: at the bound all are kept, one past it the
+ * oldest goes. A repeated id moves to the newest end.
+ */
+export function noteDeletedProofId(ids: Set<string>, id: string): void {
+	ids.delete(id)
+	ids.add(id)
+	while (ids.size > PROOF_DELETED_IDS_MAX) {
+		const oldest = ids.values().next()
+		if (oldest.done === true) break
+		ids.delete(oldest.value)
+	}
+}
+
 export interface ScannerServiceDeps {
+	readonly stateIssue?: ScannerStatus["stateIssue"]
+	readonly startupBackup?: StateBackupOutcome | undefined
+	readonly persistence?: ScannerPersistence
 	settings: ScannerSettings
 	/**
 	 * True once this core lost private ownership: another owner may hold the scanner's state and
@@ -663,6 +706,8 @@ const MAINTENANCE_EVERY_MS = 5 * 60_000
  */
 export const EARLY_RETENTION_EVERY_MS = 30_000
 const STATUS_EVERY_MS = 1_000
+/** A sweep whose plan does not fit is planned again at most this often without an edit. */
+const REFUSED_PLAN_RETRY_MS = 5 * 60_000
 /** Per-item quarantine lines one analog recovery logs; the rest are one suppressed count. */
 export const QUARANTINE_LOG_LINES = 32
 /** WG15 DQ 7.8: consolidation groups applied per event-loop turn at start-up. */
@@ -692,6 +737,8 @@ const BURST_PROTOCOLS: ReadonlySet<ScannerProtocol> = new Set([
 ])
 /** § 7.4: re-key when the estimate moves by more than half the smallest raster tolerance (rasterToleranceHz ≥ 1 kHz). */
 const REKEY_MIN_CHANGE_HZ = 500
+
+const storageLimits = ScannerSettingsPatchSchema.shape.storage.unwrap().required()
 
 function storageCaps(s: ScannerSettings): StorageCaps {
 	return {
@@ -727,7 +774,7 @@ function intersectRanges(sets: FreqRange[][]): FreqRange[] {
 			for (const b of set) {
 				const startHz = Math.max(a.startHz, b.startHz)
 				const endHz = Math.min(a.endHz, b.endHz)
-				if (startHz < endHz) next.push({ startHz, endHz })
+				if (startHz <= endHz) next.push({ startHz, endHz })
 			}
 		}
 		acc = next
@@ -925,11 +972,92 @@ function txOf(tx: { txId: string } | undefined): { txId?: string } {
 	return tx === undefined ? {} : { txId: tx.txId }
 }
 
+/** A voice proof's ingest (ScannerService.proveVoice): the session's tuning and the protected records. */
+interface VoiceProofIngest {
+	readonly tunedCentreHz: number
+	readonly tunedSampleRateHz: number
+	readonly protect: ReadonlySet<string>
+}
+
+/** What the store answered an ingest (ScannerService.ingest). */
+interface IngestedResult {
+	readonly discoveryId: string | null
+	readonly change: StoreChange
+	readonly voiceProofRefused?: VoiceProofStoreRefusal
+}
+
 function definitelyNotAnalogFm(live: LiveObservation): boolean {
 	return (
 		nonAnalogFmClass(live.classification.class) &&
 		(live.classification.tier !== "spectral" || live.decoded)
 	)
+}
+
+interface RecordingReplay {
+	at: number
+	protocol: ScannerProtocol
+	sourceId: string
+	start: number
+	end: number
+}
+
+/**
+ * Only a confirmed decode of this observation can name the protocol. A
+ * discovery's previous pages and a neighbouring channel prove nothing here.
+ * A later part of the same observation must have its own decode.
+ */
+function keptContent(
+	observation: Observation,
+	extra: AnalogCommitExtra | undefined,
+	replay: RecordingReplay | undefined,
+): RecordingContent {
+	const signal = extra?.signal
+	const audio = extra?.content ?? "unknown"
+	if (!signal) return audio
+	const from = Date.parse(signal.startedAt)
+	const to = from + signal.durationMs
+	let decoded: RecordingContent | undefined
+	for (const d of observation.decode ?? []) {
+		if (
+			!d.crcClean ||
+			!Number.isFinite(d.at) ||
+			d.epoch !== observation.sampleRange.epoch ||
+			!identityFitsProtocol(d.protocol, d.identity) ||
+			!(d.at >= from && d.at < to)
+		)
+			continue
+		// A replay is dated at capture finish, clamped to the observation. It
+		// supplies no packet offset. Require the whole capture in this part.
+		if (d.transport === "replay") {
+			const span = extra?.signalSamples
+			if (
+				!span ||
+				!replay ||
+				replay.at !== d.at ||
+				replay.protocol !== d.protocol ||
+				replay.sourceId !== observation.sourceId ||
+				!(
+					replay.start >= observation.sampleRange.start &&
+					replay.start >= span.start &&
+					replay.end > replay.start &&
+					replay.end <= span.end &&
+					(observation.sampleRange.end === undefined ||
+						replay.end <= observation.sampleRange.end)
+				)
+			)
+				continue
+		}
+		const family = familyOf(d.protocol)
+		if (family !== "pager" && family !== "packet" && family !== "ism") continue
+		if (extra?.possibleSpeech || audio === "speech") return "unknown"
+		const name =
+			d.protocol === "pocsag" || d.protocol === "flex" || d.protocol === "aprs"
+				? d.protocol
+				: "decoded-data"
+		if (decoded && decoded !== name) return "decoded-data"
+		decoded = name
+	}
+	return decoded ?? audio
 }
 
 /** `recording-kept` event data (ScannerService.emitRecordingKept). */
@@ -957,6 +1085,9 @@ export interface ScannerRecordingKept {
 	moreTxIds?: string[]
 	/** Wall time of the file's own first sample (ISO, the receipt's); absent when unknown. */
 	startedAt?: string
+	/** Detected span of this part, excluding pre-roll and hang. */
+	signal?: { startedAt: string; durationMs: number }
+	content: RecordingContent
 }
 
 export class ScannerService extends EventEmitter {
@@ -1039,10 +1170,13 @@ export class ScannerService extends EventEmitter {
 			at: number
 		}
 	>()
+	/** Per closed reason: the last logged refusal's time, suppressed since, lifetime total. */
 	private readonly analogRefusals = new Map<
-		string,
+		AnalogTrialRefusal,
 		{ at: number; suppressed: number; total: number }
 	>()
+	/** Gated tracks that closed without ever passing the channel gate (status().analogTrials). */
+	private gateNeverPassedTracks = 0
 
 	private refuseAnalog(
 		live: {
@@ -1050,7 +1184,7 @@ export class ScannerService extends EventEmitter {
 			observationId: string | null
 			discoveryId: string | null
 		},
-		reason: string,
+		reason: AnalogTrialRefusal,
 	): void {
 		const safeId = (id: string | null): string | null =>
 			id !== null && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : null
@@ -1198,6 +1332,9 @@ export class ScannerService extends EventEmitter {
 	private readonly recorder: CaptureRecorder
 	private readonly jobs = new Map<string, JobRecord>()
 	private readonly drivers = new Map<string, JobDriver>()
+	// Only Identify runners can hold resume. Keep their order and query trials
+	// live: an earlier driver in the same tick may have changed them.
+	private readonly identifyDrivers = new Map<string, IdentifyRunner>()
 	/** WG2 req 13: per-job hit statistics (in memory; reset on start, dropped with the job). */
 	private readonly hits = new Map<string, JobHits>()
 	/** Store changes raised inside one ingest, emitted after its hits are counted (WG2 req 13.2). */
@@ -1210,6 +1347,17 @@ export class ScannerService extends EventEmitter {
 		new AmbientObservationIndex<LiveObservation>()
 	private readonly live = new AmbientObservationMap(this.ambientObservations)
 	private recent: LiveObservation[] = []
+	/** User-deleted discovery ids a voice proof never binds or proves again (PROOF_DELETED_IDS_MAX). */
+	private readonly proofDeletedIds = new Set<string>()
+	/**
+	 * The observation whose close the recorder is told of now (widebandAnalog.closed), with its
+	 * end reason: a voice proof made inside that call (a parked session's promotion) ingests the
+	 * close, since `endedAt` and `endReason` are set on the observation only after it.
+	 */
+	private closingProof: {
+		readonly observationId: string
+		readonly endReason: ObservationEndReason
+	} | null = null
 	private readonly bestPsd = new Map<
 		string,
 		{ startHz: number; binHz: number; bins: number[]; snrDb: number }
@@ -1217,12 +1365,9 @@ export class ScannerService extends EventEmitter {
 	private readonly lastConfirm = new Map<string, number>()
 	/** trial choice 3a: identity pairing shared by every probe and ambient decoder, per discovery. */
 	private readonly confirmMemory = new ConfirmMemory(() => this.now())
-	/** WG11 req 1.7: the known protocol is the store's decoded protocol (`get` clones: no cheaper read). */
+	/** WG11 req 1.7: the known protocol follows the published label. */
 	private readonly knownProtocols = createKnownProtocolMemory({
-		discovery: id => {
-			const d = this.store.get(id)
-			return d ? { protocol: d.protocol, confidence: d.confidence } : undefined
-		},
+		discovery: id => this.store.identityOf(id),
 	})
 	/** per-discovery replay trial outcomes, persisted; orders the replay trials. */
 	private trialMemory: TrialMemory = new TrialMemory({ now: () => Date.now() })
@@ -1231,6 +1376,8 @@ export class ScannerService extends EventEmitter {
 	/** WG11 req 1.4: the band-plan ranges of the sweep ISM fill, rebuilt only when the plans change. */
 	private readonly bandBurstRanges = createBandRangeCache()
 	private readonly persistedLeases = new Map<string, PersistedLease>()
+	private unregisteredJobs: PersistedJob[] = []
+	private bootJobSave: { requested: boolean } | null = null
 	private readonly bootResume = new Map<string, string[]>()
 	/** Boot resumes dispatched and not yet answered: a refusal for no data puts them back. */
 	private readonly bootResumeInFlight = new Map<string, string>()
@@ -1350,7 +1497,7 @@ export class ScannerService extends EventEmitter {
 		const full = () =>
 			decodes.length >= 512 && analog.length >= ACTIVITY_MAX_HISTORY
 		const mid = (window.lowHz + window.highHz) / 2
-		for (const d of this.store.near(
+		for (const d of this.store.activityNear(
 			mid,
 			(window.highHz - window.lowHz) / 2,
 			sourceId,
@@ -1417,6 +1564,7 @@ export class ScannerService extends EventEmitter {
 	private readonly lastSummaries = new Map<string, BlockSummary>()
 	/** Per source: track events of streams below this one are late (the stream ended, R2). */
 	private readonly streamFloor = new Map<string, number>()
+	private readonly lateVeto = new WeakMap<LiveObservation, () => void>()
 	private readonly closedTracks = new Set<string>()
 	/** Each live observation's transmission claim (only with a `transmissions` port). */
 	private readonly liveTx = new Map<
@@ -1437,17 +1585,15 @@ export class ScannerService extends EventEmitter {
 	private readonly background = new Set<Promise<void>>()
 	private overrides: RuntimeSettingsOverrides = {}
 	private effective: EffectiveScannerSettings
-	private measured: PreviewMeasured = {
-		settleMs: { local: null, network: null },
-		markerSupported: {},
-		probeStartMs: null,
-	}
 	private disk: "ok" | "disk-low" = "ok"
 	/** The load-time folder migration's counts (status `folders`); null until it ran. */
 	private folderMigration: NonNullable<ScannerStatus["folders"]> | null = null
 	private dirty = false
 	/** False when the persisted state could not be read: the journal and snapshot are not written this run. */
 	private stateLoaded = false
+	private stateIssue: ScannerStatus["stateIssue"]
+	private readonly reading = new AbortController()
+	readonly unavailable = new Set<string>()
 	private recordingRecoveryHealthy = false
 	/** Exact prepared/inverse entries only; the normal mutation listener remains the sole writer. */
 	private readonly recordingAppends = new Map<
@@ -1466,8 +1612,13 @@ export class ScannerService extends EventEmitter {
 		string,
 		((r: JobRecord) => boolean) | null
 	>()
-	/** Jobs whose lease an operator or relay write took: their end is not handed over at once. */
-	private readonly operatorLost = new Set<string>()
+	/** A sweep displaced in an earlier operator generation must wait for idle or explicit resume. */
+	private readonly displaced = new WeakMap<JobRecord, number>()
+	/** A rejected held-rate plan stays usable at its original rate. Edits replace the plan. */
+	private readonly refusedPlans = new WeakMap<
+		HopPlan,
+		{ rate: number; dcGuardHz: number; ppmMargin: number; at: number }
+	>()
 	private timer: NodeJS.Timeout | null = null
 	/**
 	 * Monotonic ms for the snapshot cadence, so a wall-clock step back cannot delay snapshots
@@ -1611,18 +1762,14 @@ export class ScannerService extends EventEmitter {
 				dir: this.storageDir,
 				logger: this.log,
 				now: () => this.now(),
-				// Its delayed write must not outlive the ownership it was scheduled under.
-				setTimer: (write, ms) =>
-					setTimeout(() => {
-						if (!this.ownershipLost()) write()
-					}, ms),
+				canWrite: () => !this.stateIssue && !this.ownershipLost(),
 			})
 			this.effective = mergeScannerSettings({
 				config: deps.settings,
 				sources: deps.sourceConfigs,
 				overrides: {},
 			})
-			this.persistence = new ScannerPersistence({
+			const storage = {
 				dir: this.storageDir,
 				logger: deps.logger,
 				now: this.now,
@@ -1631,7 +1778,8 @@ export class ScannerService extends EventEmitter {
 				canPrune: () => this.stateLoaded && !this.ownershipLost(),
 				// The recording keep store (RecordingKeepStore, `<stateDir>`) goes into the backup's outside/.
 				backup: { keepsFile: join(deps.stateDir, RECORDING_KEEPS_FILE_NAME) },
-			})
+			}
+			this.persistence = deps.persistence ?? new ScannerPersistence(storage)
 			this.spectrum = new SpectrumService({
 				sources: deps.sources,
 				routing: deps.routing,
@@ -1648,7 +1796,7 @@ export class ScannerService extends EventEmitter {
 					writeOccupancy: (sourceId, state) =>
 						this.configLoaded && !this.ownershipLost()
 							? this.persistence.writeOccupancy(sourceId, state)
-							: Promise.resolve(),
+							: Promise.resolve(false as const),
 					loadOccupancy: sourceId => this.persistence.loadOccupancy(sourceId),
 				}),
 				logger: deps.logger,
@@ -1656,18 +1804,31 @@ export class ScannerService extends EventEmitter {
 				engineHost: deps.engineHost ?? "thread",
 				...(deps.hostCentre ? { hostCentre: deps.hostCentre } : {}),
 				...(deps.spectrumBinsCap ? { binsCap: deps.spectrumBinsCap } : {}),
+				engineRemoved: engine => this.widebandAnalog.engineRemoved(engine),
 				// From the open, so the pool's lag guard sees every stream boundary (Task 34).
 				engineCreated: (sourceId, engine) => {
 					// This hook runs BEFORE engine.start; revoke queued capabilities before extra work.
 					this.channelEngineStarts.set(sourceId, engine)
 					this.invalidateChannelAdmission()
 					this.probes.watchEngine(sourceId, engine)
+					// Before synthetic closes can drain, even when only a display remains.
+					const onStream = (_stream: number, reason: EngineStreamReason) => {
+						if (reason === "restart") this.widebandAnalog.endStream(engine)
+					}
+					const onIncomplete = () =>
+						this.widebandAnalog.reportsIncomplete(engine)
+					engine.prependListener("stream", onStream)
+					engine.on("reports-incomplete", onIncomplete)
 					// WG11 batch review R1 3: any stop of this engine (job release, display close, source
 					// removal) detaches it from the capture service, not only a fatal failure.
 					if (deps.iqCapture)
 						engine.on("stream", (_stream: number, reason: string) => {
 							if (reason === "stop") this.detachIqEngine(sourceId, engine)
 						})
+					return () => {
+						engine.off("stream", onStream)
+						engine.off("reports-incomplete", onIncomplete)
+					}
 				},
 			})
 			// WG11 req 5.3: frame tracks carry the scanner's identity of a live track (null-safe,
@@ -1679,7 +1840,6 @@ export class ScannerService extends EventEmitter {
 				maxDiscoveries: deps.settings.storage.maxDiscoveries,
 				now: this.now,
 				newId: () => ulid(this.now()),
-				minSurfaceBlocks: deps.settings.detection.minSurfaceBlocks,
 				rasters: (sourceId, hz) => this.rastersAt(sourceId, hz),
 				channelRasters: (sourceId, hz) => this.channelRastersAt(sourceId, hz),
 				hintScope: () => ({
@@ -1710,12 +1870,11 @@ export class ScannerService extends EventEmitter {
 				caps: storageCaps(deps.settings),
 				logger: deps.logger,
 				now: this.now,
-				isDiscoveryLive: id => this.store.get(id) !== undefined,
+				isDiscoveryLive: id => this.store.has(id),
 				// The keep retention reads (maintenance: operator.keep), live for admission eviction.
 				// An alias folder (a merged-away id) is its survivor's: kept when the survivor is.
 				isDiscoveryKept: id =>
-					this.store.get(this.store.aliasOwner(id) ?? id)?.operator?.keep ===
-					true,
+					this.store.isKept(this.store.aliasOwner(id) ?? id),
 				aliases: {
 					aliasOwner: id => this.store.aliasOwner(id),
 					aliasesOf: id => this.store.aliasesOf(id),
@@ -1798,6 +1957,8 @@ export class ScannerService extends EventEmitter {
 				copies,
 				rasterOf: (sourceId, hz, obwHz) =>
 					this.rasterFit(sourceId, hz, obwHz ?? null),
+				// A classed, voiced session the store never admitted proves its own discovery.
+				proveVoice: request => this.proveVoice(request),
 				engine: sourceId => this.spectrum.engine(sourceId),
 				settings: () => ({
 					...this.settings().hold,
@@ -1839,7 +2000,16 @@ export class ScannerService extends EventEmitter {
 				// Its standing prior (any time; co-channel included): refuses, holds or keeps a file,
 				// with the owner's analog FM replay trials (a channel they never heard voice on).
 				voicePrior: discoveryId => {
-					const prior = this.store.voicePrior(discoveryId)
+					// Live jobs write the final trial row before recordAnalog.
+					// The capture lifecycle spans queueing through applyReplayResult.
+					const prior = this.store.voicePrior(
+						discoveryId,
+						id =>
+							this.analogDeferred.has(id) ||
+							this.analogJobs.has(id) ||
+							this.iqCaptureLifecycle.has(id) ||
+							this.widebandAnalog.tonePending(id),
+					)
 					if (prior === undefined) return null
 					const owner = prior.id ?? discoveryId
 					return {
@@ -1879,6 +2049,7 @@ export class ScannerService extends EventEmitter {
 			)
 			this.recorder.on("captured", (capture: { observationId: string }) => {
 				this.burstInFlight.delete(capture.observationId)
+				if (this.persistence.retentionPaused) return
 				const retain = (): Promise<unknown> =>
 					this.captures.retention(
 						this.settings().storage.maxCapturesMb * 1024 * 1024,
@@ -1912,7 +2083,17 @@ export class ScannerService extends EventEmitter {
 								j.spec.sourceId === sourceId &&
 								!j.passive &&
 								j.id !== except &&
-								!isTerminal(j.state),
+								!isTerminal(j.state) &&
+								// For a job's own resume: a sweep already blocked on
+								// resume has no lease or automatic return to interrupt.
+								// One being resumed keeps that reason after it took the lease.
+								!(
+									except !== undefined &&
+									j.spec.mode === "sweep" &&
+									j.state === "paused" &&
+									j.reason === "resume-blocked" &&
+									this.arbiter.holder(sourceId)?.jobId !== j.id
+								),
 						)
 						.map(j => j.id),
 				// Ruling R1: `preempted-job` is invalid from `starting`; the new job gets 409 and retries.
@@ -1947,7 +2128,7 @@ export class ScannerService extends EventEmitter {
 			})
 			this.ambient = new AmbientEvidence({
 				decoders: deps.decoders,
-				targetOf: id => this.ambientTarget(id),
+				targetOf: (id, sourceId) => this.ambientTarget(id, sourceId),
 				epochOf: sourceId =>
 					this.spectrum.engine(sourceId)?.currentEpoch().epoch ?? null,
 				logger: deps.logger,
@@ -2051,7 +2232,9 @@ export class ScannerService extends EventEmitter {
 		this.startupAttempted = true
 		this.started = true
 		this.startPromise = this.startUp()
-			.then(() => this.startReplayQueue())
+			.then(() => {
+				if (!this.stateIssue) this.startReplayQueue()
+			})
 			.catch((err: unknown) => {
 				// The caller stops a scanner whose start failed, which disposes the arbiter (S1-B final
 				// review, Info 3): say plainly that no persisted lease is restored this boot (H4).
@@ -2065,12 +2248,65 @@ export class ScannerService extends EventEmitter {
 	}
 
 	private async startUp(): Promise<void> {
+		this.stateIssue = this.deps.stateIssue
+		if (!this.deps.startupBackup)
+			this.stateIssue ??= await startupStateIssue(this.storageDir)
+		if (!this.deps.persistence)
+			this.stateIssue ??= await this.persistence.checkHistory(
+				this.reading.signal,
+			)
+		if (this.consumerLifecycle.admissionSealed) {
+			this.configLoaded = false
+			return
+		}
+		if (!this.stateIssue || this.deps.startupBackup) {
+			const backup = await this.persistence.prepareBackup(
+				this.deps.startupBackup,
+			)
+			if (backup.kind === "pending" || backup.kind === "skipped")
+				this.stateIssue = "state-marker-unavailable"
+		}
+		if (this.stateIssue) {
+			await this.trialMemory.load()
+			// No job starts, leases, timers, recovery or recording listeners. Spectrum keeps its
+			// normal read ports, but both learned-state and shutdown writes stay gated.
+			this.configLoaded = false
+			this.store.off("evicted", this.onStoreEvicted)
+			const { jobs, settings } = await this.persistence.readOnlyConfig()
+			if (settings) this.applyOverrides(settings)
+			else this.unavailable.add("settings")
+			if (jobs) {
+				for (const job of jobs as PersistedJob[])
+					this.restoreJob(
+						isTerminal(job.state)
+							? job
+							: { ...job, state: "paused", reason: "core-restart" },
+					)
+			} else this.unavailable.add("jobs")
+			this.unavailable.add("captures")
+			this.unavailable.add("discoveries")
+			if (this.stateIssue === "state-unreadable") return this.spectrum.start()
+			try {
+				const data = await this.persistence.readOnlyDiscoveries()
+				if (data) {
+					await this.store.restoreInSlices(data.snapshot)
+					const slice = this.loadSliceClock()
+					for (const entry of data.entries) {
+						if (slice.due()) await slice.yield()
+						this.store.replay(entry)
+					}
+					this.unavailable.delete("discoveries")
+				}
+			} catch {
+				// Keep the spectrum available even when history cannot be read.
+			}
+			return this.spectrum.start()
+		}
 		this.startLiveAudioEvidence()
 		// A restarted service must not publish during its new recovery barrier.
 		this.store.stopAnchorExpiry()
 		this.store.off("change", this.onStoreChange)
 		let loaded: LoadedState
-		// corrupt or missing trial memory is ignored inside `load` (never throws).
 		await this.trialMemory.load()
 		try {
 			loaded = await this.persistence.load()
@@ -2093,6 +2329,14 @@ export class ScannerService extends EventEmitter {
 				)
 			}
 		}
+		// Shutdown saves even after a failed start. Keep the input until registration completes.
+		this.unregisteredJobs = loaded.jobs
+		// A lease whose job was deleted is persisted unattached: its recovery still runs (H4).
+		const leases = [
+			...loaded.jobs.flatMap(j => (j.lease ? [j.lease] : [])),
+			...loaded.leases,
+		]
+		for (const lease of leases) this.persistedLeases.set(lease.sourceId, lease)
 		this.recordingRecoveryHealthy =
 			this.stateLoaded && loaded.recoveryHealth === "healthy"
 		const publicSnapshot = {
@@ -2147,8 +2391,7 @@ export class ScannerService extends EventEmitter {
 				{ droppedLines: loaded.droppedLines },
 				"Dropped torn journal lines",
 			)
-		this.overrides = loaded.settings
-		this.recomputeSettings()
+		this.applyOverrides(loaded.settings)
 		// § 7.4: report the restored estimate; re-keying waits for the next decoded upgrade (rasters need the jobs).
 		for (const cfg of this.deps.sourceConfigs)
 			this.updateFrequencyError(cfg.id, { rekey: false })
@@ -2204,12 +2447,14 @@ export class ScannerService extends EventEmitter {
 		this.spectrum.on("released", this.onEngineReleased)
 		this.spectrum.on("fatal", this.onEngineFatal)
 		await this.spectrum.start()
+		// A deferred backup can still need a capture that has no sidecar yet.
 		await this.captures
-			.init()
+			.init(!this.persistence.backupPending())
 			.catch((err: unknown) =>
 				this.log.warn({ err }, "Reading the burst captures failed"),
 			)
 		this.arbiter.on("lease-lost", this.onLeaseLost)
+		this.arbiter.on("operator-takeover", this.onOperatorTakeover)
 		this.arbiter.on("source-down", this.onSourceDown)
 		this.arbiter.on("source-up", this.onSourceUp)
 		this.arbiter.on("recovered", this.onRecovered)
@@ -2220,17 +2465,24 @@ export class ScannerService extends EventEmitter {
 		this.probes.on("evidence", this.onProbeEvidence)
 		this.probes.on("recordings", this.onProbeRecordings)
 		this.probes.on("probe-state", this.onProbeState)
+		this.probes.on("live-input-ready", this.onLiveInputReady)
 		this.probes.on("replay-end", this.onReplayEnd)
 		this.ambient.on("evidence", this.onAmbientEvidence)
 		this.startCoverageRefresh()
-		// A lease whose job was deleted is persisted unattached: its recovery still runs (H4).
-		const leases = [
-			...loaded.jobs.flatMap(j => (j.lease ? [j.lease] : [])),
-			...loaded.leases,
-		]
-		for (const lease of leases) this.persistedLeases.set(lease.sourceId, lease)
 		this.arbiter.recoverPersistedLeases(leases)
-		for (const pj of loaded.jobs) await this.restoreJob(pj)
+		// Register synchronously before any boot transition can yield to a lease write.
+		const boot = loaded.jobs.map(pj => this.restoreJob(pj))
+		this.unregisteredJobs = []
+		const save = { requested: false }
+		this.bootJobSave = save
+		try {
+			for (const driver of boot) if (driver) await this.bootJob(driver)
+		} finally {
+			this.bootJobSave = null
+		}
+		// Queue the complete snapshot now. Only shutdown needs to wait for this write.
+		if (save.requested)
+			this.track(this.persistJobs(), "Saving jobs after restart failed")
 		this.disk = await this.evidence.diskState().catch((err: unknown) => {
 			this.log.warn({ err }, "Free disk check failed")
 			return "ok" as const
@@ -2328,6 +2580,7 @@ export class ScannerService extends EventEmitter {
 	sealAdmission(
 		_reason: "shutdown" | "source-loss" | "provider-change" = "shutdown",
 	): void {
+		this.reading.abort()
 		this.store.stopAnchorExpiry()
 		this.consumerLifecycle.sealAdmission()
 		for (const [id, pending] of this.analogDeferred)
@@ -2413,7 +2666,9 @@ export class ScannerService extends EventEmitter {
 			attempt(() => this.deps.cpuMeter?.stop()),
 			attempt(() => this.recorder?.stop()),
 			attempt(() =>
-				this.ownershipLost() ? undefined : this.trialMemory.flush(),
+				this.stateIssue || this.ownershipLost()
+					? undefined
+					: this.trialMemory.flush(),
 			),
 		]
 		for (const registration of this.constructorListeners) {
@@ -2434,6 +2689,9 @@ export class ScannerService extends EventEmitter {
 			this.deps.sources.off("source-removed", this.onSourceRemoved),
 		)
 		if (this.arbiter) {
+			await attempt(() =>
+				this.arbiter.off("operator-takeover", this.onOperatorTakeover),
+			)
 			await attempt(() => this.arbiter.off("source-down", this.onSourceDown))
 			await attempt(() => this.arbiter.off("source-up", this.onSourceUp))
 			await attempt(() => this.arbiter.off("recovered", this.onRecovered))
@@ -2470,14 +2728,21 @@ export class ScannerService extends EventEmitter {
 				),
 			)
 		}
+		await Promise.all(independentStops)
+		// Keep the recorder and evidence store live through the last worker
+		// reports and synthetic closes. An incomplete drain grants no clearance.
+		if (this.spectrum)
+			await attempt(() =>
+				this.spectrum.stop(engine => {
+					if (!failed) this.widebandAnalog?.reportsDrained(engine)
+				}),
+			)
 		if (this.widebandAnalog) await attempt(() => this.widebandAnalog.stop())
 		if (this.evidence) await attempt(() => this.evidence.stopAnalog())
-		await Promise.all(independentStops)
 		await Promise.all(
 			[...this.drivers.values()].map(driver => attempt(() => driver.dispose())),
 		)
 		if (this.spectrum) {
-			await attempt(() => this.spectrum.stop())
 			await attempt(() =>
 				this.spectrum.off("pipeline", this.onSpectrumPipeline),
 			)
@@ -2524,10 +2789,7 @@ export class ScannerService extends EventEmitter {
 		return this.settings().enabled
 	}
 
-	/**
-	 * Settles once a pre-migration backup this start took has its recordings linked and is in
-	 * place (or was abandoned): the start never waits on it (ScannerPersistence.backupSettled).
-	 */
+	/** A slow copy may settle while the scanner remains read-only until restart. */
 	stateBackupSettled(): Promise<void> {
 		return this.persistence.backupSettled()
 	}
@@ -2560,6 +2822,8 @@ export class ScannerService extends EventEmitter {
 				: {}),
 			recorder: this.widebandAnalog.diagnostics(),
 			enabled: s.enabled,
+			...(this.stateIssue ? { stateIssue: this.stateIssue } : {}),
+			...(this.persistence.retentionPaused ? { retentionPaused: true } : {}),
 			channelizerAvailable: false,
 			engines,
 			budgets: {
@@ -2585,12 +2849,22 @@ export class ScannerService extends EventEmitter {
 			...withBackup(backupStatusOf(this.persistence.preMigrationBackup())),
 			...this.recordingsQuotaStatus(),
 			...this.analogOperationsStatus(),
-			jobs: {
-				active: [...this.jobs.values()].filter(j => !isTerminal(j.state))
-					.length,
-				total: this.jobs.size,
-			},
+			analogTrials: this.analogTrialsStatus(),
+			jobs: this.unavailable.has("jobs")
+				? { active: null, total: null }
+				: {
+						active: [...this.jobs.values()].filter(j => !isTerminal(j.state))
+							.length,
+						total: this.jobs.size,
+					},
 		}
+	}
+
+	/** `status().analogTrials`: lifetime refusal totals per closed reason and gate-lost tracks. */
+	private analogTrialsStatus(): ScannerAnalogTrialsStatus {
+		const refused: Partial<Record<AnalogTrialRefusal, number>> = {}
+		for (const [reason, r] of this.analogRefusals) refused[reason] = r.total
+		return { refused, gateNeverPassedTracks: this.gateNeverPassedTracks }
 	}
 
 	settingsView(): ScannerSettingsView {
@@ -2619,9 +2893,17 @@ export class ScannerService extends EventEmitter {
 				)
 			throw err
 		}
+		// A partial save would silently reset every other unreadable limit.
+		const paused = this.persistence.retentionPaused
+		if (paused && !storageLimits.safeParse(patch.storage).success)
+			throw new ScannerApiError(
+				"Restore scanner settings and restart or save all storage limits together",
+				"SCANNER_STATE_UNAVAILABLE",
+				503,
+			)
 		const previous = this.overrides
-		this.overrides = next
-		this.recomputeSettings()
+		// During recovery the file writer orders full saves. Only publish its successes.
+		if (!paused) this.applyOverrides(next)
 		try {
 			if (this.ownershipLost())
 				throw new WaveKitError(
@@ -2630,9 +2912,7 @@ export class ScannerService extends EventEmitter {
 				)
 			await this.persistence.writeSettings(next)
 		} catch (err) {
-			// Never keep a change in memory that the next boot would not see.
-			this.overrides = previous
-			this.recomputeSettings()
+			if (!paused) this.applyOverrides(previous)
 			this.log.warn({ err }, "Writing settings.json failed; patch not applied")
 			throw new ScannerApiError(
 				"Saving the scanner settings failed",
@@ -2640,6 +2920,7 @@ export class ScannerService extends EventEmitter {
 				500,
 			)
 		}
+		if (paused) this.applyOverrides(next)
 		await this.refreshPassive()
 		this.emitStatus(true)
 		return this.settingsView()
@@ -2651,10 +2932,6 @@ export class ScannerService extends EventEmitter {
 			: builtinBandplansFor(this.deps.region)
 	}
 
-	recordMeasurement(m: Partial<PreviewMeasured>): void {
-		this.measured = { ...this.measured, ...m }
-	}
-
 	// === jobs ===
 
 	preview(spec: StoredScanJobSpec): PlanPreview {
@@ -2662,6 +2939,7 @@ export class ScannerService extends EventEmitter {
 	}
 
 	async createJob(spec: ScanJobSpec): Promise<ScanJob> {
+		if (this.stateIssue) throw this.stateUnavailable()
 		if (!this.settings().enabled)
 			throw new ScannerApiError(
 				"The scanner is disabled",
@@ -2685,6 +2963,12 @@ export class ScannerService extends EventEmitter {
 		this.rejectErrors(preview.issues)
 		const n = preview.spec
 		this.assertFeedLive(n.sourceId)
+		if (!this.persistence.jobsWritable())
+			throw new ScannerApiError(
+				"Scanner jobs could not be read or set aside. Check jobs.json and restart",
+				"SCANNER_STATE_UNAVAILABLE",
+				503,
+			)
 		if (n.mode === "sweep" && !this.configLoaded) throw this.stateUnavailable()
 		if (n.mode === "sweep") {
 			const impact = this.arbiter.impact(n.sourceId, n)
@@ -2923,7 +3207,11 @@ export class ScannerService extends EventEmitter {
 		setLockouts(record, preview.lockoutExclusions)
 		setDecodedElsewhere(record, preview.decodedElsewhere)
 		setBandPlanSkips(record, preview.bandPlanSkips)
+		const recovered =
+			(!record.plan.hops.length || this.refusedPlans.has(record.plan)) &&
+			preview.plan.hops.length > 0
 		this.requireDriver(id).replan(preview.spec, preview.plan)
+		if (recovered) this.reconsiderWaiter(record)
 		const { sourceId } = record.spec
 		// The lease holder's tuning drives the engine (finding 2); its scheduler follows on the next own epoch.
 		if (this.arbiter.holder(sourceId)?.jobId === id)
@@ -2948,6 +3236,17 @@ export class ScannerService extends EventEmitter {
 		this.assertFeedLive(record.spec.sourceId)
 		if (record.spec.mode === "sweep" && !this.configLoaded)
 			throw this.stateUnavailable()
+		// Retry an oversized or refused plan before acquiring the tuner. A failed
+		// retry leaves the job paused and editable.
+		if (
+			record.state === "paused" &&
+			record.spec.mode === "sweep" &&
+			(!record.plan.hops.length || this.refusedPlans.has(record.plan))
+		) {
+			const plan = this.replanSweep(record, this.sweepRate(record.spec))
+			record.issues = []
+			this.requireDriver(id).replan(record.spec, plan)
+		}
 		if (record.spec.mode === "sweep" && isPreempted(record))
 			return this.resumePreempted(record, opts.takeover)
 		return this.lifecycle(id, { type: "resume", takeover: opts.takeover })
@@ -2980,6 +3279,7 @@ export class ScannerService extends EventEmitter {
 		this.jobs.delete(id)
 		this.hits.delete(id)
 		this.resumeViews.delete(id)
+		this.identifyDrivers.delete(id)
 		this.drivers.delete(id)
 		void this.persistJobs()
 	}
@@ -3100,6 +3400,7 @@ export class ScannerService extends EventEmitter {
 		const driver = this.createIdentifyDriver(record, identify)
 		this.jobs.set(record.id, record)
 		this.drivers.set(record.id, driver)
+		this.identifyDrivers.set(record.id, driver)
 		// WG2 req 13.4: hit counts start with the job (a resume keeps them).
 		this.hits.delete(record.id)
 		try {
@@ -3108,6 +3409,8 @@ export class ScannerService extends EventEmitter {
 			this.jobs.delete(record.id)
 			this.hits.delete(record.id)
 			this.drivers.delete(record.id)
+			this.identifyDrivers.delete(record.id)
+			this.resumeViews.delete(record.id)
 			await driver.dispose()
 			throw err
 		}
@@ -3196,7 +3499,8 @@ export class ScannerService extends EventEmitter {
 	}
 
 	/** Records in the store, O(1). */
-	discoveryCount(): number {
+	discoveryCount(): number | null {
+		if (this.unavailable.has("discoveries")) return null
 		return this.store.recordCounts().discoveries
 	}
 
@@ -3322,21 +3626,46 @@ export class ScannerService extends EventEmitter {
 		return this.store.observations(id, cursor, limit)
 	}
 
+	private uncertainEdit(): ScannerApiError {
+		return new ScannerApiError(
+			"Discovery changed, but not confirmed as saved",
+			"SCANNER_DISCOVERY_WRITE_UNCERTAIN",
+			503,
+		)
+	}
+
+	/** Whether every journal line of an edit is written within 5 s. */
+	private async editWritten({ lines, appends }: EditReceipt): Promise<boolean> {
+		if (!lines || lines !== appends.length) return false
+		const written = Promise.all(appends).then(
+			() => true,
+			() => false,
+		)
+		const deadline = Promise.withResolvers<boolean>()
+		const timer = setTimeout(() => deadline.resolve(false), 5_000)
+		return Promise.race([written, deadline.promise]).finally(() =>
+			clearTimeout(timer),
+		)
+	}
+
 	async patchDiscovery(
 		id: string,
 		patch: Partial<NonNullable<Discovery["operator"]>>,
 	): Promise<Discovery> {
+		if (this.stateIssue) throw this.stateUnavailable()
 		if (!this.store.get(id))
 			throw new ScannerApiError(
 				`Discovery ${id} not found`,
 				"SCANNER_DISCOVERY_NOT_FOUND",
 				404,
 			)
+		const receipt = new EditReceipt()
 		// band inspection UX req 3.3: the answer carries the revision of this edit, taken now
 		const d: Discovery = {
-			...this.store.setOperator(id, patch),
+			...this.store.setOperator(id, patch, receipt),
 			...this.storeMeta(),
 		}
+		const written = this.editWritten(receipt)
 		if (patch.lockout) {
 			for (const trial of this.analogJobs.values())
 				if (trial.discoveryId === id) trial.controller.abort()
@@ -3349,6 +3678,7 @@ export class ScannerService extends EventEmitter {
 		}
 		// WG2 req 12.1, 12.5: Ignore skips sweeps; setting or clearing it replans the sweeps it touches.
 		if (patch.lockout !== undefined) await this.replanLockouts(d.sourceIds)
+		if (!(await written)) throw this.uncertainEdit()
 		return d
 	}
 
@@ -3419,17 +3749,48 @@ export class ScannerService extends EventEmitter {
 			let next: ReturnType<typeof planJob>
 			try {
 				next = planJob(record.spec, ctx)
+				if (!next.plan.hops.length)
+					throw new ScannerApiError(
+						"No sweep fits the current sample rate",
+						"SCANNER_PLAN_INVALID",
+						400,
+					)
 			} catch (err) {
+				const issue = refusedSweep(err)
+				if (record.state === "paused" && issue) {
+					// A temporary exclusion may have made this saved sweep fit.
+					// Invalidate its cached hops so resume must plan before tuning.
+					record.plan = { ...record.plan, hops: [] }
+					if (isPreempted(record)) {
+						const rate = this.sweepRate(record.spec)
+						if (rate) this.noteRefusedPlan(record.plan, rate)
+					}
+					setLockouts(record, undefined)
+					setDecodedElsewhere(record, undefined)
+					setBandPlanSkips(record, undefined)
+					record.issues = [
+						...record.issues.filter(i => i.code !== "plan-empty"),
+						issue,
+					]
+					this.emitJob(record)
+					continue
+				}
 				this.log.warn(
 					{ err, jobId: record.id },
 					"Lockout replan failed; the job keeps its plan",
 				)
 				continue
 			}
+			const recovered =
+				(!record.plan.hops.length || this.refusedPlans.has(record.plan)) &&
+				next.plan.hops.length > 0
+			if (recovered)
+				record.issues = record.issues.filter(i => i.code !== "plan-empty")
 			const lockoutsSame =
 				JSON.stringify(next.lockoutExclusions ?? []) ===
 				JSON.stringify(record.lockoutExclusions ?? [])
 			if (
+				!recovered &&
 				lockoutsSame &&
 				JSON.stringify(next.decodedElsewhere ?? []) ===
 					JSON.stringify(record.decodedElsewhere ?? []) &&
@@ -3451,6 +3812,7 @@ export class ScannerService extends EventEmitter {
 				continue
 			}
 			driver.replan(record.spec, next.plan)
+			if (recovered) this.reconsiderWaiter(record)
 			const { sourceId } = record.spec
 			touched.add(sourceId)
 			if (this.arbiter.holder(sourceId)?.jobId === record.id)
@@ -3463,6 +3825,7 @@ export class ScannerService extends EventEmitter {
 	}
 
 	async deleteDiscovery(id: string): Promise<boolean> {
+		if (this.stateIssue) throw this.stateUnavailable()
 		requireDiscoveryIdFormat(id)
 		const discovery = this.store.get(id)
 		if (!discovery) {
@@ -3491,6 +3854,7 @@ export class ScannerService extends EventEmitter {
 			}
 		}
 		if (!this.store.delete(id)) return false
+		noteDeletedProofId(this.proofDeletedIds, id)
 		this.lastConfirm.delete(id)
 		this.emitDiscovery(
 			{ change: "deleted", discovery },
@@ -3985,6 +4349,7 @@ export class ScannerService extends EventEmitter {
 		this.feedPipeline(sourceId, ev)
 		switch (ev.kind) {
 			case "epoch-started":
+				this.widebandAnalog.epochStarted(sourceId, epoch)
 				this.recorder.epochChanged(sourceId, ev.epoch, ev.startSample)
 				this.store.clearPending(sourceId) // DQ 1.5: a retune drops pending evidence
 				this.syncIqCapture(sourceId, epoch)
@@ -4008,6 +4373,14 @@ export class ScannerService extends EventEmitter {
 					if (d.covers(sourceId, ev.centreHz)) d.record.counts.transients += 1
 				return
 			case "block-summary":
+				if (ev.analysedFrom !== undefined)
+					this.widebandAnalog.reportsThrough(
+						sourceId,
+						ev.summary,
+						ev.summary.endSample,
+						ev.analysedFrom,
+						ev.blockStart,
+					)
 				this.lastSummaries.set(sourceId, ev.summary)
 				this.onBlockSummary(sourceId, ev.summary)
 				// LO-locked spurs: the dwell's clock and the engine's receiver mask lines (flag only).
@@ -4062,7 +4435,12 @@ export class ScannerService extends EventEmitter {
 		synthetic = false,
 	): void {
 		const track = ev.track
-		if (this.closedTracks.has(track.trackId)) return
+		const final = !synthetic && ev.kind === "track-close"
+		if (this.closedTracks.has(track.trackId)) {
+			// A real close after a synthetic one can extend an already barred span.
+			this.widebandAnalog.notePrivacy(track, false, true, final)
+			return
+		}
 		const now = this.now()
 		if (
 			this.deps.transmissions &&
@@ -4076,6 +4454,18 @@ export class ScannerService extends EventEmitter {
 		let live = this.live.get(track.trackId)
 		const opened = !live
 		if (!live) {
+			// A refused track may still overlap another file's pre-roll or hang.
+			if (
+				covering.length === 0 ||
+				(track.gate !== undefined && track.gate !== "passed")
+			)
+				this.widebandAnalog.notePrivacy(
+					track,
+					false,
+					covering.length === 0 ||
+						covering.some(d => d.record.spec.record.analog),
+					final,
+				)
 			if (covering.length === 0) return
 			// Only gate-accepted emissions become observations and receive trials.
 			if (track.gate !== undefined && track.gate !== "passed") {
@@ -4083,6 +4473,7 @@ export class ScannerService extends EventEmitter {
 					{ sourceId, observationId: null, discoveryId: null },
 					`gate-${track.gate}`,
 				)
+				if (ev.kind === "track-close") this.gateNeverPassedTracks++
 				if (ev.kind === "track-close" && track.gate === "below")
 					for (const d of covering) d.record.counts.transients += 1
 				this.noteCandidate(sourceId, ev, covering)
@@ -4159,7 +4550,12 @@ export class ScannerService extends EventEmitter {
 			(track.gate === undefined || track.gate === "passed")
 		)
 			this.requestJobAnalog(live, track)
-		else if (!synthetic && !late && track.gate !== undefined)
+		else if (
+			!synthetic &&
+			!late &&
+			track.gate !== undefined &&
+			track.gate !== "passed"
+		)
 			this.refuseAnalog(live, `gate-${track.gate}`)
 		if (captureAtGate.request && !this.analogDeferred.has(live.observationId)) {
 			this.requestIqCapture(live, track)
@@ -4190,26 +4586,39 @@ export class ScannerService extends EventEmitter {
 			this.recordWideband(live, track)
 			return
 		}
-		this.widebandAnalog.closed(
-			live.observationId,
-			track,
-			endReason === "quiet" || endReason === "max-duration"
+		this.closingProof =
+			endReason === undefined
 				? null
-				: endReason === "retune" || endReason === "hop"
-					? "epoch-changed"
-					: endReason === "gap"
-						? "stream-changed"
-						: "track-ended",
-			{
-				analogFm: live.classification.class === "analog-fm",
-				nonAnalog: definitelyNotAnalogFm(live),
-				digitalClass: digitalClass(live.classification.class),
-				discoveryId: this.store.discoveryIdOf(live.observationId) ?? null,
-				// Encrypted evidence may arrive after the last update: vetoed here too.
-				encrypted: live.encrypted,
-				recordAllowed: this.widebandRecordAllowed(live),
-			},
-		)
+				: { observationId: live.observationId, endReason }
+		try {
+			const veto = this.widebandAnalog.closed(
+				live.observationId,
+				track,
+				endReason === "quiet" || endReason === "max-duration"
+					? null
+					: endReason === "retune" || endReason === "hop"
+						? "epoch-changed"
+						: endReason === "gap"
+							? "stream-changed"
+							: "track-ended",
+				{
+					analogFm: live.classification.class === "analog-fm",
+					nonAnalog: definitelyNotAnalogFm(live),
+					spectralDigital:
+						nonAnalogFmClass(live.classification.class) &&
+						!definitelyNotAnalogFm(live),
+					digitalClass: digitalClass(live.classification.class),
+					discoveryId: this.store.discoveryIdOf(live.observationId) ?? null,
+					// Encrypted evidence may arrive after the last update: vetoed here too.
+					encrypted: live.encrypted,
+					recordAllowed: this.widebandRecordAllowed(live),
+				},
+				final,
+			)
+			if (veto) this.lateVeto.set(live, veto)
+		} finally {
+			this.closingProof = null
+		}
 		if (
 			(endReason !== "quiet" && endReason !== "max-duration") ||
 			!this.finishChannelRecording(live.observationId)
@@ -4229,6 +4638,8 @@ export class ScannerService extends EventEmitter {
 		for (const jobId of live.jobIds)
 			this.drivers.get(jobId)?.onTrackClosed(track.trackId)
 		this.probes.trackClosed(track.trackId)
+		if (live.gatePassedAt === undefined && track.gate !== undefined)
+			this.gateNeverPassedTracks++
 		const closed = live
 		// DQ 1.4e: a burst capture whose track turned edge after it opened is never kept (the flag
 		// is sticky, so the closing snapshot holds it). Closing at the lowest sample index leaves
@@ -4428,13 +4839,17 @@ export class ScannerService extends EventEmitter {
 		track: TrackSnapshot,
 		endReason?: ObservationEndReason,
 		decode?: DecodeEvidence,
-	): void {
+		voiceProof?: VoiceProofIngest,
+	): IngestedResult | null {
 		const outer = this.ingestChanges
 		const changes: [string, StoreChange, readonly string[] | undefined][] = []
 		this.ingestChanges = changes
 		let reported = new Map<string, Set<string>>()
+		let result: IngestedResult | null = null
 		try {
-			reported = this.ingestTracked(live, track, endReason, decode)
+			const out = this.ingestTracked(live, track, endReason, decode, voiceProof)
+			reported = out.reported
+			result = out.result
 		} finally {
 			this.ingestChanges = outer
 			for (const [id, change, mergedIds] of changes) {
@@ -4447,6 +4862,7 @@ export class ScannerService extends EventEmitter {
 				)
 			}
 		}
+		return result
 	}
 
 	/**
@@ -4458,7 +4874,8 @@ export class ScannerService extends EventEmitter {
 		track: TrackSnapshot,
 		endReason?: ObservationEndReason,
 		decode?: DecodeEvidence,
-	): Map<string, Set<string>> {
+		voiceProof?: VoiceProofIngest,
+	): { reported: Map<string, Set<string>>; result: IngestedResult } {
 		const reported = new Map<string, Set<string>>()
 		const now = this.now()
 		const sweep = live.jobIds.some(
@@ -4466,12 +4883,20 @@ export class ScannerService extends EventEmitter {
 		)
 		const last = this.lastSummaries.get(live.sourceId)
 		// The tuning of the track's own window: epochs restart at 0 on every new stream, so match both.
-		const tuned =
+		// A voice proof carries its recording session's own tuning (the window may have moved since).
+		const window =
 			last !== undefined &&
 			last.stream === track.stream &&
 			last.epoch === track.epoch
 				? last
 				: undefined
+		const tuned =
+			voiceProof !== undefined
+				? {
+						centreHz: voiceProof.tunedCentreHz,
+						sampleRateHz: voiceProof.tunedSampleRateHz,
+					}
+				: window
 		const dcCentred =
 			tuned !== undefined &&
 			dcCentredOf(track.centreHz, track.obwHz, tuned.centreHz)
@@ -4499,19 +4924,28 @@ export class ScannerService extends EventEmitter {
 			{
 				...(decode ? { decode } : {}),
 				...(waived ? { artefactWaived: true } : {}),
+				...(voiceProof ? { voiceProof: { protect: voiceProof.protect } } : {}),
 			},
 		)
+		const result: IngestedResult = {
+			discoveryId: res.discoveryId,
+			change: res.change,
+			...(res.voiceProofRefused === undefined
+				? {}
+				: { voiceProofRefused: res.voiceProofRefused }),
+		}
 		live.lastIngestAt = now
 		if (res.change === "transient" || res.discoveryId === null) {
 			// A re-ingest that raised truncated/iqImage unlinks the observation (StoreMutation.removedObservations):
 			// drop the link so evidence, recordings and activity events no longer point at the discovery.
 			live.discoveryId = null
-			if (endReason)
+			// A refused voice proof is not another transient of its jobs: its close counted it.
+			if (endReason && voiceProof === undefined)
 				for (const id of live.jobIds) {
 					const r = this.jobs.get(id)
 					if (r) r.counts.transients += 1
 				}
-			return reported
+			return { reported, result }
 		}
 		if (live.discoveryId === null) {
 			for (const id of live.jobIds) {
@@ -4565,7 +4999,120 @@ export class ScannerService extends EventEmitter {
 			delete live.undecodedReason
 		}
 		this.dirty = true
-		return reported
+		return { reported, result }
+	}
+
+	/**
+	 * Voice proof (WidebandAnalogDeps.proveVoice): a classed, voiced recording session whose owner
+	 * observation the store never admitted asks for its discovery. The owner's discovery when it
+	 * has one, or the session's current one while the store holds it; `deleted` when the session's
+	 * current discovery is one the user deleted (proofDeletedIds) or any of its observations found
+	 * carries a user-deleted discovery's evidence. Otherwise it proves from the
+	 * owner, or from its newest joined observation live or recent (request.joinedIds) when the
+	 * owner aged out of `recent`, and refuses (a closed reason) unless that observation is live or recent with its last
+	 * snapshot of the session's stream and epoch, classed analog-fm and not definitely another class,
+	 * with no digital class and no accepted decode (rule six), not encrypted, with a covering job
+	 * that records analog (or none), on a known tuning (the session's own) off the DC pedestal, its
+	 * last snapshot not flagged spur, image or truncated, and the store not restoring. Then the
+	 * ordinary ingest (this.ingest, so events and job hits follow) with IngestOptions.voiceProof:
+	 * only the SNR and duration rules are bypassed (a band-edge track still needs its own 15 dB),
+	 * and room is never made by evicting a discovery with an open analog operation (`store-full`).
+	 * A store refusal carries the rule that refused (VoiceProofStoreRefusal); `store-refused` only
+	 * when the store names none.
+	 */
+	private proveVoice(request: VoiceProofRequest): VoiceProofAnswer {
+		if (this.store.isRestoring()) return { refused: "restoring" }
+		// A session whose discovery the user deleted never proves it back, even once the
+		// observations that carried the deletion aged out of `recent`.
+		const held = request.discoveryId
+		if (held !== undefined && held !== null && this.proofDeletedIds.has(held))
+			return { refused: "deleted" }
+		// A known discovery binds at once: the owner's, else the session's current one while the
+		// store still holds it (its observations may have aged out of `recent` since).
+		const known = this.store.discoveryIdOf(request.observationId)
+		if (known !== undefined) return { discoveryId: known, created: false }
+		if (held !== undefined && held !== null && this.store.has(held))
+			return { discoveryId: held, created: false }
+		// The owner, else the newest joined observation still live or recent (the owner aged out).
+		const found: LiveObservation[] = []
+		for (const id of [request.observationId, ...(request.joinedIds ?? [])]) {
+			const o = this.findObservation(id)
+			if (o !== undefined && o.sourceId === request.sourceId) found.push(o)
+		}
+		// A user-deleted discovery's evidence never comes back through a proof.
+		if (found.some(o => o.evidenceDeleted)) return { refused: "deleted" }
+		const first = found[0]
+		if (first === undefined) return { refused: "no-observation" }
+		const sameEpoch = (o: LiveObservation): boolean =>
+			o.lastTrack !== null &&
+			o.lastTrack.stream === request.stream &&
+			o.lastTrack.epoch === request.epoch
+		const live =
+			first.observationId === request.observationId
+				? first
+				: found.find(sameEpoch)
+		if (live === undefined || !sameEpoch(live))
+			return { refused: "epoch-changed" }
+		const joinedKnown = this.store.discoveryIdOf(live.observationId)
+		if (joinedKnown !== undefined)
+			return { discoveryId: joinedKnown, created: false }
+		const track = live.lastTrack
+		if (track === null) return { refused: "epoch-changed" }
+		const cls = live.classification.class
+		if (cls !== "analog-fm" || definitelyNotAnalogFm(live))
+			return { refused: "not-analog" }
+		if (
+			digitalClass(cls) ||
+			live.decoded ||
+			live.acceptedIdentity !== undefined
+		)
+			return { refused: "digital" }
+		if (live.encrypted) return { refused: "encrypted" }
+		if (!this.widebandRecordAllowed(live)) return { refused: "not-allowed" }
+		if (
+			!Number.isFinite(request.tunedCentreHz) ||
+			!Number.isFinite(request.tunedSampleRateHz) ||
+			!(request.tunedSampleRateHz > 0)
+		)
+			return { refused: "tuning-unknown" }
+		if (dcCentredOf(track.centreHz, track.obwHz, request.tunedCentreHz))
+			return { refused: "dc-centred" }
+		// Read defensively: a partial snapshot may carry no flags.
+		const flags = track.flags as TrackSnapshot["flags"] | undefined
+		if (
+			flags === undefined ||
+			flags.iqImage ||
+			flags.spur === true ||
+			flags.truncated
+		)
+			return { refused: "flagged" }
+		// A discovery with an open analog operation (or the survivor of its folder id) is never
+		// evicted for the proof's room: at most MAX_ACTIVE_ANALOG_OPERATIONS ids, and their owners.
+		const protect = new Set<string>()
+		for (const id of this.evidence.analogActiveDiscoveryIds()) {
+			protect.add(id)
+			const owner = this.store.aliasOwner(id)
+			if (owner !== undefined) protect.add(owner)
+		}
+		const closing =
+			this.closingProof?.observationId === live.observationId
+				? this.closingProof.endReason
+				: undefined
+		const res = this.ingest(
+			live,
+			track,
+			live.endedAt === undefined ? closing : live.endReason,
+			undefined,
+			{
+				tunedCentreHz: request.tunedCentreHz,
+				tunedSampleRateHz: request.tunedSampleRateHz,
+				protect,
+			},
+		)
+		const id = this.store.discoveryIdOf(live.observationId)
+		if (id !== undefined)
+			return { discoveryId: id, created: res?.change === "created" }
+		return { refused: res?.voiceProofRefused ?? "store-refused" }
 	}
 
 	/**
@@ -5131,9 +5678,7 @@ export class ScannerService extends EventEmitter {
 	}
 
 	private discoveryLockedOut(discoveryId: string | null): boolean {
-		return Boolean(
-			discoveryId && this.store.get(discoveryId)?.operator?.lockout,
-		)
+		return Boolean(discoveryId && this.store.isLockedOut(discoveryId))
 	}
 
 	private needsConfirm(
@@ -5158,8 +5703,10 @@ export class ScannerService extends EventEmitter {
 			track.flags.spur
 		)
 			return false
-		const d = live.discoveryId ? this.store.get(live.discoveryId) : undefined
 		if (this.discoveryLockedOut(live.discoveryId)) return false
+		const d = live.discoveryId
+			? this.store.confirmationOf(live.discoveryId)
+			: undefined
 		if (
 			jobTrialModes(
 				live.classification.class,
@@ -5209,7 +5756,8 @@ export class ScannerService extends EventEmitter {
 	/** No replay is coming, so live confirm may use today's path. */
 	private giveUpIqCapture(observationId: string): void {
 		this.iqCaptureLifecycle.delete(observationId)
-		if (!this.replaySettled.has(observationId))
+		// A late abort still releases the capture, but close ended live fallback.
+		if (this.iqTried.has(observationId) && !this.replaySettled.has(observationId))
 			this.iqRefused.add(observationId)
 	}
 
@@ -5308,6 +5856,40 @@ export class ScannerService extends EventEmitter {
 		}
 	}
 
+	// Only the recorder knows whether "unknown" includes weak or joined speech.
+	// Keep eligibility in memory, never infer it from an older recording's label.
+	private readonly unnamedParts = new Map<
+		string,
+		{ owner: string; extra: AnalogCommitExtra }
+	>()
+
+	// Only the latest replay per observation can supply the missing bounds.
+	// An evicted capture or an unavailable view cannot prove a title.
+	private readonly recordingReplays = new Map<string, RecordingReplay>()
+
+	private nameDecodedParts(o: Observation): void {
+		if (!o.decode?.length) return
+		for (const id of o.recordingIds) {
+			const part = this.unnamedParts.get(id)
+			if (part?.owner !== o.id) continue
+			const content = keptContent(
+				o,
+				part.extra,
+				this.recordingReplays.get(o.id),
+			)
+			if (content === "unknown") continue
+			this.unnamedParts.delete(id)
+			try {
+				this.emit("recording-named", id, content)
+			} catch (err) {
+				this.log.warn(
+					{ err: safeErrorFields(err) },
+					"Recording name listener failed",
+				)
+			}
+		}
+	}
+
 	/**
 	 * `recording-kept`: an analog recording committed for good (its provisional hold, if any, is
 	 * over and the file kept). A file discarded at its finish or after its hold never commits, so it
@@ -5344,6 +5926,22 @@ export class ScannerService extends EventEmitter {
 			...(txId !== undefined ? { txId } : {}),
 			...(txId !== undefined && moreTxIds.length > 0 ? { moreTxIds } : {}),
 			...(extra?.startedAt != null ? { startedAt: extra.startedAt } : {}),
+			...(extra?.signal ? { signal: extra.signal } : {}),
+			content: keptContent(
+				plan.observation,
+				extra,
+				this.recordingReplays.get(m.observationId),
+			),
+		}
+		if (
+			kept.content === "unknown" &&
+			extra?.signal &&
+			extra.content === "unknown" &&
+			!extra.possibleSpeech
+		) {
+			this.unnamedParts.set(m.alias, { owner: m.observationId, extra })
+			if (this.unnamedParts.size > 1024)
+				this.unnamedParts.delete(this.unnamedParts.keys().next().value!)
 		}
 		try {
 			this.emit("recording-kept", kept)
@@ -5384,10 +5982,7 @@ export class ScannerService extends EventEmitter {
 			.map(id => this.jobs.get(id))
 			.find(j => j?.spec.capture.enabled)
 		if (!job) return
-		const discovery = live.discoveryId
-			? this.store.get(live.discoveryId)
-			: undefined
-		if (discovery?.operator?.lockout) return
+		if (this.discoveryLockedOut(live.discoveryId)) return
 		// DQ 1.4e: no capture for an edge track or one reaching past the usable 0.8 span.
 		if (track.flags.edge || !this.trackInUsableSpan(live.sourceId, track))
 			return
@@ -5517,6 +6112,7 @@ export class ScannerService extends EventEmitter {
 					req.replay.captureId,
 					found,
 					req.observationId,
+					ev,
 				),
 				transport: "replay",
 			}
@@ -5555,6 +6151,7 @@ export class ScannerService extends EventEmitter {
 	private placeAmbient(
 		e: {
 			sourceId: string
+			epoch: number
 			hz: number
 			at: number
 			protocol: DecodeEvidence["protocol"] | null
@@ -5574,11 +6171,14 @@ export class ScannerService extends EventEmitter {
 			this.log.debug({ reason: "ambiguous" }, message)
 		}
 		const now = this.now()
+		// Closed tracks stay indexed across retunes. Exclude old epochs before
+		// resolving ambiguity, both for confirmation and for the emitted evidence.
 		const observations = this.ambientObservations.window(
 			e.sourceId,
 			e.passband?.centreHz ?? e.hz,
 			e.passband?.halfHz ?? ambientReachHz(e.protocol, 0),
 			!e.passband && e.protocol !== "adsb",
+			e.epoch,
 		)
 		if (e.passband) {
 			const picked = pickChannelObservation(
@@ -5658,6 +6258,7 @@ export class ScannerService extends EventEmitter {
 		const placed = this.placeAmbient(
 			{
 				sourceId: ctx.sourceId,
+				epoch: ctx.epoch,
 				hz: ctx.hz,
 				at: ctx.at,
 				protocol: ctx.protocol ?? null,
@@ -5720,9 +6321,16 @@ export class ScannerService extends EventEmitter {
 	private anchorChannelDecode(
 		e: AmbientEvidenceEvent,
 		trust: TuningTrust | undefined,
+		ambiguousTargetId?: string,
 	): string | null {
 		if (!e.ev.identity || !e.ev.crcClean) return null
-		const anchored = this.store.anchorDecode(e.sourceId, e.hz, e.ev, trust)
+		const anchored = this.store.anchorDecode(
+			e.sourceId,
+			e.hz,
+			e.ev,
+			trust,
+			ambiguousTargetId,
+		)
 		if (!anchored.discoveryId) {
 			if (this.firstRefusal(`channel\u0000${e.decoderId}`)) {
 				this.log.warn(
@@ -5808,6 +6416,7 @@ export class ScannerService extends EventEmitter {
 			// Identify receives the confirmation without applying identity to a spectrum discovery.
 			for (const live of this.placeAmbient({
 				sourceId: e.sourceId,
+				epoch: e.ev.epoch,
 				hz: e.hz,
 				at: e.ev.at,
 				protocol: e.ev.protocol,
@@ -5835,6 +6444,7 @@ export class ScannerService extends EventEmitter {
 		}
 		const candidates = this.placeAmbient({
 			sourceId: e.sourceId,
+			epoch: e.ev.epoch,
 			hz: e.hz,
 			at: e.ev.at,
 			protocol: e.ev.protocol,
@@ -5864,8 +6474,19 @@ export class ScannerService extends EventEmitter {
 				channelHz !== undefined &&
 				this.store.channelAnchorNear(e.sourceId, channelHz) !== undefined
 		}
-		if (candidates.length === 0 && channelAnchored) {
-			this.anchorChannelDecode(e, channelTrust)
+		if (channelAnchored && candidates.length !== 1) {
+			// Several point matches share a discovery but cannot identify a transmission.
+			// Never attach one block to both observations or bypass a placement cap.
+			const identity = e.ev.identity
+			if (
+				identity &&
+				!candidates.some(o => o.evidenceDeleted || this.capFor(o, identity))
+			)
+				this.anchorChannelDecode(
+					e,
+					channelTrust,
+					candidates[0]?.discoveryId ?? undefined,
+				)
 			return
 		}
 		let placedOnDiscovery = false
@@ -5925,7 +6546,13 @@ export class ScannerService extends EventEmitter {
 		if (live.evidenceDeleted) return false
 		if (ev.metadata.talkgroups?.[0]) live.talkgroup = ev.metadata.talkgroups[0]
 		if (ev.metadata.sources?.[0]) live.source = ev.metadata.sources[0]
-		if (ev.encrypted) live.encrypted = true
+		if (ev.encrypted) {
+			live.encrypted = true
+			const veto = this.lateVeto.get(live)
+			if (veto) veto()
+			else if (live.endedAt === undefined && live.lastTrack)
+				this.widebandAnalog.notePrivacy(live.lastTrack, true, true)
+		}
 		// An accepted identity decode places a track whose gate has not passed
 		// (a short AIS, VDL2 or LoRa burst never passes the burst gate).
 		if (!live.discoveryId && live.lastTrack)
@@ -6181,10 +6808,6 @@ export class ScannerService extends EventEmitter {
 			this.openMode(req, book, rows)
 			this.store.recordTrials(req.observationId, rows)
 		}
-		// `confirming` is emitted after the decoder process exists. `following`
-		// is only reached from there. `starting` is before launch.
-		if (state === "confirming" || state === "following")
-			this.markDecoderStarted(probeId)
 		if (state === "stopped") {
 			const book = this.probeOutcomes.get(probeId)
 			this.probeOutcomes.delete(probeId)
@@ -6194,7 +6817,10 @@ export class ScannerService extends EventEmitter {
 					terminal.reason === "decoder-unavailable"
 				// A missing program is not a decode failure and not a known-protocol miss.
 				this.finishMode(req, book, unavailable ? "unavailable" : "stop")
-				if (!unavailable) {
+				if (
+					!unavailable &&
+					(req.replay || book.modes.some(mode => mode.inputReady))
+				) {
 					const reason = undecodedForProbe(book, this.now())
 					const live = reason
 						? this.findObservation(req.observationId)
@@ -6212,10 +6838,9 @@ export class ScannerService extends EventEmitter {
 		if (trial && !trial.closed) trial.replayEnded = true
 	}
 
-	/** The open mode's decoder process exists (`confirming` or `following`). */
-	private markDecoderStarted(probeId: string): void {
+	private readonly onLiveInputReady = (probeId: string): void => {
 		const trial = this.probeOutcomes.get(probeId)?.modes.at(-1)
-		if (trial !== undefined && !trial.closed) trial.decoderStarted = true
+		if (trial !== undefined && !trial.closed) trial.inputReady = true
 	}
 
 	/** One trial for the mode that is starting. `running` is replaced when it ends. */
@@ -6237,7 +6862,7 @@ export class ScannerService extends EventEmitter {
 			confirmed: false,
 			identity: false,
 			replayEnded: false,
-			decoderStarted: false,
+			inputReady: false,
 			closed: false,
 		}
 		book.modes.push(trial)
@@ -7279,6 +7904,7 @@ export class ScannerService extends EventEmitter {
 				result.captureId,
 				live,
 				result.observationId,
+				ev,
 			)
 			if (live) {
 				if (live.epoch === result.epoch) {
@@ -7543,10 +8169,12 @@ export class ScannerService extends EventEmitter {
 		captureId: string,
 		live: LiveObservation | undefined,
 		observationId: string | null,
+		decode?: DecodeEvidence,
 	): number {
 		let at = this.now()
+		let view: IqCaptureView | null | undefined
 		try {
-			const view = this.deps.iqCapture?.view(captureId)
+			view = this.deps.iqCapture?.view(captureId)
 			if (view && Number.isFinite(view.capturedAtMs)) at = view.capturedAtMs
 		} catch {
 			// keep the processing time
@@ -7557,6 +8185,28 @@ export class ScannerService extends EventEmitter {
 			at = Math.max(at, span.startedAt)
 			// The store refuses at >= endedAt (retune/hop end, strict): the last ms inside is endedAt - 1.
 			if (span.endedAt !== undefined) at = Math.min(at, span.endedAt - 1)
+		}
+		if (decode && observationId) {
+			this.recordingReplays.delete(observationId)
+			if (
+				view?.sampleRange &&
+				view.observationId === observationId &&
+				view.epoch === decode.epoch &&
+				view.gapSamples === 0 &&
+				decode.crcClean &&
+				identityFitsProtocol(decode.protocol, decode.identity)
+			) {
+				this.recordingReplays.set(observationId, {
+					...view.sampleRange,
+					at,
+					protocol: decode.protocol,
+					sourceId: view.sourceId,
+				})
+				if (this.recordingReplays.size > REPLAY_SPANS_MAX)
+					this.recordingReplays.delete(
+						this.recordingReplays.keys().next().value!,
+					)
+			}
 		}
 		return at
 	}
@@ -7582,13 +8232,19 @@ export class ScannerService extends EventEmitter {
 	 * unchanged). The manager's current config wins, so decoders created after start resolve; the
 	 * startup configs remain the fallback for managers without that view.
 	 */
-	private ambientTarget(decoderId: string): AmbientTarget | null {
+	private ambientTarget(
+		decoderId: string,
+		placementSource?: string,
+	): AmbientTarget | null {
 		const cfg =
 			this.liveDecoderConfig(decoderId) ??
 			this.deps.decoderConfigs.find(c => c.id === decoderId)
 		if (!cfg) return null
 		return resolveAmbientTargets(cfg, {
-			defaultSourceId: () => this.deps.routing.getDefaultSourceId(),
+			// An explicit source still wins. The planner can put an unpinned decoder
+			// on a receiver other than the routing default.
+			defaultSourceId: () =>
+				placementSource ?? this.deps.routing.getDefaultSourceId(),
 			caps: sourceId => this.deps.sources.getCaps(sourceId),
 			inputKind: id => this.deps.decoders.getDecoder(id)?.caps.input,
 		})
@@ -7605,28 +8261,34 @@ export class ScannerService extends EventEmitter {
 
 	// === arbiter and source events ===
 
+	/** A waiter can still hold its decoder key between leases. Queue behind any pending lease loss. */
+	private readonly onOperatorTakeover = (sourceId: string): void => {
+		this.holdBootResumes(sourceId)
+		this.releaseWaiters(sourceId)
+	}
+
+	private releaseWaiters(sourceId: string): void {
+		for (const d of this.driversOn(sourceId)) {
+			if (!this.displaced.has(d.record) || isTerminal(d.record.state)) continue
+			d.dispatch({ type: "preemptor-lost" }).catch((err: unknown) =>
+				this.log.debug(
+					{ err, jobId: d.record.id },
+					"preemptor-lost could not be applied",
+				),
+			)
+		}
+	}
+
 	private readonly onLeaseLost = (
 		lease: Lease,
 		reason: LeaseLostReason,
 	): void => {
-		// S1-B final review, finding 3: the operator or a relay owns the tuner now; jobs waiting for the
-		// preemptor's lease free the configured decoders until the lease comes back.
-		if (reason !== "preempted-job") {
-			for (const d of this.driversOn(lease.sourceId)) {
-				if (
-					d.record.id === lease.jobId ||
-					d.record.state !== "paused" ||
-					d.record.reason !== "preempted-job"
-				)
-					continue
-				d.dispatch({ type: "preemptor-lost" }).catch((err: unknown) =>
-					this.log.debug(
-						{ err, jobId: d.record.id },
-						"preemptor-lost could not be applied",
-					),
-				)
-			}
-		}
+		const driver = this.drivers.get(lease.jobId)
+		if (driver && reason === "preempted-job")
+			this.displaced.set(
+				driver.record,
+				this.arbiter.operatorGeneration(lease.sourceId),
+			)
 		// SF1 req 4.3: the arbiter recorded the new holder before this event; jobs that stay preempted
 		// show their new preemptor now rather than on the next tick.
 		for (const d of this.driversOn(lease.sourceId))
@@ -7636,10 +8298,7 @@ export class ScannerService extends EventEmitter {
 				d.record.reason === "preempted-job"
 			)
 				this.emitResumeChange(d.record)
-		const driver = this.drivers.get(lease.jobId)
 		if (!driver) return
-		// An operator or relay write is not handed to a waiting job at once (operator-idle tick).
-		if (reason !== "preempted-job") this.operatorLost.add(lease.jobId)
 		// The event is chosen inside the job's dispatch chain, from its state then (R1).
 		driver
 			.leaseLost(lease, reason)
@@ -7653,7 +8312,6 @@ export class ScannerService extends EventEmitter {
 				)
 			})
 			.finally(() => {
-				this.operatorLost.delete(lease.jobId)
 				this.updateMasks(lease.sourceId)
 			})
 	}
@@ -7722,6 +8380,7 @@ export class ScannerService extends EventEmitter {
 		for (const d of this.driversOn(sourceId)) {
 			const { record } = d
 			if (isTerminal(record.state)) continue
+			if (!plain) this.retryRefusedPlan(d, "reconnect")
 			const hold = plain && record.spec.mode === "sweep"
 			const event: JobEvent = hold
 				? { type: "source-up", plain: true }
@@ -7950,12 +8609,133 @@ export class ScannerService extends EventEmitter {
 
 	// === job plumbing ===
 
+	/** A plan skipped at the last hand-back fits again. */
+	private reconsiderWaiter(record: JobRecord): void {
+		const { sourceId } = record.spec
+		if (
+			record.reason === "preempted-job" &&
+			this.canHandBack(record) &&
+			!this.arbiter.holder(sourceId)
+		)
+			this.queueArbitration(sourceId)
+	}
+
+	private replanSweep(record: JobRecord, rate?: number): HopPlan {
+		const ctx = this.previewContext()
+		if (rate !== undefined) {
+			const source = ctx.sources.find(s => s.id === record.spec.sourceId)
+			if (source) source.sampleRateHz = rate
+		}
+		const next = planJob(record.spec, ctx)
+		if (!next.plan.hops.length)
+			throw new ScannerApiError(
+				"No sweep fits the current sample rate",
+				"SCANNER_PLAN_INVALID",
+				400,
+			)
+		setLockouts(record, next.lockoutExclusions)
+		setDecodedElsewhere(record, next.decodedElsewhere)
+		setBandPlanSkips(record, next.bandPlanSkips)
+		return next.plan
+	}
+
+	private sweepRate({
+		sourceId,
+		tuner,
+	}: NormalisedJobSpec): number | undefined {
+		return (
+			tuner.sampleRateHz ??
+			this.deps.tuner.getState(sourceId)?.sampleRate ??
+			this.deps.sources.getCaps(sourceId)?.sampleRate
+		)
+	}
+
+	private noteRefusedPlan(plan: HopPlan, rate: number): void {
+		const { dcGuardHz, ppmMargin } = this.settings().detection
+		const at = performance.now()
+		this.refusedPlans.set(plan, { rate, dcGuardHz, ppmMargin, at })
+	}
+
+	/**
+	 * Passive measurements can move a lockout without an edit. Check the plan in
+	 * memory before letting the waiter compete for a lease. A new plan replaces
+	 * the key of the refusal, even when a previous edit emptied the hops.
+	 */
+	private retryRefusedPlan(
+		driver: JobDriver,
+		trigger: "tick" | "reconnect" | "hand-back",
+	): void {
+		const { record } = driver
+		const failed = this.refusedPlans.get(record.plan)
+		if (!failed || !isPreempted(record)) return
+		if (trigger === "tick" && this.arbiter.holder(record.spec.sourceId)) return
+		const rate = this.sweepRate(record.spec)
+		if (!rate) return
+		const { dcGuardHz, ppmMargin } = this.settings().detection
+		if (
+			trigger !== "reconnect" &&
+			failed.rate === rate &&
+			failed.dcGuardHz === dcGuardHz &&
+			failed.ppmMargin === ppmMargin &&
+			performance.now() - failed.at < REFUSED_PLAN_RETRY_MS
+		)
+			return
+
+		let plan: HopPlan
+		try {
+			plan = this.replanSweep(record, rate)
+		} catch (err) {
+			this.noteRefusedPlan(record.plan, rate)
+			if (!refusedSweep(err))
+				this.log.warn({ err, jobId: record.id }, "Sweep replan failed")
+			return
+		}
+		record.issues = record.issues.filter(i => i.code !== "plan-empty")
+		driver.replan(record.spec, plan)
+		if (trigger !== "hand-back") this.reconsiderWaiter(record)
+		this.emitJob(record)
+	}
+
 	private createDriver(record: JobRecord): JobDriver {
 		return new JobRunner({
 			record,
+			planAtHeldRate: half => {
+				// A lockout edit during acquisition can invalidate even a pinned plan.
+				if (!record.plan.hops.length) return this.replanSweep(record)
+				if (record.spec.tuner.sampleRateHz !== null) return
+				const fs = this.sweepRate(record.spec)
+				if (!fs || (fs * USABLE_FRACTION) / 2 === half) return
+				try {
+					return this.replanSweep(record, fs)
+				} catch (err) {
+					if (refusedSweep(err)) this.noteRefusedPlan(record.plan, fs)
+					throw err
+				}
+			},
 			leaseAnalogSession: sourceId =>
 				this.deps.analogTrial?.leaseSession?.(sourceId),
 			autoResumeReady: () => this.autoResumeReady(record),
+			operatorGuard: () => this.operatorGuard(record.spec.sourceId),
+			canHandBack: () => this.canHandBack(record),
+			acquired: () => {
+				this.displaced.delete(record)
+				this.releaseWaiters(record.spec.sourceId)
+			},
+			handBack: holding => {
+				const { sourceId } = record.spec
+				if (
+					!this.started ||
+					!this.driversOn(sourceId).some(
+						d =>
+							d.record !== record &&
+							this.canHandBack(d.record) &&
+							!isTerminal(d.record.state),
+					)
+				)
+					return false
+				void this.arbitrate(sourceId, holding ? record.id : undefined)
+				return true
+			},
 			bootResumePending: () =>
 				this.pendingBootResumes(record.spec.sourceId).includes(record.id),
 			knownProtocols: this.knownProtocols,
@@ -7977,21 +8757,17 @@ export class ScannerService extends EventEmitter {
 			discoveryCounts: jobId => this.store.countsByJob(jobId),
 			awaitRestoredCaps: (sourceId, snapshot, restored) =>
 				this.awaitRestoredCaps(sourceId, snapshot, restored),
-			persist: () => void this.persistJobs(),
+			// Batch only driver requests. onPersistLease still writes and waits immediately.
+			persist: () => {
+				if (this.bootJobSave) this.bootJobSave.requested = true
+				else void this.persistJobs()
+			},
 			changed: kind => {
 				if (kind !== "state") {
 					this.emitProgressFor(record)
 					return
 				}
 				this.emitJob(record)
-				// P16: a sweep that ended (stop condition, tuner error, source removed, cancel) frees the
-				// lease; a waiting preempted job gets it. Not after an operator or relay write.
-				if (
-					record.spec.mode === "sweep" &&
-					isTerminal(record.state) &&
-					!this.operatorLost.has(record.id)
-				)
-					this.queueArbitration(record.spec.sourceId)
 			},
 			logger: this.deps.logger,
 			now: this.now,
@@ -8364,6 +9140,8 @@ export class ScannerService extends EventEmitter {
 			this.jobs.delete(j.id)
 			this.hits.delete(j.id)
 			this.drivers.delete(j.id)
+			this.identifyDrivers.delete(j.id)
+			this.resumeViews.delete(j.id)
 		}
 	}
 
@@ -8377,8 +9155,14 @@ export class ScannerService extends EventEmitter {
 			this.requireDriver(id)
 			return this.toDto(record)
 		}
-		await this.requireDriver(id).dispatch(e)
-		await this.arbitrate(record.spec.sourceId)
+		if (e.type === "resume" && record.spec.mode === "sweep")
+			e.current = this.operatorGuard(record.spec.sourceId)
+		try {
+			await this.requireDriver(id).dispatch(e)
+		} finally {
+			// A release scheduled its own round. Join only after the driver has settled.
+			await this.arbitrations.get(record.spec.sourceId)
+		}
 		this.updateMasks(record.spec.sourceId)
 		return this.toDto(record)
 	}
@@ -8392,13 +9176,16 @@ export class ScannerService extends EventEmitter {
 	}
 
 	/** Runs arbitrateLeases on the source's serialised chain; never rejects. */
-	private arbitrate(
-		sourceId: string,
-		eligible?: (r: JobRecord) => boolean,
-	): Promise<void> {
-		return this.onArbitrationChain(sourceId, () =>
-			this.arbitrateLeases(sourceId, eligible),
-		).catch((err: unknown) => this.arbitrationFailed(sourceId, err))
+	private arbitrate(sourceId: string, outgoing?: string): Promise<void> {
+		return this.onArbitrationChain(sourceId, async () => {
+			try {
+				await this.arbitrateLeases(sourceId)
+			} finally {
+				if (!this.arbiter.holder(sourceId)) this.releaseWaiters(sourceId)
+				if (outgoing && this.arbiter.holder(sourceId)?.jobId !== outgoing)
+					await this.deps.decoders.releaseSource(sourceId, outgoing)
+			}
+		}).catch((err: unknown) => this.arbitrationFailed(sourceId, err))
 	}
 
 	/** Runs `fn` on the source's serialised arbitration chain; its result or error goes to the caller only. */
@@ -8448,6 +9235,7 @@ export class ScannerService extends EventEmitter {
 		takeover: boolean,
 	): Promise<ScanJob> {
 		const { sourceId } = record.spec
+		const current = this.operatorGuard(sourceId)
 		await this.onArbitrationChain(sourceId, async () => {
 			await Promise.all(this.driversOn(sourceId).map(d => d.idle()))
 			if (isPreempted(record)) {
@@ -8460,18 +9248,10 @@ export class ScannerService extends EventEmitter {
 						{ reason: "held", holderJobId: holder.jobId },
 					)
 				const best = chooseLeaseHolder(
-					[...this.jobs.values()]
-						.filter(
-							j =>
-								j.spec.sourceId === sourceId &&
-								j.spec.mode === "sweep" &&
-								isPreempted(j),
-						)
-						.map(j => ({
-							jobId: j.id,
-							priority: j.spec.priority,
-							createdAt: j.createdAt,
-						})),
+					this.candidates(
+						sourceId,
+						j => j === record || !this.refusedPlans.has(j.plan),
+					),
 				)
 				if (best !== record.id)
 					throw new ScannerApiError(
@@ -8481,16 +9261,50 @@ export class ScannerService extends EventEmitter {
 						{ reason: "held", waiter: best },
 					)
 			}
-			await this.requireDriver(record.id).dispatch({ type: "resume", takeover })
+			await this.requireDriver(record.id).dispatch({
+				type: "resume",
+				takeover,
+				current,
+			})
 		})
 		this.updateMasks(sourceId)
 		return this.toDto(record)
 	}
 
+	private operatorGuard(sourceId: string): () => boolean {
+		const generation = this.arbiter.operatorGeneration(sourceId)
+		return () =>
+			this.started && generation === this.arbiter.operatorGeneration(sourceId)
+	}
+
+	private candidates(sourceId: string, eligible?: (r: JobRecord) => boolean) {
+		return [...this.jobs.values()]
+			.filter(
+				j =>
+					j.spec.sourceId === sourceId &&
+					j.spec.mode === "sweep" &&
+					isPreempted(j) &&
+					j.plan.hops.length > 0 &&
+					(eligible?.(j) ?? true),
+			)
+			.map(j => ({
+				jobId: j.id,
+				priority: j.spec.priority,
+				createdAt: j.createdAt,
+			}))
+	}
+
+	private canHandBack(
+		record: JobRecord,
+		generation = this.arbiter.operatorGeneration(record.spec.sourceId),
+	): boolean {
+		return this.displaced.get(record) === generation
+	}
+
 	/**
 	 * P16: hand a free lease to the best runnable job that lost it to another job. Waits for the
 	 * source's jobs to apply what is already queued (a preempted-job dispatch may still be pending).
-	 * `eligible` narrows the candidates (operator-idle tick).
+	 * The idle tick supplies its own filter. Immediate hand-back requires an uninterrupted wait.
 	 */
 	private async arbitrateLeases(
 		sourceId: string,
@@ -8505,50 +9319,72 @@ export class ScannerService extends EventEmitter {
 			if (!eligible) this.handBackOwed.add(sourceId)
 			return
 		}
-		const waiting = [...this.jobs.values()].filter(
-			j =>
-				j.spec.sourceId === sourceId &&
-				j.spec.mode === "sweep" &&
-				j.state === "paused" &&
-				j.reason === "preempted-job" &&
-				(eligible?.(j) ?? true),
-		)
-		const best = chooseLeaseHolder(
-			waiting.map(j => ({
-				jobId: j.id,
-				priority: j.spec.priority,
-				createdAt: j.createdAt,
-			})),
-		)
-		if (!best) return
-		const record = this.jobs.get(best)!
-		await this.requireDriver(best)
-			.dispatch({
-				type: "preemptor-idle",
-				impactGrew: impactGrew(
-					this.arbiter.impact(sourceId, record.spec, record.id),
-					record.consentedImpact,
-				),
-			})
-			.catch((err: unknown) => {
-				if (
-					!(err instanceof ScannerApiError) ||
-					err.code !== "SCANNER_SOURCE_DOWN"
-				) {
+		const current = this.operatorGuard(sourceId)
+		// A retry may have come due while the outgoing sweep held the tuner.
+		if (!eligible)
+			for (const d of this.driversOn(sourceId))
+				this.retryRefusedPlan(d, "hand-back")
+		const ready = (j: JobRecord) =>
+			j.state === "paused" &&
+			j.reason === "preempted-job" &&
+			j.plan.hops.length > 0 &&
+			!this.refusedPlans.has(j.plan) &&
+			(eligible ? eligible(j) : this.canHandBack(j))
+		// Freeze membership, not eligibility. A changed plan or failed decoder hold
+		// gets one more attempt, except on the idle tick, which comes back by itself.
+		// Neither can restart the round.
+		let waiting = this.candidates(sourceId, ready)
+		while (current() && !this.arbiter.holder(sourceId)) {
+			const best = chooseLeaseHolder(waiting)
+			if (!best) break
+			waiting = waiting.filter(c => c.jobId !== best)
+			const record = this.jobs.get(best)
+			if (!record) continue
+			for (
+				let attempt = 0;
+				attempt < (eligible ? 1 : 2) && current() && ready(record);
+				attempt++
+			) {
+				const plan = record.plan
+				try {
+					await this.requireDriver(best).dispatch({
+						type: "preemptor-idle",
+						current: () =>
+							current() && !this.arbiter.holder(sourceId) && ready(record),
+						impactGrew: impactGrew(
+							this.arbiter.impact(sourceId, record.spec, record.id),
+							record.consentedImpact,
+						),
+					})
+					break
+				} catch (err) {
+					if (
+						err instanceof ScannerApiError &&
+						err.code === "SCANNER_SOURCE_DOWN"
+					) {
+						// Payload can return between refusal and this catch.
+						if (!eligible) {
+							if (this.arbiter.isConnected(sourceId))
+								this.queueArbitration(sourceId)
+							else this.handBackOwed.add(sourceId)
+						}
+						return
+					}
 					this.leaseRefusals.set(
 						sourceId,
 						leaseRefusal("hand-back", err, Date.now()),
 					)
 					this.log.warn({ err, jobId: best }, "Lease hand-back refused")
-					return
+					const holdFailed =
+						err instanceof WaveKitError && err.code === "SCANNER_HOLD_FAILED"
+					if (
+						this.arbiter.holder(sourceId) ||
+						(!holdFailed && plan === record.plan)
+					)
+						break
 				}
-				// The data stopped after the check above. A narrowed run comes back on the next tick. Data can
-				// return before this refusal lands, and that source-up owed nothing. Each pass needs the source
-				// connected and each refusal needs it disconnected, so this repeats at most once per dropout.
-				if (eligible) return
-				if (this.arbiter.isConnected(sourceId)) this.queueArbitration(sourceId)
-				else this.handBackOwed.add(sourceId)
-			})
+			}
+		}
 		this.updateMasks(sourceId)
 	}
 
@@ -8572,7 +9408,11 @@ export class ScannerService extends EventEmitter {
 			if (this.arbiter.holder(sourceId)) continue
 			const idleSince = this.arbiter.operatorIdleSince(sourceId)
 			if (idleSince === null) continue
+			const current = this.operatorGuard(sourceId)
 			const ready = (r: JobRecord): boolean =>
+				current() &&
+				r.plan.hops.length > 0 &&
+				!this.refusedPlans.has(r.plan) &&
 				r.spec.resume.autoAfterIdleMs !== null &&
 				now - idleSince >= r.spec.resume.autoAfterIdleMs
 			const any = [...this.jobs.values()].some(
@@ -8586,25 +9426,32 @@ export class ScannerService extends EventEmitter {
 		}
 	}
 
-	private async restoreJob(pj: PersistedJob): Promise<void> {
+	/** Register every saved job, returning only drivers that need a boot transition. */
+	private restoreJob(pj: PersistedJob): JobDriver | undefined {
 		if (pj.id.startsWith("passive-")) return
 		let plan: HopPlan
 		let lockoutExclusions: LockoutExclusion[] | undefined
 		let decodedElsewhere: DecodedElsewhereRange[] | undefined
 		let bandPlanSkips: BandPlanSkipRange[] | undefined
 		let failed = false
+		const issues: PlanIssue[] = []
 		try {
 			;({ plan, lockoutExclusions, decodedElsewhere, bandPlanSkips } = planJob(
 				pj.spec,
 				this.previewContext(),
 			))
 		} catch (err) {
-			this.log.warn(
-				{ err, jobId: pj.id },
-				"Persisted job no longer plans; marking failed",
-			)
+			const issue = oversizedSweep(err)
+			if (issue) {
+				if (!isTerminal(pj.state)) issues.push(issue)
+			} else {
+				this.log.warn(
+					{ err, jobId: pj.id },
+					"Persisted job no longer plans; marking failed",
+				)
+				failed = true
+			}
 			plan = { hops: [], usableHalfSpanHz: 0, dcGuardHz: 0, ppmMarginHz: 0 }
-			failed = true
 		}
 		const record: JobRecord = {
 			id: pj.id,
@@ -8613,7 +9460,7 @@ export class ScannerService extends EventEmitter {
 			rawSpec: pj.rawSpec,
 			spec: pj.spec,
 			plan,
-			issues: [],
+			issues,
 			impact: null,
 			consentedImpact: null,
 			...(failed
@@ -8627,6 +9474,10 @@ export class ScannerService extends EventEmitter {
 			...(lockoutExclusions && !failed ? { lockoutExclusions } : {}),
 			...(decodedElsewhere && !failed ? { decodedElsewhere } : {}),
 			...(bandPlanSkips && !failed ? { bandPlanSkips } : {}),
+		}
+		if (issues.length) {
+			record.state = "paused"
+			record.reason = "resume-blocked"
 		}
 		const driver = this.createDriver(record)
 		this.jobs.set(record.id, record)
@@ -8642,10 +9493,15 @@ export class ScannerService extends EventEmitter {
 				record.reason === "resume-blocked")
 		)
 			return
+		return driver
+	}
+
+	private async bootJob(driver: JobDriver): Promise<void> {
+		const { record } = driver
 		await driver
 			.dispatch({ type: "boot" })
 			.catch((err: unknown) =>
-				this.log.warn({ err, jobId: pj.id }, "Boot transition failed"),
+				this.log.warn({ err, jobId: record.id }, "Boot transition failed"),
 			)
 		if (record.spec.resume.onBoot && this.settings().enabled) {
 			const list = this.bootResume.get(record.spec.sourceId) ?? []
@@ -8762,20 +9618,24 @@ export class ScannerService extends EventEmitter {
 		}
 	}
 
-	private recomputeSettings(): void {
+	private applyOverrides(overrides: RuntimeSettingsOverrides): void {
+		this.overrides = overrides
 		this.effective = mergeScannerSettings({
 			config: this.deps.settings,
 			sources: this.deps.sourceConfigs,
 			overrides: this.overrides,
 		})
 		this.invalidateChannelAdmission()
-		// Runtime storage/detection settings reach the stores (§ 12.1 PATCH settings).
+		// Runtime storage settings reach the stores (§ 12.1 PATCH settings).
 		const s = this.effective.settings
-		this.store.setLimits({
-			maxDiscoveries: s.storage.maxDiscoveries,
-			minSurfaceBlocks: s.detection.minSurfaceBlocks,
-		})
-		this.evidence.setCaps(storageCaps(s))
+		const evictionPaused = this.persistence.retentionPaused
+		const { maxDiscoveries } = s.storage
+		this.store.setLimits({ maxDiscoveries, evictionPaused })
+		const caps = storageCaps(s)
+		// Keep the free-space check, orphan cleanup and fixed operation count.
+		if (evictionPaused)
+			caps.maxAgeDays = caps.maxEvidenceMb = caps.maxRecordingsMb = Infinity
+		this.evidence.setCaps(caps)
 	}
 
 	private previewContext(): PreviewContext {
@@ -8801,7 +9661,8 @@ export class ScannerService extends EventEmitter {
 			usableFraction: USABLE_FRACTION,
 			settings: this.settings(),
 			measured: {
-				...this.measured,
+				settleMs: { local: null, network: null },
+				probeStartMs: null,
 				markerSupported: Object.fromEntries(
 					this.spectrum
 						.sourceIds()
@@ -8922,7 +9783,10 @@ export class ScannerService extends EventEmitter {
 	}
 
 	private readonly resumeActivities = new Map<string, ResumeActivity>()
-	private readonly resumeViews = new Map<string, string>()
+	private readonly resumeViews = new Map<
+		string,
+		ResumeStatus & Pick<ScanJob, "preemptedBy">
+	>()
 	private operatorActivityOff: (() => void) | undefined
 
 	private resumeStatus(record: JobRecord, prospective = false): ResumeStatus {
@@ -8942,19 +9806,13 @@ export class ScannerService extends EventEmitter {
 			operator.sourceId !== sourceId
 		)
 			operator = { audio: false, recording: false }
-		const identify = [...this.drivers.values()].some(
-			driver =>
-				driver instanceof IdentifyRunner &&
-				driver.record.spec.sourceId === sourceId &&
-				driver
-					.view()
-					.targets.some(target =>
-						target.trials.some(
-							trial =>
-								trial.outcome === "running" || trial.outcome === "pending",
-						),
-					),
-		)
+		let identify = false
+		for (const driver of this.identifyDrivers.values()) {
+			if (driver.record.spec.sourceId === sourceId && driver.hasActiveTrials()) {
+				identify = true
+				break
+			}
+		}
 		let activity = this.resumeActivities.get(sourceId)
 		if (!activity) {
 			activity = new ResumeActivity()
@@ -8977,6 +9835,7 @@ export class ScannerService extends EventEmitter {
 	}
 
 	private autoResumeReady(record: JobRecord): boolean {
+		if (this.refusedPlans.has(record.plan)) return false
 		// External control remains an arbiter refusal, rather than a new activity hold.
 		if (this.arbiter.operatorIdleSince(record.spec.sourceId) === null)
 			return true
@@ -9067,22 +9926,15 @@ export class ScannerService extends EventEmitter {
 		)
 	}
 
-	/** The parts of a job view that change without a job event of their own (resume hold, preemptor). */
-	private derivedView(
-		dto: Pick<ScanJob, "resumeAt" | "resumeHeldBy" | "preemptedBy">,
-	): string {
-		return JSON.stringify({
-			resumeAt: dto.resumeAt,
-			resumeHeldBy: dto.resumeHeldBy,
-			preemptedBy: dto.preemptedBy ?? null,
-		})
-	}
-
 	/** A deleted (or replaced) job emits nothing more (S1-B final review, finding 4). */
 	private emitJob(record: JobRecord): void {
 		if (this.jobs.get(record.id) !== record) return
 		const dto = this.toDto(record)
-		this.resumeViews.set(record.id, this.derivedView(dto))
+		this.resumeViews.set(record.id, {
+			resumeAt: dto.resumeAt,
+			resumeHeldBy: dto.resumeHeldBy,
+			...(dto.preemptedBy ? { preemptedBy: { ...dto.preemptedBy } } : {}),
+		})
 		this.emit("job", dto)
 	}
 
@@ -9167,7 +10019,7 @@ export class ScannerService extends EventEmitter {
 			overload: this.lastSummaries.get(cfg.id)?.overload ?? false,
 			settleMode: engine?.currentEpoch().settleMode ?? null,
 			settleMs: s.sweep.settleMs[link],
-			settleMeasured: this.measured.settleMs[link] !== null,
+			settleMeasured: false,
 			markerSupported: engine?.markerSupported ?? null,
 			stuckTestMode: stats?.stuckTestMode ?? false,
 			staleAfterSettle: stats?.staleAfterSettle ?? 0,
@@ -9225,6 +10077,7 @@ export class ScannerService extends EventEmitter {
 
 	private readonly onStoreMutation = (
 		entry: Parameters<ScannerPersistence["append"]>[0],
+		receipt?: EditReceipt,
 	): void => {
 		this.dirty = true
 		if (!this.stateLoaded || this.ownershipLost()) return
@@ -9234,6 +10087,7 @@ export class ScannerService extends EventEmitter {
 			entry,
 			recording ? { reserved: true } : {},
 		)
+		receipt?.appends.push(appended)
 		if (recording) this.recordingAppends.set(entry, appended)
 		void appended.catch((err: unknown) => {
 			// Persistence logs a refusal episode once and a failed batch once; a snapshot carries
@@ -9248,6 +10102,11 @@ export class ScannerService extends EventEmitter {
 			}
 			this.log.warn({ err }, "Journal append failed")
 		})
+		// The store publishes detached observations with their accepted evidence.
+		if (entry.op === "evidence" && this.unnamedParts.size) {
+			const { observations } = entry.payload as StoreMutation
+			for (const o of observations) this.nameDecodedParts(o)
+		}
 	}
 
 	private async acknowledgeRecordingMutation(
@@ -9399,6 +10258,7 @@ export class ScannerService extends EventEmitter {
 
 	/** Never rejects (a failed write is logged). */
 	private async persistJobs(): Promise<void> {
+		if (!this.persistence.jobsWritable()) return
 		if (!this.configLoaded || this.ownershipLost()) return
 		// Identify jobs are never persisted: a 15 s question does not survive a restart (§ 10.8).
 		const persisted = [...this.jobs.values()].filter(
@@ -9417,8 +10277,17 @@ export class ScannerService extends EventEmitter {
 				...(lease && lease.jobId === r.id ? { lease } : {}),
 			}
 		})
+		// Preserve jobs registration never reached, using current lease state as above.
+		for (const saved of this.unregisteredJobs) {
+			if (this.jobs.has(saved.id)) continue
+			const job = { ...saved }
+			const lease = this.persistedLeases.get(job.spec.sourceId)
+			if (lease?.jobId === job.id) job.lease = lease
+			else delete job.lease
+			jobs.push(job)
+		}
 		// H4 (S1-B final review, finding 1): the lease of a deleted job keeps its recovery record.
-		const ids = new Set(persisted.map(r => r.id))
+		const ids = new Set(jobs.map(r => r.id))
 		const unattached = [...this.persistedLeases.values()].filter(
 			l => !ids.has(l.jobId),
 		)
@@ -9429,12 +10298,18 @@ export class ScannerService extends EventEmitter {
 
 	/** Re-emits a job whose resume hold or preemptor changed while its state did not (SF1 req 4.3). */
 	private emitResumeChange(record: JobRecord): void {
-		const view = this.derivedView({
-			...this.resumeStatus(record),
-			...this.preemptedByOf(record),
-		})
-		if (this.resumeViews.get(record.id) === view) return
-		this.resumeViews.set(record.id, view)
+		// Always advance the shared source clock, even for jobs with a hidden resume time.
+		const status = this.resumeStatus(record)
+		const { preemptedBy } = this.preemptedByOf(record)
+		const last = this.resumeViews.get(record.id)
+		if (
+			last &&
+			last.resumeAt === status.resumeAt &&
+			last.resumeHeldBy === status.resumeHeldBy &&
+			last.preemptedBy?.jobId === preemptedBy?.jobId &&
+			last.preemptedBy?.name === preemptedBy?.name
+		)
+			return
 		this.emitJob(record)
 	}
 
@@ -9444,6 +10319,7 @@ export class ScannerService extends EventEmitter {
 		this.channelTaps?.tick()
 		const now = this.now()
 		for (const d of this.drivers.values()) {
+			this.retryRefusedPlan(d, "tick")
 			this.emitResumeChange(d.record)
 			d.tick(now)
 		}
@@ -9600,7 +10476,7 @@ export class ScannerService extends EventEmitter {
 		})
 	}
 
-	/** Tick work stop() awaits (S1-B final review, finding 5). Never rejects. */
+	/** Background work stop() awaits (S1-B final review, finding 5). Never rejects. */
 	private track(work: Promise<void>, failure: string): void {
 		const run: Promise<void> = work
 			.catch((err: unknown) => this.log.warn({ err }, failure))
@@ -9819,8 +10695,8 @@ export class ScannerService extends EventEmitter {
 
 	private async maintenance(): Promise<void> {
 		if (this.ownershipLost()) return
-		const s = this.settings()
 		await this.spectrum.persist()
+		const s = this.settings()
 		// § 8 storage.discoveryMaxAgeDays (never operator `keep` or `lockout`)
 		const all = new Map(this.allDiscoveries({}).map(d => [d.id, d] as const))
 		const pruned = this.store.pruneInactive(s.storage.discoveryMaxAgeDays, {
@@ -9866,16 +10742,18 @@ export class ScannerService extends EventEmitter {
 		// Short of room with files the pass did not try still removable: another pass, soon.
 		if (retained?.again === true) this.retentionAgain()
 		this.recordingsRemoved(retained?.deleted ?? [])
-		await this.captures
-			.retention(s.storage.maxCapturesMb * 1024 * 1024)
-			.catch((err: unknown) =>
-				this.log.warn({ err }, "Capture retention failed"),
-			)
+		const { storage } = this.settings()
+		if (!this.persistence.retentionPaused)
+			await this.captures
+				.retention(storage.maxCapturesMb * 1024 * 1024)
+				.catch((err: unknown) =>
+					this.log.warn({ err }, "Capture retention failed"),
+				)
 		if (this.stateLoaded && !this.ownershipLost()) {
 			await this.persistence
 				.pruneJournal({
-					maxBytes: s.storage.maxJournalMb * 1024 * 1024,
-					maxAgeDays: s.storage.maxAgeDays,
+					maxBytes: this.settings().storage.maxJournalMb * 1024 * 1024,
+					maxAgeDays: this.settings().storage.maxAgeDays,
 				})
 				.catch((err: unknown) => this.log.warn({ err }, "Journal prune failed"))
 		}
@@ -10085,6 +10963,18 @@ export function preemptedByFor(
 	return name === undefined ? {} : { preemptedBy: { jobId: holderJobId, name } }
 }
 
+function refusedSweep(err: unknown): PlanIssue | undefined {
+	if (err instanceof ScannerApiError && err.code === "SCANNER_PLAN_INVALID")
+		return { code: "plan-empty", severity: "error", message: err.message }
+	return oversizedSweep(err)
+}
+
+function oversizedSweep(err: unknown): PlanIssue | undefined {
+	if (err instanceof ScannerApiError && err.code === "SCANNER_PLAN_TOO_LARGE")
+		return { code: "plan-empty", severity: "error", message: err.message }
+	return undefined
+}
+
 /** WG2 req 12.2: the record's runtime lockout exclusions follow its current plan. */
 function setLockouts(
 	record: JobRecord,
@@ -10150,11 +11040,8 @@ interface ProbeModeTrial {
 	identity: boolean
 	/** The pool reported `replay-end` while this mode was the open one. */
 	replayEnded: boolean
-	/**
-	 * Pool `confirming` or `following` for this mode. The pool emits `confirming`
-	 * only after the decoder process exists. `starting` is before that.
-	 */
-	decoderStarted: boolean
+	/** Live input was released to the decoder. A spawned process can still be waiting for KISS. */
+	inputReady: boolean
 	closed: boolean
 }
 
@@ -10169,14 +11056,10 @@ function probeModeAt(req: ProbeRequest, index: number): ProbeMode | undefined {
 	return modes[index]
 }
 
-/**
- * A mode the pool stepped off has run its hold. A failure row still needs
- * `decoderStarted`: the step's predecessor is `confirming`, and a mode that
- * never reached it did not run.
- */
+/** Stepping exhausts a turn even when its decoder never received input. */
 function completedModeOutcome(trial: ProbeModeTrial): ScannerTrialOutcome {
 	if (trial.confirmed) return "decoded"
-	if (!trial.decoderStarted) return "cancelled"
+	if (!trial.inputReady) return "cancelled"
 	if (trial.crcFailures > 0) return "crc-errors"
 	if (trial.output) return "timeout"
 	return "no-sync"
@@ -10185,7 +11068,7 @@ function completedModeOutcome(trial: ProbeModeTrial): ScannerTrialOutcome {
 /**
  * Live stop keeps the request-hold gate, measured from the probe's first start.
  * Counts are this mode's. `no-sync`, `crc-errors` and `timeout` need this mode's
- * decoder process (`confirming` or `following`) and the hold elapsed. A mode
+ * input to have been released and the hold elapsed. A mode
  * that never started is cancelled. A stop before the hold is cancelled.
  */
 function liveStopOutcome(
@@ -10194,7 +11077,7 @@ function liveStopOutcome(
 	now: number,
 ): ScannerTrialOutcome {
 	if (trial.confirmed) return "decoded"
-	if (!trial.decoderStarted) return "cancelled"
+	if (!trial.inputReady) return "cancelled"
 	const reason = undecodedForProbe(
 		{
 			startedAt: book.startedAt,

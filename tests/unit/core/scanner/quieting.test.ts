@@ -137,6 +137,25 @@ describe("QuietingMeter (modelled)", () => {
 		).toBe(true)
 	})
 
+	it("counts eight quieted blocks anywhere in fifteen and never across a gap", () => {
+		const quiet = (middle: (number | "gap")[]) =>
+			read(
+				blocks([
+					...run(60, 0),
+					...run(4, 20),
+					...middle,
+					...run(4, 20),
+					...run(60, 0),
+				]),
+			)
+		expect(quiet(run(7, 0))).toMatchObject({
+			quietedMajority: true,
+			quietedRun: false,
+		})
+		expect(quiet(run(8, 0))?.quietedMajority).toBe(false)
+		expect(quiet(["gap"])?.quietedMajority).toBe(false)
+	})
+
 	it("the drop bound: blocks 7 dB under the static are not quieted, 9 dB under are", () => {
 		expect(
 			read(blocks([...run(60, 0), ...run(40, 7), ...run(60, 0)]))!.quietedRun,

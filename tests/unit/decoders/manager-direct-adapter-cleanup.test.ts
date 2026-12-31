@@ -19,6 +19,7 @@ import {
 	type MockInstance,
 	vi,
 } from "vitest"
+import { createActivityIngress } from "../../../src/core/activity/ingress.js"
 import { FanoutManager } from "../../../src/core/fanout-manager.js"
 import type { SourceManager } from "../../../src/core/source-manager.js"
 import { DsdFmeDecoder } from "../../../src/decoders/builtin/dsd-fme.js"
@@ -143,6 +144,7 @@ let live: Set<unknown>
 let stopCalls: MockInstance<DsdFmeDecoder["stop"]>
 /** The manager's warnings and errors. */
 let warnings: Array<Record<string, unknown>>
+const NativeDate = Date
 const logger = pino({ level: "silent" })
 const CONFIG: DecoderConfig = {
 	id: "voice",
@@ -186,7 +188,11 @@ afterEach(() => {
 })
 
 /** The manager with the real dsd-fme adapter; with `placements`, one primary placement as the core runs it. */
-function setup(channelInput: ChannelInputMode, placements: boolean) {
+function setup(
+	channelInput: ChannelInputMode,
+	placements: boolean,
+	secondary?: number,
+) {
 	const registry = new DecoderRegistry()
 	registry.register(
 		"dsd-fme",
@@ -211,6 +217,13 @@ function setup(channelInput: ChannelInputMode, placements: boolean) {
 			sampleRateHz: 2_048_000,
 		},
 	]
+	if (secondary !== undefined)
+		wanted.push({
+			...wanted[0]!,
+			key: placementKey("voice", "rtl", "channel", secondary),
+			channelHz: secondary,
+			primary: false,
+		})
 	const managerLog = pino(
 		{ level: "warn" },
 		{ write: (line: string) => void warnings.push(JSON.parse(line)) },
@@ -337,6 +350,38 @@ function track(promise: Promise<unknown>) {
 function cleanupTimeouts() {
 	return warnings.filter(line => line["reasonCode"] === "cleanup-timeout")
 }
+
+it("retains each DMR worker's channel under the parent id through delayed ends", async () => {
+	// Activity accepts native dates only. The monotonic timer still drives the decoder.
+	vi.stubGlobal("Date", NativeDate)
+	const second = CENTER + 12500
+	setup("direct", true, second)
+	const calls: unknown[] = []
+	const ingress = createActivityIngress({
+		logger,
+		sink: e => {
+			if (e.outputType === "call_end")
+				calls.push([e.decoderId, e.provenance.frequency?.hz])
+		},
+	})
+	manager.setActivityPublisher(ingress.publish)
+	try {
+		await start(true)
+		expect(voice).toHaveLength(2)
+		for (const decoder of voice) await hearCall(decoder)
+		await vi.advanceTimersByTimeAsync(8000)
+		expect(ofType("call_end")).toHaveLength(2)
+		expect(ingress.counters().buildFailures).toBe(0)
+		expect(calls).toEqual([
+			["voice", CENTER],
+			["voice", second],
+		])
+		expect(JSON.stringify(outputs)).not.toContain("callBinding")
+	} finally {
+		vi.unstubAllGlobals()
+		await manager.destroy()
+	}
+})
 
 describe.each([
 	["placements (the production setup)", true],

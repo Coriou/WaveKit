@@ -1,6 +1,6 @@
 /**
  * The set-up a user has, in headless Chrome: a protected core (harness.ts) behind the web server's
- * proxy, opened under the wrong loopback name, paired through the sheet, signed out and paired
+ * proxy, opened under the wrong loopback name, paired on its page, signed out and paired
  * again, and an address that changed from a production build (with its service worker) to the dev
  * server. Each case ends on the current code with a live waterfall, or on a chip that says where to
  * go. Everything is on 127.0.0.1 / localhost, on ports this run picked; nothing is written to the
@@ -101,10 +101,13 @@ describe.skipIf(!enabled)(
 		let built: WebServer | null = null
 		let page: Page
 
-		const pairBySheet = async (p: Page) => {
-			await p.locator("button.wkf-conn-chip").click({ timeout: RECOVER_MS })
-			await p.getByPlaceholder("ABCDE-FGHIJ").fill(await core.pairingCode())
-			await p.locator('button[type="submit"]').click()
+		const pairByCode = async (p: Page) => {
+			const field = p.locator("input[data-wk-pair]")
+			await field.fill(await core.pairingCode(), { timeout: RECOVER_MS })
+			await Promise.all([
+				p.waitForEvent("domcontentloaded"),
+				p.locator('button[type="submit"]').click(),
+			])
 		}
 		const streaming = async (p: Page) => {
 			const alive = await within(RECOVER_MS, () => waterfallAlive(p))
@@ -160,18 +163,40 @@ describe.skipIf(!enabled)(
 			})
 			expect(page.url()).toBe(`http://${LOOPBACK}:${devPort}/#/scanner`)
 			await expect
-				.poll(() => page.locator(".wkf-conn-chip").allInnerTexts(), {
+				.poll(() => page.locator("h1").allInnerTexts(), {
 					timeout: RECOVER_MS,
 				})
-				.toEqual(["Pair this browser\nRead-only until paired · Enter a code"])
+				.toEqual(["Pair this browser"])
+			// the pairing page alone: nothing behind it says that the receiver is missing
+			expect(await page.locator(".wk-plot-note, .wkf-conn-chip").count()).toBe(
+				0,
+			)
 		}, 120_000)
 
-		it("paired through the sheet, it draws the spectrum without a reload", async () => {
-			await pairBySheet(page)
-			await streaming(page)
+		it("pairing reloads this tab and a second tab open on Activity", async () => {
+			const other = await context.newPage()
+			try {
+				const reads: string[] = []
+				other.on("request", r => {
+					const path = new URL(r.url()).pathname
+					if (path.startsWith("/api/") && !path.startsWith("/api/access/"))
+						reads.push(path)
+				})
+				await other.goto(`http://${LOOPBACK}:${devPort}/#/activity`)
+				await other.locator("input[data-wk-pair]").waitFor()
+				expect(reads).toEqual([])
+				await page.bringToFront()
+				await pairByCode(page)
+				await streaming(page)
+				await other.bringToFront()
+				await other.locator(".wka-browse").waitFor({ timeout: 2 * RECOVER_MS })
+				expect(reads.filter(path => path === "/api/decoders")).toHaveLength(1)
+			} finally {
+				await other.close()
+			}
 		}, 120_000)
 
-		it("signed out and paired again, the spectrum comes back without a reload", async () => {
+		it("signed out and paired again, the spectrum comes back", async () => {
 			const status = await page.evaluate(async () => {
 				const session = (await (await fetch("/api/access/session")).json()) as {
 					csrfToken: string
@@ -183,14 +208,14 @@ describe.skipIf(!enabled)(
 				return answer.status
 			})
 			expect(status).toBe(200)
-			// the core closes the stream; the plot says why
+			// the core closes the socket; the page asks why and stands in for the app
 			await expect
-				.poll(() => page.locator(".wk-plot-note").allInnerTexts(), {
+				.poll(() => page.locator("h1").allInnerTexts(), {
 					timeout: 2 * RECOVER_MS,
 				})
-				.toEqual([expect.stringContaining("no longer signed in")])
+				.toEqual(["Pair this browser again"])
 			expect(await core.subscribers()).toBe(0)
-			await pairBySheet(page)
+			await pairByCode(page)
 			await streaming(page)
 		}, 180_000)
 

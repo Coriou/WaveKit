@@ -3,7 +3,7 @@
  * summary (`recording`) and in one `recordingId` ref. Rows gain a link when they are stored
  * (row.ts rowWithRecording), when a call's file is found after its row was stored (`link-call`),
  * or by the backfill of stores written before links existed; they lose it when the file is
- * deleted (`unlink`). Only `summary_json` and `activity_refs` change: `record_json` and
+ * deleted (`unlink`). Late data names update the summary, category and text index. `record_json` and
  * `record_bytes` stay what was received, so retention counters never drift.
  */
 import { RECORDINGS_CATALOGUE_MAX } from "@wavekit/api-types"
@@ -16,12 +16,22 @@ import type {
 import { dsdFmeKeepKey } from "../../recordings/contract.js"
 import {
 	callTrustAdmits,
+	dsdFmeCallMatches,
 	dsdFmeCallRecordable,
 	protocolRecordable,
 } from "../../../decoders/builtin/dmr-recording-gate.js"
 import type { CallTrustFields } from "../../../decoders/builtin/dmr-recording-gate.js"
+import { boundCall, type CallIdentity } from "../../dv-recorder/binding.js"
 import { callLinkAdmits } from "../../transmissions/redact.js"
-import { recordingLinkOf, summaryWithRecording } from "./row.js"
+import {
+	applyRecordingName,
+	buildActivityRow,
+	isRecordingChange,
+	isChannelHz,
+	parseStoredRecord,
+	recordingLinkOf,
+	summaryWithRecording,
+} from "./row.js"
 import { bindInteger, cell } from "./sqlite.js"
 import type { SqliteDatabase, SqliteStatement, SqliteValue } from "./sqlite.js"
 
@@ -75,7 +85,8 @@ function backfillLinkable(protocol: unknown, name: string): boolean {
 	return (
 		typeof protocol === "string" &&
 		protocolRecordable(protocol) &&
-		dsdFmeCallRecordable(name)
+		dsdFmeCallRecordable(name) &&
+		dsdFmeCallMatches(name, protocol)
 	)
 }
 
@@ -167,7 +178,7 @@ const DATA_PATH = "$.payload.decodedData"
  * missing field both as NULL, and a JSON 1 as a true, where callTrustAdmits tells them apart.
  * A record that is not valid JSON reads no field (trust_valid 0: refused).
  */
-function trustColumns(table: string): string {
+export function trustColumns(table: string): string {
 	const json = `${table}.record_json`
 	const valid = `json_valid(${json})`
 	const typeOf = (path: string, as: string): string =>
@@ -175,10 +186,16 @@ function trustColumns(table: string): string {
 	return [
 		`${valid} AS trust_valid`,
 		`${table}.kind AS trust_kind`,
-		`${table}.protocol AS trust_row_protocol`,
+		`${table}.frequency_hz AS trust_hz`,
+		`CASE WHEN ${valid} THEN json_extract(${json}, '$.payload.outputType') END AS trust_output`,
 		typeOf("", "trust_data"),
 		`CASE WHEN ${valid} AND json_type(${json}, '${DATA_PATH}.protocol') = 'text'
 			THEN json_extract(${json}, '${DATA_PATH}.protocol') END AS trust_protocol`,
+		`CASE WHEN ${valid} THEN json_extract(${json}, '$.payload.decoderId') END AS trust_decoder`,
+		`CASE WHEN ${valid} THEN json_extract(${json}, '${DATA_PATH}.callId') END AS trust_call`,
+		`CASE WHEN ${valid} THEN json_extract(${json}, '${DATA_PATH}.startedAt') END AS trust_start`,
+		`CASE WHEN ${valid} THEN json_extract(${json}, '${DATA_PATH}.slot') END AS trust_slot`,
+		typeOf(".slot", "trust_slot_type"),
 		typeOf(".encrypted", "trust_encrypted"),
 		typeOf(".encryptionKnown", "trust_known"),
 		typeOf(".clearEvidence", "trust_evidence"),
@@ -188,9 +205,11 @@ function trustColumns(table: string): string {
 
 /** A row's trust as read back from trustColumns: what callLinkRefused is asked with. */
 interface RowTrust {
+	frequencyHz: unknown
 	kind: unknown
 	protocol: unknown
-	data: CallTrustFields
+	decoderId: unknown
+	data: CallTrustFields & CallIdentity
 }
 
 /**
@@ -209,24 +228,29 @@ function trustValueOf(type: unknown): unknown {
  * The trust of a row read with trustColumns, or null when its record is not valid JSON or its
  * decodedData is not an object (refused, as builtRowLinkRefused refuses them at commit).
  */
-function rowTrustOf(
-	row: Record<string, SqliteValue> | undefined,
+export function rowTrustOf(
+	row: Record<string, unknown> | undefined,
 ): RowTrust | null {
-	const valid = cell(row, "trust_valid")
+	const valid = row?.["trust_valid"]
 	if (valid !== 1 && valid !== 1n) return null
-	if (cell(row, "trust_data") !== "object") return null
-	const decoded = cell(row, "trust_protocol")
-	const flagged = trustValueOf(cell(row, "trust_flagged"))
+	if (row?.["trust_data"] !== "object" || row["trust_output"] !== "call_end")
+		return null
+	const flagged = trustValueOf(row["trust_flagged"])
 	return {
-		kind: cell(row, "trust_kind"),
-		protocol:
-			typeof decoded === "string" && decoded.length > 0
-				? decoded
-				: cell(row, "trust_row_protocol"),
+		kind: row["trust_kind"],
+		frequencyHz: row["trust_hz"],
+		protocol: row["trust_protocol"],
+		decoderId: row["trust_decoder"],
 		data: {
-			encrypted: trustValueOf(cell(row, "trust_encrypted")),
-			encryptionKnown: trustValueOf(cell(row, "trust_known")),
-			clearEvidence: trustValueOf(cell(row, "trust_evidence")),
+			callId: row["trust_call"],
+			startedAt: row["trust_start"],
+			slot:
+				row["trust_slot_type"] === "integer"
+					? Number(row["trust_slot"])
+					: trustValueOf(row["trust_slot_type"]),
+			encrypted: trustValueOf(row["trust_encrypted"]),
+			encryptionKnown: trustValueOf(row["trust_known"]),
+			clearEvidence: trustValueOf(row["trust_evidence"]),
 			...(flagged !== undefined ? { flags: { encrypted: flagged } } : {}),
 		},
 	}
@@ -239,7 +263,13 @@ function storedLinkRefused(
 ): boolean {
 	if (!recordingId.startsWith("dsd~")) return false
 	if (trust === null) return true
-	return callLinkRefused(recordingId, trust.kind, trust.protocol, trust.data)
+	return callLinkRefused(
+		recordingId,
+		trust.kind,
+		trust.protocol,
+		trust.data,
+		trust.decoderId,
+	)
 }
 
 const CALL_ROWS = `SELECT a.seq AS seq, a.event_id AS event_id, a.summary_json AS summary_json,
@@ -268,6 +298,8 @@ export function applyActivityLinks(
 				const link = recordingLinkOf(op.recording.id, op.recording.durationMs)
 				if (link === null) continue
 				for (const row of linkedRows(db, CALL_ROWS, op.callId, op.decoderId)) {
+					const refused = storedLinkRefused(link.id, row.trust ?? null)
+					if (boundCall(link.id.slice(4)) && refused) continue
 					if (setLink(db, row, link))
 						events.push({
 							recordingId: link.id,
@@ -275,10 +307,66 @@ export function applyActivityLinks(
 							seq: row.seq.toString(10),
 							linked: true,
 							// The row that carries the link decides (as at commit and at load).
-							...(storedLinkRefused(link.id, row.trust ?? null)
+							...(refused
 								? { refused: true as const }
-								: {}),
+								: callMeasurements(
+										link.id,
+										row.trust?.data.startedAt,
+										row.trust?.frequencyHz,
+									)),
 						})
+				}
+				continue
+			}
+			if (op.type === "name-recording") {
+				const id = op.recordingId
+				if (!id.startsWith("scan:")) continue
+				for (const row of linkedRows(db, LINKED_ROWS, id)) {
+					const seq = bindInteger(row.seq)
+					const saved = db
+						.prepare(
+							`SELECT record_json FROM activity WHERE seq = ? AND kind = 'recording-change' AND category = 'voice'`,
+						)
+						.get(seq)
+					const json = cell(saved, "record_json")
+					if (typeof json !== "string") continue
+					let record
+					try {
+						record = parseStoredRecord({
+							seq: row.seq,
+							kind: "recording-change",
+							event_id: row.eventId,
+							record_json: json,
+							summary_json: row.summaryJson,
+						})
+					} catch {
+						continue
+					}
+					if (
+						record.kind !== "recording-change" ||
+						record.payload.recordingId !== id ||
+						record.payload.content !== "unknown" ||
+						!record.payload.signal
+					)
+						continue
+					record.payload.content = op.content
+					const named = buildActivityRow(record)
+					if (named.category === "voice") continue
+					db.prepare(
+						"UPDATE activity SET category = ?, summary_json = ? WHERE seq = ?",
+					).run(named.category, named.summaryJson, seq)
+					db.prepare("UPDATE activity_fts SET text = ? WHERE rowid = ?").run(
+						named.ftsText,
+						seq,
+					)
+					events.push({
+						recordingId: id,
+						eventId: row.eventId,
+						seq: String(seq),
+						linked: true,
+						renamed: true,
+						...scannerMeasurements(id, named.recordJson),
+					})
 				}
 				continue
 			}
@@ -321,11 +409,13 @@ export function callLinkRefused(
 	recordingId: string,
 	kind: unknown,
 	protocol: unknown,
-	data: CallTrustFields,
+	data: CallTrustFields & CallIdentity,
+	decoderId?: unknown,
 ): boolean {
 	if (!recordingId.startsWith("dsd~")) return false
 	return !(
-		kind === "decoder-reception" && callLinkAdmits(protocol, data, recordingId)
+		kind === "decoder-reception" &&
+		callLinkAdmits(protocol, data, recordingId, decoderId)
 	)
 }
 
@@ -333,34 +423,96 @@ export function callLinkRefused(
  * callLinkRefused for a row being committed: its own record's call data (record_json, parsed
  * only for a `dsd~` link: one call file per call row). Unparseable: refused (fail closed).
  */
+export function builtRowLinkFields(
+	recordingId: string,
+	row: {
+		kind: unknown
+		protocol: unknown
+		recordJson: string
+		frequencyHz?: number | null
+	},
+): Pick<ActivityLinkEvent, "refused" | "measurements"> {
+	if (!recordingId.startsWith("dsd~"))
+		return scannerMeasurements(recordingId, row.recordJson)
+	let decoded: unknown
+	let decoderId: unknown
+	try {
+		const record = JSON.parse(row.recordJson) as {
+			payload?: {
+				outputType?: unknown
+				decodedData?: unknown
+				decoderId?: unknown
+			}
+		} | null
+		if (record?.payload?.outputType !== "call_end") return { refused: true }
+		decoded = record.payload.decodedData
+		decoderId = record.payload.decoderId
+	} catch {
+		return { refused: true }
+	}
+	if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded))
+		return { refused: true }
+	const data = decoded as Record<string, unknown>
+	return callLinkRefused(
+		recordingId,
+		row.kind,
+		data["protocol"],
+		data,
+		decoderId,
+	)
+		? { refused: true }
+		: callMeasurements(recordingId, data["startedAt"], row.frequencyHz)
+}
+
 export function builtRowLinkRefused(
 	recordingId: string,
 	row: { kind: unknown; protocol: unknown; recordJson: string },
 ): boolean {
-	if (!recordingId.startsWith("dsd~")) return false
-	let decoded: unknown
-	try {
-		const record = JSON.parse(row.recordJson) as unknown
-		decoded =
-			typeof record === "object" && record !== null
-				? (record as { payload?: { decodedData?: unknown } }).payload
-						?.decodedData
-				: undefined
-	} catch {
-		return true
+	return builtRowLinkFields(recordingId, row).refused === true
+}
+
+/** Only after callLinkAdmits verified the start, slot and decoder against this file. */
+function callMeasurements(
+	id: string,
+	startedAt: unknown,
+	frequency: unknown,
+): Pick<ActivityLinkEvent, "measurements"> {
+	if (typeof startedAt !== "string" || !boundCall(id.slice(4))) return {}
+	const hz = typeof frequency === "bigint" ? Number(frequency) : frequency
+	return {
+		measurements: { startedAt, frequencyHz: isChannelHz(hz) ? hz : null },
 	}
-	if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded))
-		return true
-	const data = decoded as Record<string, unknown>
-	const protocol = data["protocol"]
-	return callLinkRefused(
-		recordingId,
-		row.kind,
-		typeof protocol === "string" && protocol.length > 0
-			? protocol
-			: row.protocol,
-		data,
-	)
+}
+
+/** Project only the linked file's measurements, both at commit and at index reload. */
+export function scannerMeasurements(
+	id: string,
+	json: unknown,
+	summary?: unknown,
+): Pick<ActivityLinkEvent, "measurements"> {
+	if (typeof json !== "string" || !id.startsWith("scan:")) return {}
+	try {
+		const record = JSON.parse(json) as {
+			kind?: unknown
+			payload?: unknown
+		} | null
+		if (
+			record?.kind !== "recording-change" ||
+			!isRecordingChange(record.payload)
+		)
+			return {}
+		applyRecordingName(record.payload, summary)
+		const { recordingId, content, signal } = record.payload
+		if (recordingId !== id || (!content && !signal)) return {}
+		return {
+			measurements: {
+				...(content ? { content } : {}),
+				...(signal ? { signal } : {}),
+			},
+		}
+	} catch {
+		return {}
+	}
 }
 
 /**
@@ -376,6 +528,8 @@ export function readRecordingLinks(
 	const rows = db
 		.prepare(
 			`SELECT r.ref_value AS ref_value, a.event_id AS event_id, CAST(a.seq AS TEXT) AS seq,
+				CASE WHEN a.kind = 'recording-change' THEN a.record_json END AS scanner_record,
+				CASE WHEN a.kind = 'recording-change' AND a.category <> 'voice' THEN a.summary_json END AS scanner_summary,
 				${trustColumns("a")}
 			 FROM activity_refs r JOIN activity a ON a.seq = r.seq
 			 WHERE r.ref_type = 'recordingId' ORDER BY r.seq DESC LIMIT ?`,
@@ -391,13 +545,21 @@ export function readRecordingLinks(
 			typeof seq !== "string"
 		)
 			continue
-		const refused = storedLinkRefused(id, rowTrustOf(row))
+		const trust = rowTrustOf(row)
+		const refused = storedLinkRefused(id, trust)
 		out.push({
 			recordingId: id,
 			eventId,
 			seq,
 			linked: true,
-			...(refused ? { refused: true as const } : {}),
+			...scannerMeasurements(
+				id,
+				cell(row, "scanner_record"),
+				cell(row, "scanner_summary"),
+			),
+			...(refused
+				? { refused: true as const }
+				: callMeasurements(id, trust?.data.startedAt, trust?.frequencyHz)),
 		})
 	}
 	return out
@@ -528,7 +690,12 @@ export function backfillRecordingLinks(
 			if (target === undefined || key === null || name === null) continue
 			// A DMR call (or one of unknown protocol) never links while DMR recordings are off:
 			// the file's row, its call's row and the file name must all say a recordable protocol.
-			if (!target.recordable || !clear || !backfillLinkable(protocol, name))
+			if (
+				!target.recordable ||
+				!clear ||
+				!backfillLinkable(protocol, name) ||
+				storedLinkRefused(key, target.trust)
+			)
 				continue
 			const link = recordingLinkOf(key, target.durationMs)
 			if (link === null) continue
@@ -545,10 +712,6 @@ export function backfillRecordingLinks(
 				eventId: target.eventId,
 				seq: target.seq.toString(10),
 				linked: true,
-				// The row that carries the link (the call's row) decides, as at load.
-				...(storedLinkRefused(link.id, target.trust ?? null)
-					? { refused: true as const }
-					: {}),
 			})
 		}
 		const done = rows.length < chunk

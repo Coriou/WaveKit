@@ -45,16 +45,40 @@
  *   drawer opening per viewport are sampled frame by frame with the transitions on; the Map view's chrome is
  *   checked at every viewport with and without Activity open, and the phone's Listen panel against the Receiver.
  *   The report gains `layout`.
+ * - `--scenario=<name>[,<name>…]|all` (fake target only): band navigation scenarios on the same mock core
+ *   (nav-scenarios.ts): drag-3-spans, drag-inside-zoomed, pinch, wheel-zoom, needle-drag-edge,
+ *   external-retune-mid-drag, click-near-edge, step-across-edge, tuner-island-jump, pointer events at 120 Hz
+ *   through the DevTools protocol, each traced with `window.__wavekit.navTrace` (dev server only) and reduced to
+ *   the navigation metrics. `--retune-ms=<ms>[,<ms>…]` (default 250) runs them at each mock retune latency,
+ *   `--frame-lag-ms=<ms>` sets the mock's frame lag, `--centre-error-share=<0–1>` its share of mislabelled frames
+ *   after a write (and gives the mislabelled metrics), `--second-actor=<everyMs>:<stepHz>` another client's
+ *   retunes and `--scan-hops=<hz>,<hz>,…@<dwellMs>` scanner hops (web/mock/README.md); `--out=<dir>` also keeps
+ *   each raw trace there. The report gains `scenarios` (results and a table). `retune-100` (named alone, not in
+ *   `all`) clicks the plot 100 times with click-to-tune moving the centre: a seeded walk of retunes 50-500 kHz
+ *   apart (`--retune-count=<n>` for fewer or more).
+ * - `--scenario=<name>,… --target=<core URL>` (target mode, the session that owns that core:
+ *   WAVEKIT_UI_CHECK_LIVE=1): the same scenarios on the dev server proxying to a core this run does not own,
+ *   in legacy access (pairing would be a write). No mock knob (a knob flag is refused), no frame log, and the
+ *   harness sends no write of its own (nav-scenarios.ts HarnessHttp): every reset and retune is a UI gesture,
+ *   the page's writes are counted per scenario, external-retune-mid-drag is skipped, and the run types the
+ *   start tuning back at the end. It prints its plan on stderr before it starts.
  * - `--flow=naming` (fake target only): names and the removed Messages view on the same mock core: `#/messages`
- *   lands on Activity in Cards, a scanner row reads "FM voice", a roll-over part "Part 1 of 3 · continues", a tag
- *   at a saved frequency its saved name, and no visible "Show in" (naming-flow.ts). The report gains `naming`.
+ *   lands on Activity in Cards, scanner rows read "FM voice", "Digital signal" and "FM transmission", whole at phone width
+ *   too, a roll-over part "Part 1 of 3 · continues", a tag at a saved frequency its saved name, and no visible "Show in" (naming-flow.ts). The report gains `naming`.
  *
  * Every pairing it makes is named "ui-check" and is signed out when the run ends.
- * Exit: 0 healthy, 1 unhealthy, 2 could not run, 3 not observed (`--flow=layout` only: no violation, but the host
+ * Exit: 0 healthy, 1 unhealthy, 2 could not run (also a crash: an uncaught exception or unhandled rejection ends the
+ * run through the same restore as a signal, its report's `cannotRun` starting "Crashed"), 3 not observed (`--flow=layout` only: no violation, but the host
  * painted too few frames for a sampled cell even after its retry; the report's `layout.status` is
  * "infra-unobserved" and `layout.infra` names the cells; never a pass).
  */
-import type { ClientRequest, IncomingMessage } from "node:http"
+import type {
+	ClientRequest,
+	IncomingMessage,
+	Server,
+	ServerResponse,
+} from "node:http"
+import type { Duplex } from "node:stream"
 import {
 	mkdir,
 	mkdtemp,
@@ -67,8 +91,14 @@ import { tmpdir } from "node:os"
 import { join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
-import { chromium, type Browser, type Page } from "playwright-core"
-import type { ProxyOptions, ViteDevServer } from "vite"
+import {
+	chromium,
+	type Browser,
+	type Page,
+	type Request,
+} from "playwright-core"
+import type { Plugin, ProxyOptions } from "vite"
+import { WebSocket, WebSocketServer, type RawData } from "ws"
 import {
 	chromiumPath,
 	loopbackPort,
@@ -81,6 +111,7 @@ import {
 	benchPanel,
 	panelOfRoute,
 	seedRecordings,
+	settleLoadFailures,
 	settlePanel,
 	type PanelBench,
 	type PanelLook,
@@ -95,6 +126,21 @@ import {
 } from "./transmission-flow.ts"
 import { layoutFlow, type LayoutReport } from "./layout-flow.ts"
 import { NAMING_ROUTE, namingFlow, type NamingReport } from "./naming-flow.ts"
+import {
+	EXTRA_SCENARIOS,
+	SCENARIOS,
+	SCENARIO_GESTURES,
+	ReceiverOwned,
+	TARGET_UNSUPPORTED,
+	TargetWriteGuard,
+	harnessHttp,
+	isScenario,
+	receiverOwner,
+	runScenarios,
+	type ScenarioMock,
+	type ScenarioName,
+	type ScenarioReport,
+} from "./nav-scenarios.ts"
 import {
 	FORBIDDEN_PORTS,
 	LOOPBACK,
@@ -119,6 +165,8 @@ const MOVING_LUMA = 0.3
 const INDEX_WAIT_MS = 120_000
 /** How long a panel may stay on its first load before the run reports what it shows. */
 const PANEL_WAIT_MS = 30_000
+/** How long a view that failed to load has to recover by itself (its first retries come after 2 and 4 s). */
+const FAILURE_WAIT_MS = 10_000
 
 export const ACTIONS = [
 	"pause",
@@ -138,7 +186,14 @@ export interface Action {
 }
 
 export interface Options {
-	target: "fake" | "live"
+	/** "core": target mode, `--target=<core URL>` (scenarios only). */
+	target: "fake" | "live" | "core"
+	/** Target mode: the core's URL. */
+	targetUrl: string | null
+	/** The mock knob flags given (refused in target mode). */
+	knobFlags: string[]
+	/** retune-100's retunes (`--retune-count`). */
+	retuneCount: number
 	url: string | null
 	accessDir: string | null
 	tokenFile: string | null
@@ -166,6 +221,18 @@ export interface Options {
 		| "layout"
 		| "transmission"
 		| null
+	/** `--scenario`: band navigation scenarios to run on the mock core (fake target only). */
+	scenarios: ScenarioName[]
+	/** `--retune-ms`: the mock retune latencies the scenarios run at (ms). */
+	retuneMs: number[]
+	/** `--frame-lag-ms`: the mock's frame lag for the scenarios (ms). */
+	frameLagMs: number
+	/** `--centre-error-share`: the mock's share of mislabelled frames after a write (0–1). */
+	centreErrorShare: number
+	/** `--second-actor=<everyMs>:<stepHz>`: another client retunes the mock. */
+	secondActor: { everyMs: number; stepHz: number } | null
+	/** `--scan-hops=<hz>,<hz>,…@<dwellMs>`: the mock's scanner hops. */
+	scanHops: { frequenciesHz: number[]; dwellMs: number } | null
 }
 
 /** The run cannot start or finish (exit 2); the message never holds a credential. */
@@ -197,6 +264,9 @@ export function parseActions(text: string): Action[] {
 export function parseOptions(argv: readonly string[]): Options {
 	const options: Options = {
 		target: "fake",
+		targetUrl: null,
+		knobFlags: [],
+		retuneCount: 100,
 		url: null,
 		accessDir: null,
 		tokenFile: null,
@@ -211,10 +281,17 @@ export function parseOptions(argv: readonly string[]): Options {
 		allowMeasure: false,
 		built: false,
 		flow: null,
+		scenarios: [],
+		retuneMs: [250],
+		frameLagMs: 0,
+		centreErrorShare: 0,
+		secondActor: null,
+		scanHops: null,
 	}
 	for (const arg of argv) {
 		const [flag = "", ...rest] = arg.split("=")
 		const value = rest.join("=")
+		if (KNOB_FLAGS.includes(flag)) options.knobFlags.push(flag)
 		if (flag === "--screenshot" && rest.length === 0) options.screenshot = true
 		else if (flag === "--measure" && rest.length === 0) options.measure = true
 		else if (flag === "--built" && rest.length === 0) options.built = true
@@ -229,16 +306,58 @@ export function parseOptions(argv: readonly string[]): Options {
 				value === "layout")
 		)
 			options.flow = value
-		else if (flag === "--seed-recordings" && /^\d{1,6}$/.test(value)) {
+		else if (flag === "--scenario" && value) {
+			const names = value === "all" ? [...SCENARIOS] : value.split(",")
+			const unknown = names.filter(n => !isScenario(n))
+			if (unknown.length > 0)
+				throw new CannotRun(
+					`Unknown scenario: ${unknown.join(", ")} (one of ${[...SCENARIOS, ...EXTRA_SCENARIOS].join(", ")}, or all)`,
+				)
+			options.scenarios = names.filter(isScenario)
+		} else if (flag === "--retune-ms" && /^\d{1,5}(,\d{1,5})*$/.test(value))
+			options.retuneMs = value.split(",").map(Number)
+		else if (flag === "--frame-lag-ms" && /^\d{1,5}$/.test(value))
+			options.frameLagMs = Number(value)
+		else if (
+			flag === "--centre-error-share" &&
+			/^(0(\.\d+)?|1(\.0+)?)$/.test(value)
+		)
+			options.centreErrorShare = Number(value)
+		else if (flag === "--second-actor" && /^\d{1,6}:-?\d{1,9}$/.test(value)) {
+			const [everyMs = 0, stepHz = 0] = value.split(":").map(Number)
+			if (everyMs <= 0 || stepHz === 0)
+				throw new CannotRun(
+					"--second-actor takes <everyMs>:<stepHz>, both non-zero",
+				)
+			options.secondActor = { everyMs, stepHz }
+		} else if (
+			flag === "--scan-hops" &&
+			/^\d{1,10}(,\d{1,10})*@\d{1,6}$/.test(value)
+		) {
+			const [list = "", dwell = "0"] = value.split("@")
+			const dwellMs = Number(dwell)
+			if (dwellMs <= 0)
+				throw new CannotRun(
+					"--scan-hops takes <hz>,<hz>,…@<dwellMs>, dwell over 0",
+				)
+			options.scanHops = { frequenciesHz: list.split(",").map(Number), dwellMs }
+		} else if (flag === "--seed-recordings" && /^\d{1,6}$/.test(value)) {
 			const n = Number(value)
 			if (n < 1 || n > SEED_RECORDINGS_MAX)
 				throw new CannotRun(
 					`--seed-recordings takes 1 to ${SEED_RECORDINGS_MAX}`,
 				)
 			options.seedRecordings = n
+		} else if (flag === "--retune-count" && /^\d{1,3}$/.test(value)) {
+			const n = Number(value)
+			if (n < 1 || n > 500) throw new CannotRun("--retune-count takes 1 to 500")
+			options.retuneCount = n
 		} else if (flag === "--target" && (value === "fake" || value === "live"))
 			options.target = value
-		else if (
+		else if (flag === "--target" && /^https?:\/\//.test(value)) {
+			options.target = "core"
+			options.targetUrl = value
+		} else if (
 			flag === "--gpu" &&
 			(value === "on" || value === "off" || value === "software")
 		)
@@ -277,6 +396,19 @@ export function parseOptions(argv: readonly string[]): Options {
 	)
 		throw new CannotRun(
 			`--flow=${options.flow} runs on --target=fake alone (it drives the web app's own mock core, changing its shared settings and playing its recordings)`,
+		)
+	if (options.target === "core") checkTargetMode(options)
+	else if (
+		options.scenarios.length > 0 &&
+		(options.target !== "fake" ||
+			options.flow !== null ||
+			options.built ||
+			options.seedRecordings > 0 ||
+			options.measure ||
+			options.actions.length > 0)
+	)
+		throw new CannotRun(
+			"--scenario runs alone on --target=fake (the dev server: the navigation trace is not in a production build)",
 		)
 	if (options.flow === "naming") {
 		if (options.route !== "" && options.route !== NAMING_ROUTE)
@@ -331,6 +463,127 @@ export function parseOptions(argv: readonly string[]): Options {
 			"--url, --access-dir and --token-file belong to --target=live",
 		)
 	return options
+}
+
+/** The mock's knob flags: none may come with --target=<core URL>. */
+export const KNOB_FLAGS: readonly string[] = [
+	"--retune-ms",
+	"--frame-lag-ms",
+	"--centre-error-share",
+	"--second-actor",
+	"--scan-hops",
+]
+
+/** Target mode's rules: scenarios only, no knob, no fake-target or live-target option, an explicit opt-in. */
+function checkTargetMode(options: Options): void {
+	if (options.scenarios.length === 0)
+		throw new CannotRun(
+			"--target=<core URL> runs --scenario only (target mode)",
+		)
+	if (options.knobFlags.length > 0)
+		throw new CannotRun(
+			`Target mode sets no mock knob: ${[...new Set(options.knobFlags)].join(", ")} belong to the fake target (the core's own latency is what it measures)`,
+		)
+	if (
+		options.flow !== null ||
+		options.built ||
+		options.seedRecordings > 0 ||
+		options.measure ||
+		options.actions.length > 0 ||
+		options.url !== null ||
+		options.accessDir !== null ||
+		options.tokenFile !== null ||
+		options.route !== ""
+	)
+		throw new CannotRun(
+			"Target mode takes --scenario, --retune-count, --gpu, --out and --screenshot only (no --flow, --do, --route, --built, --measure, --seed-recordings, --url, --access-dir or --token-file)",
+		)
+	if (process.env["WAVEKIT_UI_CHECK_LIVE"] !== "1")
+		throw new CannotRun(
+			"Target mode drives a core this run does not own: it is for the session that owns it (set WAVEKIT_UI_CHECK_LIVE=1). Lanes use the fake target.",
+		)
+	let target: URL
+	try {
+		target = new URL(options.targetUrl ?? "")
+	} catch {
+		throw new CannotRun("--target is not a URL")
+	}
+	if (
+		!(target.protocol === "http:" || target.protocol === "https:") ||
+		!TARGET_HOSTS.includes(target.hostname)
+	)
+		throw new CannotRun(
+			"--target must be a core on this machine: http(s) on localhost, 127.0.0.1 or [::1] (never a LAN or remote host)",
+		)
+	if (options.retuneCount > TARGET_MAX_RETUNES)
+		throw new CannotRun(
+			`Target mode takes --retune-count up to ${TARGET_MAX_RETUNES} (the run must fit its deadline: see the plan's arithmetic)`,
+		)
+}
+
+/** The hosts target mode drives: this machine's loopback alone. */
+const TARGET_HOSTS: readonly string[] = ["localhost", "127.0.0.1", "[::1]"]
+/** retune-100's cap in target mode: 200 × 3.2 s ≈ 11 min of the deadline. */
+export const TARGET_MAX_RETUNES = 200
+
+/**
+ * Target mode's deadline, worst case (ms): the start (dev server, page, reads) 3 min; per scenario run 2 min (a
+ * reload ≤ 60 s, the tuning typed back ≤ 3 × 10 s, the 1.5 s settle, the gesture ≤ 15 s and the 5.5 s release
+ * window: 112 s); retune-100's clicks 3.2 s each (a 3 s wait for the capture, the 150 ms rest, the click); the
+ * final restore 2 min.
+ */
+export function targetDeadline(options: Options): {
+	ms: number
+	arithmetic: string
+} {
+	const run = options.scenarios.filter(n => TARGET_UNSUPPORTED[n] === undefined)
+	const clicks = run.includes("retune-100") ? options.retuneCount : 0
+	const ms =
+		TARGET_START_MS +
+		run.length * TARGET_SCENARIO_MS +
+		clicks * TARGET_CLICK_MS +
+		TARGET_RESTORE_MS
+	return {
+		ms,
+		arithmetic: `deadline ${Math.round(ms / 1000)} s = start ${TARGET_START_MS / 1000} s + ${run.length} scenario(s) × ${TARGET_SCENARIO_MS / 1000} s + ${clicks} click(s) × ${TARGET_CLICK_MS / 1000} s + final restore ${TARGET_RESTORE_MS / 1000} s`,
+	}
+}
+const TARGET_START_MS = 180_000
+const TARGET_SCENARIO_MS = 120_000
+const TARGET_CLICK_MS = 3200
+const TARGET_RESTORE_MS = 120_000
+/** On a signal or the deadline: how long the start tuning may take to be typed back before the exit (ms). The
+ * reload and the recentres took 8.6 s at a load average of 50-100 and 15.7 s at 160-260 (the mock, this Mac,
+ * 2026-11-26); past this the plan's start tuning line is the hand restore. */
+export const ABORT_RESTORE_MS = 30_000
+
+/** What target mode will do, printed on stderr before it starts. */
+export function targetPlan(options: Options): string {
+	const origin = new URL(options.targetUrl ?? "").origin
+	const names = options.scenarios
+	const lines = [
+		`ui-check target mode: ${origin} (a core this run does not own)`,
+		"The harness sends GET requests only (the tuning it starts on, GET /api/tuner); every tune and reset is a UI gesture in the page,",
+		"and the page sends its tune commands itself (POST /api/tuner/<source>/frequency, PATCH /api/live-audio/config), counted per scenario.",
+		"Before each scenario it reloads the page and types the start tuning back in the tuner island (a recentre 1.5 capture widths away first when the centre lies inside the capture).",
+		"Scenarios:",
+		...names.map(n => {
+			const skip = TARGET_UNSUPPORTED[n]
+			const what = SCENARIO_GESTURES[n].replace(
+				/\bN\b/g,
+				String(options.retuneCount),
+			)
+			return skip !== undefined
+				? `  - ${n}: skipped (${skip})`
+				: `  - ${n}: ${what}`
+		}),
+		"It ends by typing the start tuning back in the tuner island, and compares the live-audio settings with the start's.",
+		"It does not start while a scan, sweep or hunt owns the receiver (GET /api/scanner/jobs), and stops if one starts.",
+		"The page's writes pass only as POST /api/tuner/<the start tuner>/frequency {hz} and PATCH /api/live-audio/config {offsetHz}; any other is blocked and fails its scenario.",
+		`On a signal or the deadline it stops the gestures and types the start tuning back (up to ${ABORT_RESTORE_MS / 1000} s) before it exits; the start tuning line below is for a hand restore.`,
+		`Retunes: at most ${TARGET_MAX_RETUNES}; ${targetDeadline(options).arithmetic}.`,
+	]
+	return lines.join("\n") + "\n"
 }
 
 /** Whether `path` is inside the repository checkout (screenshots never go there). */
@@ -472,6 +725,15 @@ export function lookHealthy(look: Look): boolean {
 	)
 }
 
+/** A flow judges its own steps. A failed view counts in every mode. */
+export function pageHealthy(
+	look: Look,
+	loadFailures: readonly string[],
+	flow?: boolean,
+): boolean {
+	return (flow ?? lookHealthy(look)) && loadFailures.length === 0
+}
+
 const readHealth = (page: Page): Promise<SpectrumHealth | null> =>
 	page.evaluate(
 		() =>
@@ -494,12 +756,75 @@ async function stripChange(page: Page): Promise<number> {
 	return n === 0 ? 0 : sum / n
 }
 
+/** Start counting again at the pairing reload, before the new document runs its first script. */
+export function pageErrors(page: Page) {
+	const consoleErrors: string[] = []
+	const failed = new Map<string, number>()
+	let requests = new WeakSet<Request>()
+	/** The navigation under way and its own failures: they belong to the new document. */
+	let leaving: Request | null = null
+	let leavingFailed: string[] = []
+	const count = (request: Request, reason: string | number) => {
+		// A cancelled request from the pairing page can finish after navigation.
+		if (!requests.has(request)) return
+		const key = `${request.method()} ${new URL(request.url()).pathname} ${reason}`
+		failed.set(key, (failed.get(key) ?? 0) + 1)
+		if (request === leaving) leavingFailed.push(key)
+	}
+	page.on("pageerror", error =>
+		consoleErrors.push(`uncaught: ${error.message}`),
+	)
+	page.on("console", message => {
+		if (message.type() === "error")
+			consoleErrors.push(message.text().slice(0, 300))
+	})
+	page.on("request", request => {
+		requests.add(request)
+		if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+			leaving = request
+			leavingFailed = []
+		}
+	})
+	page.on("requestfailed", request =>
+		count(request, request.failure()?.errorText ?? "failed"),
+	)
+	page.on("response", response => {
+		if (response.status() >= 400) count(response.request(), response.status())
+	})
+	const pairedDocument = () => {
+		leaving = null
+		return page.waitForEvent("framenavigated", {
+			predicate: frame => {
+				// Changing the history state also raises this event, in the old document.
+				if (frame !== page.mainFrame() || !leaving) return false
+				requests = new WeakSet([leaving])
+				leaving = null
+				failed.clear()
+				for (const key of leavingFailed) failed.set(key, 1)
+				consoleErrors.length = 0
+				return true
+			},
+			timeout: DRAW_WAIT_MS,
+		})
+	}
+	return { consoleErrors, failed, pairedDocument }
+}
+
+/** Bootstrap and drawing share one budget, even if the session probe beat the new bundle. */
+export async function waitForTrace(page: Page) {
+	const canvas = page.locator(".wk-plot-body canvas").first()
+	let hasPlot = false
+	const trace = await within(DRAW_WAIT_MS, async () => {
+		hasPlot = await canvas.isVisible()
+		return hasPlot && traceDrawn(page)
+	})
+	return { hasPlot, trace }
+}
+
 /** Looks at the plot. With `core` (the fake target) the test tone changes side to prove new rows are drawn. */
 async function look(page: Page, core: RealCore | null): Promise<Look> {
-	const hasPlot = (await page.locator(".wk-plot-body canvas").count()) > 0
-	if (hasPlot) await within(DRAW_WAIT_MS, () => traceDrawn(page))
+	const { hasPlot, trace } = await waitForTrace(page)
 	const before = await readHealth(page)
-	const trace = hasPlot && (await traceDrawn(page))
 	let waterfall: Look["waterfall"] = "empty"
 	if (hasPlot && core !== null) {
 		// the band read lies a little under the newest rows: wait until the waterfall has reached it
@@ -647,42 +972,272 @@ async function startBuiltServer(
 	}
 }
 
-/** /api, /health and /ws to the fake core, which sees the browser's host name on its own port. */
-function coreProxy(corePort: number): Record<string, ProxyOptions> {
-	const api = `http://${LOOPBACK}:${corePort}`
+/** /api, /health and /ws to the fake core, which sees the browser's host name on its own port; or (a URL, target
+ * mode) to that core, which sees its own host. */
+function coreProxy(core: number | string): Record<string, ProxyOptions> {
+	const api =
+		typeof core === "number"
+			? `http://${LOOPBACK}:${core}`
+			: new URL(core).origin
 	const withCorePort = (outgoing: ClientRequest, incoming: IncomingMessage) => {
+		if (typeof core !== "number") return
 		const host = incoming.headers.host
-		if (host) outgoing.setHeader("host", host.replace(/:\d+$/, `:${corePort}`))
+		if (host) outgoing.setHeader("host", host.replace(/:\d+$/, `:${core}`))
+	}
+	// target mode: targetProxyFilter read the body of a write it let through; it goes on from here
+	const withBody = (outgoing: ClientRequest, incoming: IncomingMessage) => {
+		const body = filteredBodies.get(incoming)
+		if (body !== undefined && body.length > 0) outgoing.write(body)
 	}
 	const entry = (target: string, ws: boolean): ProxyOptions => ({
 		target,
 		ws,
-		changeOrigin: false,
+		changeOrigin: typeof core !== "number",
 		configure: proxy => {
 			proxy.on("proxyReq", withCorePort)
+			proxy.on("proxyReq", withBody)
 			proxy.on("proxyReqWs", withCorePort)
 		},
 	})
 	return {
 		"/api": entry(api, false),
 		"/health": entry(api, false),
-		"/ws": entry(api.replace(/^http/, "ws"), true),
+		// target mode: relayCoreSockets carries /ws, filtering what the page sends. The entry stays, as an
+		// HTTP target with ws off, so web/vite.config.ts's own /ws proxy (merged in key by key) does not take the
+		// upgrade (Vite's proxy takes one only with ws on or a ws: target)
+		"/ws":
+			typeof core === "number"
+				? entry(api.replace(/^http/, "ws"), true)
+				: entry(api, false),
 	}
 }
 
-/** The dev server as `pnpm dev` runs it, proxying to the fake core, which sees the browser's host name on its own port. */
-async function startDevServer(
+/** The largest request body target mode's proxy filter reads (bytes): the two tune commands are a few dozen. */
+export const TARGET_BODY_MAX = 16 * 1024
+
+/** The bodies targetProxyFilter read and passed: the proxy writes them on (coreProxy's `withBody`). */
+const filteredBodies = new WeakMap<IncomingMessage, Buffer>()
+
+/**
+ * Target mode's second line behind the page's route guard, in the dev server ahead of its `/api` proxy: reads go
+ * on; a write is read whole (up to TARGET_BODY_MAX) and goes on only as one of the two tune commands
+ * (`guard.proxyRequest`, the same verdict as the page's route guard), any other is answered 403 and recorded.
+ * It holds whatever reaches the dev server (a worker, the harness, anything the page's route did not see).
+ */
+export function targetProxyFilter(
+	guard: Pick<TargetWriteGuard, "proxyRequest">,
+): (req: IncomingMessage, res: ServerResponse, next: () => void) => void {
+	return (req, res, next) => {
+		const method = (req.method ?? "GET").toUpperCase()
+		if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+			next()
+			return
+		}
+		const url = req.url ?? ""
+		const chunks: Buffer[] = []
+		let size = 0
+		const refuse = () => {
+			if (res.headersSent) return
+			res.statusCode = 403
+			res.setHeader("content-type", "application/json")
+			res.end(
+				JSON.stringify({
+					error: "Forbidden",
+					message: "ui-check target mode passes only the two tune commands",
+				}),
+			)
+		}
+		req.on("data", (chunk: Buffer) => {
+			size += chunk.length
+			if (size <= TARGET_BODY_MAX) chunks.push(chunk)
+		})
+		req.on("error", () => {
+			guard.proxyRequest(method, url, null, true)
+			refuse()
+		})
+		req.on("end", () => {
+			const tooLarge = size > TARGET_BODY_MAX
+			const body = Buffer.concat(chunks)
+			if (!guard.proxyRequest(method, url, body.toString("utf8"), tooLarge)) {
+				refuse()
+				return
+			}
+			filteredBodies.set(req, body)
+			next()
+		})
+	}
+}
+
+/** The dev server plugin that puts targetProxyFilter ahead of every other middleware (the proxy included). */
+function targetFilterPlugin(guard: TargetWriteGuard): Plugin {
+	return {
+		name: "ui-check-target-write-filter",
+		enforce: "pre",
+		configureServer(server) {
+			// a configureServer hook's middleware comes before Vite's own (its proxy among them)
+			server.middlewares.use(targetProxyFilter(guard))
+		},
+	}
+}
+
+/** Close codes a WebSocket endpoint may send (RFC 6455 7.4): the others (1005, 1006, 1015…) are only reported. */
+const sendableClose = (code: number) =>
+	(code >= 1000 && code <= 1003) ||
+	(code >= 1007 && code <= 1014) ||
+	(code >= 3000 && code <= 4999)
+
+/**
+ * Target mode's `/ws` (in place of the dev server's proxy): each socket the page opens, from the page or one of its
+ * workers (the events and spectrum sockets live in workers, which Playwright's routeWebSocket does not see), is
+ * relayed to the core here. What the core sends reaches the page untouched; what the page sends goes on only when
+ * `guard.socketMessage` allows it (its subscriptions), the rest is dropped and recorded as a blocked write.
+ * Returns the stop (it ends every relayed socket).
+ */
+export function relayCoreSockets(
+	httpServer: Pick<Server, "on" | "off">,
+	core: string,
+	guard: Pick<TargetWriteGuard, "socketOpened" | "socketMessage">,
+): () => void {
+	const wss = new WebSocketServer({ noServer: true })
+	const upstreamOrigin = new URL(core).origin.replace(/^http/, "ws")
+	const onUpgrade = (
+		request: IncomingMessage,
+		socket: Duplex,
+		head: Buffer,
+	) => {
+		const url = request.url ?? ""
+		// the proxy's own match (a prefix); the HMR socket and anything else are the dev server's
+		if (!url.startsWith("/ws")) return
+		const path = new URL(url, "http://relay").pathname
+		wss.handleUpgrade(request, socket, head, client => {
+			const headers: Record<string, string> = {}
+			for (const name of ["origin", "cookie", "user-agent"]) {
+				const value = request.headers[name]
+				if (typeof value === "string") headers[name] = value
+			}
+			// the path alone: the upstream is always the core's origin
+			const upstream = new WebSocket(upstreamOrigin + url, { headers })
+			const pending: { data: string | Buffer; binary: boolean }[] = []
+			client.on("message", (data: RawData, binary: boolean) => {
+				const bytes = Buffer.isBuffer(data)
+					? data
+					: Array.isArray(data)
+						? Buffer.concat(data)
+						: Buffer.from(data)
+				const message = binary ? bytes : bytes.toString("utf8")
+				if (!guard.socketMessage(path, message)) return
+				if (upstream.readyState === WebSocket.OPEN)
+					upstream.send(message, { binary })
+				else if (upstream.readyState === WebSocket.CONNECTING)
+					pending.push({ data: message, binary })
+			})
+			upstream.on("open", () => {
+				// counted once the core answered: a socket that never reached it is not relayed
+				guard.socketOpened()
+				for (const { data, binary } of pending.splice(0))
+					upstream.send(data, { binary })
+			})
+			upstream.on("message", (data: RawData, binary: boolean) => {
+				if (client.readyState === WebSocket.OPEN) client.send(data, { binary })
+			})
+			upstream.on("close", (code: number, reason: Buffer) => {
+				if (sendableClose(code)) client.close(code, reason)
+				else client.terminate()
+			})
+			client.on("close", (code: number, reason: Buffer) => {
+				if (upstream.readyState === WebSocket.OPEN)
+					upstream.close(sendableClose(code) ? code : 1000, reason)
+				else upstream.terminate()
+			})
+			upstream.on("error", () => client.terminate())
+			client.on("error", () => upstream.terminate())
+		})
+	}
+	httpServer.on("upgrade", onUpgrade)
+	return () => {
+		httpServer.off("upgrade", onUpgrade)
+		for (const client of wss.clients) client.terminate()
+		wss.close()
+	}
+}
+
+/** The signals that end a run: each goes through giveUp alone (main), never a library's own handler. */
+export const END_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+type EndSignal = (typeof END_SIGNALS)[number]
+type AnyListener = (...args: unknown[]) => void
+/** The process's signal listeners and stdin's `end` listeners (raw: a once wrapper as registered). */
+export interface ListenerSnapshot {
+	signals: Record<EndSignal, readonly AnyListener[]>
+	stdinEnd: readonly AnyListener[]
+}
+
+export function listenerSnapshot(): ListenerSnapshot {
+	const signals = {} as Record<EndSignal, readonly AnyListener[]>
+	for (const signal of END_SIGNALS)
+		signals[signal] = process.rawListeners(signal) as AnyListener[]
+	return {
+		signals,
+		stdinEnd: process.stdin.rawListeners("end") as AnyListener[],
+	}
+}
+
+/** The listeners added since `before`, as `SIGTERM`, `stdin end`… one entry each. */
+export function foreignListeners(before: ListenerSnapshot): string[] {
+	const now = listenerSnapshot()
+	const added: string[] = []
+	for (const signal of END_SIGNALS)
+		for (const l of now.signals[signal])
+			if (!before.signals[signal].includes(l)) added.push(signal)
+	for (const l of now.stdinEnd)
+		if (!before.stdinEnd.includes(l)) added.push("stdin end")
+	return added
+}
+
+/** Removes the listeners added since `before` (a library's exit on a signal or stdin's end); returns what it removed. */
+export function dropForeignListeners(before: ListenerSnapshot): string[] {
+	const now = listenerSnapshot()
+	const dropped: string[] = []
+	for (const signal of END_SIGNALS)
+		for (const l of now.signals[signal])
+			if (!before.signals[signal].includes(l)) {
+				process.off(signal, l)
+				dropped.push(signal)
+			}
+	for (const l of now.stdinEnd)
+		if (!before.stdinEnd.includes(l)) {
+			process.stdin.off("end", l)
+			dropped.push("stdin end")
+		}
+	return dropped
+}
+
+/**
+ * The dev server as `pnpm dev` runs it, proxying to the fake core, which sees the browser's host name on its own port.
+ * Vite's dev server exits the process on SIGTERM (and when stdin ends) through its own listeners, which would
+ * skip giveUp and target mode's restore: they are removed once it listens. Middleware mode would not add them,
+ * but it drops the dev server's own HTTP server, which the `/ws` proxy's upgrade handling and the HMR socket
+ * hang off; removing two listeners keeps the server exactly as `pnpm dev` runs it.
+ */
+export async function startDevServer(
 	port: number,
-	corePort: number,
+	corePort: number | string,
 	cacheDir: string,
-): Promise<ViteDevServer> {
+	guard: TargetWriteGuard | null = null,
+): Promise<{ close(): Promise<void> }> {
 	assertAllowedPort(port)
-	assertAllowedPort(corePort)
+	// target mode's core is the operator's: its port is theirs to name
+	if (typeof corePort === "number") assertAllowedPort(corePort)
 	const { createServer } = await import("vite")
+	const before = listenerSnapshot()
 	const server = await createServer({
 		root: webRoot,
 		logLevel: "silent",
 		cacheDir,
+		// target mode: every write that reaches the dev server passes the same verdict as the page's
+		plugins:
+			typeof corePort === "string" && guard !== null
+				? [targetFilterPlugin(guard)]
+				: [],
 		server: {
 			host: LOOPBACK,
 			port,
@@ -690,8 +1245,22 @@ async function startDevServer(
 			proxy: coreProxy(corePort),
 		},
 	})
+	const stopRelay =
+		typeof corePort === "string" && guard !== null && server.httpServer
+			? relayCoreSockets(server.httpServer as Server, corePort, guard)
+			: null
+	if (typeof corePort === "string" && stopRelay === null)
+		throw new CannotRun(
+			"Target mode needs the dev server's own HTTP server for /ws",
+		)
 	await server.listen()
-	return server
+	dropForeignListeners(before)
+	return {
+		close: async () => {
+			stopRelay?.()
+			await server.close()
+		},
+	}
 }
 
 const GPU_ARGS: Readonly<Record<Options["gpu"], string[]>> = {
@@ -708,15 +1277,62 @@ export function formatReport(report: Record<string, unknown>): string {
 	return `{\n${lines.join(",\n")}\n}`
 }
 
+/** What an abort (a signal, the deadline) runs before the process exits: target mode's tuning restore. */
+export class AbortHooks {
+	private readonly hooks = new Set<() => Promise<unknown>>()
+
+	/** Adds a hook; returns its removal. */
+	add(hook: () => Promise<unknown>): () => void {
+		this.hooks.add(hook)
+		return () => {
+			this.hooks.delete(hook)
+		}
+	}
+
+	get size(): number {
+		return this.hooks.size
+	}
+
+	/** Runs every hook at once, bounded by `ms`: what each returned, or why it did not. */
+	async run(ms: number): Promise<{ results: unknown[]; timedOut: boolean }> {
+		const results: unknown[] = []
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const all = Promise.all(
+			[...this.hooks].map(hook =>
+				hook().then(
+					value => {
+						results.push(value)
+					},
+					(error: unknown) => {
+						results.push({
+							error: error instanceof Error ? error.message : String(error),
+						})
+					},
+				),
+			),
+		).then(() => false)
+		const timeout = new Promise<boolean>(resolve => {
+			timer = setTimeout(() => resolve(true), ms)
+		})
+		const timedOut = await Promise.race([all, timeout])
+		clearTimeout(timer)
+		return { results, timedOut }
+	}
+}
+
 export async function run(
 	options: Options,
 	pairing: Pairing = new Pairing(),
+	aborts: AbortHooks = new AbortHooks(),
 ): Promise<{
 	report: Record<string, unknown>
 	healthy: boolean
 	/** Unhealthy only because a layout cell was not observed (exit 3). */
 	unobserved: boolean
 }> {
+	const listenersAtStart = listenerSnapshot()
+	/** Target mode: what the page may write (HTTP routes, the /ws relay). */
+	const writeGuard = new TargetWriteGuard()
 	const exe = chromiumPath()
 	if (exe === null)
 		throw new CannotRun(
@@ -735,12 +1351,16 @@ export async function run(
 	let mock: { close(): Promise<void> } | null = null
 	let mockAudioPort = 0
 	let mockApi = ""
+	let mockNav: ScenarioMock | null = null
 	let dev: { close(): Promise<void> } | null = null
 	let browser: Browser | null = null
 	try {
 		let base: string
 		let token: string | null = null
-		if (options.flow !== null) {
+		if (
+			options.flow !== null ||
+			(options.scenarios.length > 0 && options.target === "fake")
+		) {
 			// the web app's mock core, in this process: it plays live audio without csdr (legacy access)
 			const port = await loopbackPort()
 			const apiPort = await loopbackPort()
@@ -759,6 +1379,10 @@ export async function run(
 					: {}),
 			})
 			mockApi = `http://${LOOPBACK}:${apiPort}`
+			mockNav = {
+				setNavKnobs: knobs => server.setNavKnobs(knobs),
+				takeNavFrames: () => server.takeNavFrames(),
+			}
 			await server.listen()
 			mock = {
 				close: async () => {
@@ -771,6 +1395,29 @@ export async function run(
 				},
 			}
 			dev = await startDevServer(port, apiPort, join(scratch, "vite"))
+		} else if (options.target === "core") {
+			// a scan, sweep or hunt owns the receiver: no start (a GET, straight to the core)
+			const owner = await receiverOwner(
+				harnessHttp(new URL(options.targetUrl ?? "").origin, "target"),
+			).catch((error: unknown) => {
+				throw new CannotRun(
+					error instanceof Error ? error.message : "cannot read the scanner",
+				)
+			})
+			if (owner !== null)
+				throw new CannotRun(
+					`${owner} owns the receiver: target mode does not start while a scan, sweep or hunt runs (stop it, or wait for it to end)`,
+				)
+			const port = await loopbackPort()
+			assertAllowedPort(port)
+			base = `http://${LOOPBACK}:${port}/`
+			process.stderr.write(targetPlan(options))
+			dev = await startDevServer(
+				port,
+				options.targetUrl ?? "",
+				join(scratch, "vite"),
+				writeGuard,
+			)
 		} else if (options.target === "fake") {
 			const port = await loopbackPort()
 			base = `http://${LOOPBACK}:${port}/`
@@ -829,6 +1476,11 @@ export async function run(
 		browser = await chromium.launch({
 			executablePath: exe,
 			headless: true,
+			// a signal ends the run through giveUp (main), which restores target mode's tuning with this browser:
+			// Playwright's own handlers would close it and exit first
+			handleSIGINT: false,
+			handleSIGTERM: false,
+			handleSIGHUP: false,
 			// The flow's first Listen is a real click; the autoplay policy keeps a headless audio context from
 			// staying suspended. The fake audio output renders on a timer: on the machine's real output device,
 			// headless Chrome left about one run in three with a "running" context whose currentTime stopped
@@ -847,7 +1499,27 @@ export async function run(
 			// wide: the tuned card must not lie over the waterfall columns the look reads
 			viewport: { width: 2000, height: 900 },
 		})
-		if (options.target === "fake") {
+		if (options.target === "core") {
+			// target mode: the page reaches the dev server alone (its proxy is the one way to the core)
+			const own = (href: string) => {
+				const url = new URL(href)
+				return url.hostname === LOOPBACK && url.port === new URL(base).port
+			}
+			// and its writes pass only as the two tune commands (nav-scenarios.ts targetWriteVerdict)
+			await context.route("**/*", route =>
+				own(route.request().url()) ? writeGuard.handle(route) : route.abort(),
+			)
+			await context.routeWebSocket(
+				url => !own(url.href),
+				ws => ws.close(),
+			)
+			// nothing but giveUp may end this run on a signal: no library listener added since the run began
+			const foreign = foreignListeners(listenersAtStart)
+			if (foreign.length > 0)
+				throw new CannotRun(
+					`Target mode found exit listeners it did not install (${foreign.join(", ")}): a signal would skip the tuning restore`,
+				)
+		} else if (options.target === "fake") {
 			// only this machine, and never a port of the live receiver or its tools (harness.ts)
 			const allowed = (href: string) => {
 				const url = new URL(href)
@@ -864,30 +1536,17 @@ export async function run(
 			)
 		}
 		const page = await context.newPage()
-		const consoleErrors: string[] = []
-		const failed = new Map<string, number>()
-		const count = (key: string) => failed.set(key, (failed.get(key) ?? 0) + 1)
-		page.on("pageerror", error =>
-			consoleErrors.push(`uncaught: ${error.message}`),
-		)
-		page.on("console", message => {
-			if (message.type() === "error")
-				consoleErrors.push(message.text().slice(0, 300))
-		})
-		page.on("requestfailed", request =>
-			count(
-				`${request.method()} ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? "failed"}`,
-			),
-		)
-		page.on("response", response => {
-			if (response.status() >= 400)
-				count(
-					`${response.request().method()} ${new URL(response.url()).pathname} ${response.status()}`,
-				)
-		})
+		const { failed, consoleErrors, pairedDocument } = pageErrors(page)
 		await page.goto(base + options.route, { waitUntil: "load" })
 		await page.locator("#root > *").first().waitFor({ timeout: DRAW_WAIT_MS })
 
+		const shots: string[] = []
+		const shoot = async (name: string) => {
+			if (shotDir === null) return
+			const file = join(shotDir, `${name}.png`)
+			await page.screenshot({ path: file })
+			shots.push(file)
+		}
 		// access: legacy, or protected and paired or not
 		const access = await page.evaluate(async () => {
 			const bootstrap = await fetch("/api/access/bootstrap")
@@ -901,6 +1560,10 @@ export async function run(
 					? "protected"
 					: `refused (HTTP ${access.bootstrap})`
 		let pairedByRun = false
+		if (options.target === "core" && mode !== "legacy")
+			throw new CannotRun(
+				`Target mode runs on a core in legacy access only: pairing would be a write (access ${mode})`,
+			)
 		if (mode === "protected" && !access.paired) {
 			let code: string
 			if (core !== null) code = await core.pairingCode()
@@ -923,11 +1586,19 @@ export async function run(
 					)
 				code = body.code
 			}
-			await page
-				.locator("button.wkf-conn-chip")
-				.click({ timeout: DRAW_WAIT_MS })
-			await page.getByPlaceholder("ABCDE-FGHIJ").fill(code)
-			await page.getByPlaceholder("Kitchen tablet").fill(DEVICE_NAME)
+			const codeField = page.locator("input[data-wk-pair]")
+			await codeField.waitFor({ timeout: DRAW_WAIT_MS })
+			await shoot("0-pairing")
+			await codeField.fill(code)
+			// the page pairs under the default name: this run's device carries its own
+			await page.route("**/api/access/pair", route =>
+				route.continue({
+					postData: JSON.stringify({
+						...(route.request().postDataJSON() as object),
+						name: DEVICE_NAME,
+					}),
+				}),
+			)
 			pairing.readDeviceId = () =>
 				page.evaluate(async () => {
 					const session = await fetch("/api/access/session")
@@ -949,7 +1620,10 @@ export async function run(
 			}
 			// from the click on, a device may exist: it is revoked however this run ends
 			pairing.submitted = true
-			await page.locator('button[type="submit"]').click()
+			await Promise.all([
+				pairedDocument(),
+				page.locator('button[type="submit"]').click(),
+			])
 			await within(DRAW_WAIT_MS, async () => {
 				pairing.deviceId = (await pairing.readDeviceId?.()) ?? null
 				return pairing.deviceId !== null
@@ -959,18 +1633,8 @@ export async function run(
 			if (process.env["WAVEKIT_UI_CHECK_FAULT"] === "after-pairing")
 				throw new Error("fault injected after pairing")
 			pairedByRun = true
-			// what failed before the browser was paired is the pairing chip's business, not a finding
-			failed.clear()
-			consoleErrors.length = 0
 		}
 
-		const shots: string[] = []
-		const shoot = async (name: string) => {
-			if (shotDir === null) return
-			const file = join(shotDir, `${name}.png`)
-			await page.screenshot({ path: file })
-			shots.push(file)
-		}
 		// a panel route: wait for the catalogue the run seeded, then what the panel shows
 		const panelTitle = panelOfRoute(options.route)
 		if (
@@ -1025,7 +1689,7 @@ export async function run(
 		}
 		let naming: NamingReport | null = null
 		if (options.flow === "naming") {
-			naming = await namingFlow(page)
+			naming = await namingFlow(page, shoot)
 			await shoot("2-naming")
 		}
 		let notices: NoticesReport | null = null
@@ -1044,6 +1708,44 @@ export async function run(
 			layout = await layoutFlow(page, mockApi)
 			await shoot("2-layout")
 		}
+		let scenarios: ScenarioReport | null = null
+		if (options.scenarios.length > 0) {
+			const nav = mockNav
+			let outDir: string | null = null
+			if (options.out !== null) {
+				outDir = resolve(options.out)
+				if (await insideRepository(outDir))
+					throw new CannotRun("Traces are never saved inside the repository")
+				await mkdir(outDir, { recursive: true })
+			}
+			const targetMode = options.target === "core"
+			scenarios = await runScenarios(page, {
+				base,
+				names: options.scenarios,
+				retuneMs: options.retuneMs,
+				knobs: {
+					frameLagMs: options.frameLagMs,
+					centreErrorShare: options.centreErrorShare,
+					secondActor: options.secondActor,
+					scanHops: options.scanHops,
+				},
+				mock: targetMode ? null : nav,
+				// target mode: the harness reads through the dev server's proxy, as the page does
+				http: harnessHttp(
+					targetMode ? new URL(base).origin : mockApi,
+					targetMode ? "target" : "mock",
+				),
+				retuneCount: options.retuneCount,
+				outDir,
+				...(targetMode
+					? {
+							guard: writeGuard,
+							onAbort: (hook: () => Promise<unknown>) => aborts.add(hook),
+							log: (line: string) => process.stderr.write(line + "\n"),
+						}
+					: {}),
+			})
+		}
 		const last = options.actions.length > 0 ? await look(page, core) : null
 		if (last !== null) await shoot("2-after-actions")
 		const panelAfter =
@@ -1061,57 +1763,57 @@ export async function run(
 			await shoot("3-after-measure")
 		}
 
+		const loadFailures = await settleLoadFailures(page, FAILURE_WAIT_MS)
 		// what the page logged and failed, before the run's own sign-out adds to it
 		const errors = [...consoleErrors]
 		const failures = [...failed].map(([what, times]) => ({ what, times }))
 		// leave no device behind (the finally below does the same when the run ends early)
 		const revoked = await pairing.revoke()
 		const final = last ?? first
-		// the Listen flow judges the flow (the mock's spectrum is not the look's fake tone)
+		const flow =
+			scenarios ??
+			listen ??
+			play ??
+			transmission ??
+			hints ??
+			naming ??
+			notices ??
+			layout
 		const healthy =
-			(listen !== null
-				? listen.ok
-				: play !== null
-					? play.ok
-					: transmission !== null
-						? transmission.ok
-						: hints !== null
-							? hints.ok
-							: naming !== null
-								? naming.ok
-								: notices !== null
-									? notices.ok
-									: layout !== null
-										? layout.ok
-										: lookHealthy(final)) &&
+			pageHealthy(final, loadFailures, flow?.ok) &&
 			!errors.some(text => text.startsWith("uncaught:")) &&
 			revoked !== false
 		const report: Record<string, unknown> = {
 			healthy,
 			summary:
-				listen !== null
-					? `listen: ${listen.ok ? "ok" : "FAILED"}, ${listen.title}, ${listen.attaches} attach(es); ${summaryLine(final)}`
-					: transmission !== null
-						? `transmission: ${transmission.status}, ${Object.values(transmission.steps).filter(Boolean).length} of ${Object.keys(transmission.steps).length} steps; ${summaryLine(final)}`
-						: play !== null
-							? `play: ${play.ok ? "ok" : "FAILED"}, ${play.steps.filter(s => s.ok).length} of ${play.steps.length} steps; ${summaryLine(final)}`
-							: hints !== null
-								? `hints: ${hints.ok ? "ok" : "FAILED"}, ${hints.cases.filter(c => c.ok).length}/${hints.cases.length} cases, marks ${Object.entries(
-										hints.reached,
-									)
-										.map(([v, n]) => `${v} ${n}/${hints?.marks[v] ?? 0}`)
-										.join(", ")}; ${summaryLine(final)}`
-								: naming !== null
-									? `naming: ${naming.ok ? "ok" : "FAILED"}, ${naming.steps.filter(s => s.ok).length}/${naming.steps.length} steps; ${summaryLine(final)}`
-									: notices !== null
-										? `notices: ${notices.ok ? "ok" : "FAILED"}, ${notices.steps.filter(s => s.ok).length}/${notices.steps.length} steps, layouts ${notices.layouts.map(l => `${l.viewport} ${l.ok ? "clear" : "OVERLAP"}`).join(", ")}`
-										: layout !== null
-											? `layout: ${layout.status === "infra-unobserved" ? `INFRA-UNOBSERVED (${layout.infra.length} cell(s) the host painted too few frames for)` : layout.ok ? "ok" : "FAILED"}, ${layout.cells.filter(c => c.violations.length === 0).length}/${layout.cells.length} cells clear, ${layout.moved.length} moved, ${layout.frames.length} frame overlaps`
-											: summaryLine(final),
+				scenarios !== null
+					? `scenarios: ${scenarios.results.filter(r => r.ok).length}/${scenarios.results.length} ran`
+					: listen !== null
+						? `listen: ${listen.ok ? "ok" : "FAILED"}, ${listen.title}, ${listen.attaches} attach(es); ${summaryLine(final)}`
+						: transmission !== null
+							? `transmission: ${transmission.status}, ${Object.values(transmission.steps).filter(Boolean).length} of ${Object.keys(transmission.steps).length} steps; ${summaryLine(final)}`
+							: play !== null
+								? `play: ${play.ok ? "ok" : "FAILED"}, ${play.steps.filter(s => s.ok).length} of ${play.steps.length} steps; ${summaryLine(final)}`
+								: hints !== null
+									? `hints: ${hints.ok ? "ok" : "FAILED"}, ${hints.cases.filter(c => c.ok).length}/${hints.cases.length} cases, marks ${Object.entries(
+											hints.reached,
+										)
+											.map(([v, n]) => `${v} ${n}/${hints?.marks[v] ?? 0}`)
+											.join(", ")}; ${summaryLine(final)}`
+									: naming !== null
+										? `naming: ${naming.ok ? "ok" : "FAILED"}, ${naming.steps.filter(s => s.ok).length}/${naming.steps.length} steps; ${summaryLine(final)}`
+										: notices !== null
+											? `notices: ${notices.ok ? "ok" : "FAILED"}, ${notices.steps.filter(s => s.ok).length}/${notices.steps.length} steps, layouts ${notices.layouts.map(l => `${l.viewport} ${l.ok ? "clear" : "OVERLAP"}`).join(", ")}`
+											: layout !== null
+												? `layout: ${layout.status === "infra-unobserved" ? `INFRA-UNOBSERVED (${layout.infra.length} cell(s) the host painted too few frames for)` : layout.ok ? "ok" : "FAILED"}, ${layout.cells.filter(c => c.violations.length === 0).length}/${layout.cells.length} cells clear, ${layout.moved.length} moved, ${layout.frames.length} frame overlaps`
+												: summaryLine(final),
 			target: {
 				kind: options.target,
 				url: base + options.route,
 				gpu: options.gpu,
+				...(options.target === "core"
+					? { routedSockets: writeGuard.routedSockets }
+					: {}),
 			},
 			access: {
 				mode,
@@ -1122,6 +1824,7 @@ export async function run(
 			},
 			consoleErrors: errors,
 			failedRequests: failures,
+			loadFailures,
 			spectrum: first,
 			...(panel !== null ? { panel } : {}),
 			...(last !== null ? { actions: done, spectrumAfterActions: last } : {}),
@@ -1134,12 +1837,17 @@ export async function run(
 			...(naming !== null ? { naming } : {}),
 			...(notices !== null ? { notices } : {}),
 			...(layout !== null ? { layout } : {}),
+			...(scenarios !== null ? { scenarios } : {}),
 			screenshots: shots,
 		}
+		if (loadFailures.length)
+			report["summary"] =
+				`NOT LOADED: ${loadFailures.join(" | ")}; ${String(report["summary"])}`
 		// unobserved, not unhealthy: every other check passed and the layout saw no violation, but too few frames
 		const unobserved =
 			!healthy &&
 			layout?.status === "infra-unobserved" &&
+			loadFailures.length === 0 &&
 			!errors.some(text => text.startsWith("uncaught:")) &&
 			revoked !== false
 		return { report, healthy, unobserved }
@@ -1166,47 +1874,137 @@ const MEASURE_DEADLINE_MS = 15 * 60_000
 /** With --flow=layout: 4 viewports, each waiting up to 15 s for a link notice's onset and opening 5 drawer states
  * (about 5 minutes on a loaded host, the dev server's start included). */
 const LAYOUT_DEADLINE_MS = 12 * 60_000
+/** With --scenario: per scenario and latency, a reload, a settle, the gesture and the 5.5 s release window. */
+const SCENARIO_DEADLINE_MS = 30 * 60_000
+
+/**
+ * Ends the process on a signal or the deadline: first the abort hooks (target mode types the start tuning back,
+ * bounded by ABORT_RESTORE_MS), then the pairing's revoke, then the report and exit 2.
+ */
+export async function giveUp(
+	why: string,
+	pairing: Pairing,
+	aborts: AbortHooks,
+	write: (text: string) => void = text => process.stdout.write(text),
+	exit: (code: number) => void = code => process.exit(code),
+): Promise<void> {
+	const restore = aborts.size > 0 ? await aborts.run(ABORT_RESTORE_MS) : null
+	await pairing.revoke().catch(() => false)
+	write(
+		formatReport({
+			healthy: false,
+			cannotRun: why,
+			revokedAtEnd: pairing.revoked,
+			...(restore !== null
+				? {
+						restoreOnAbort: restore.timedOut
+							? `not finished after ${ABORT_RESTORE_MS / 1000} s: restore by hand from the start tuning line`
+							: restore.results,
+					}
+				: {}),
+		}) + "\n",
+	)
+	exit(2)
+}
+
+/** The run's one ending (signals, the deadline, a crash, the wrapper gone): the first runs giveUp, the rest wait for it. */
+export function endOnce(
+	pairing: Pairing,
+	aborts: AbortHooks,
+	write?: (text: string) => void,
+	exit?: (code: number) => void,
+): (why: string) => void {
+	let ending = false
+	return why => {
+		if (ending) return
+		ending = true
+		void giveUp(why, pairing, aborts, write, exit)
+	}
+}
+
+/**
+ * Ends the run on a crash the run's own try did not catch (an uncaught exception, an unhandled rejection: a throw
+ * in a page or socket callback) the way a signal does: `end`, which is giveUp's single, bounded restore, then
+ * exit 2 with a report whose `cannotRun` starts "Crashed". Returns the removal.
+ */
+export function installCrashHandlers(
+	target: Pick<NodeJS.Process, "on" | "off">,
+	end: (why: string) => void,
+): () => void {
+	const text = (error: unknown) =>
+		error instanceof Error
+			? (error.message.split("\n")[0] ?? "")
+			: String(error)
+	const onException = (error: unknown) =>
+		end(`Crashed (uncaught exception): ${text(error)}`)
+	const onRejection = (reason: unknown) =>
+		end(`Crashed (unhandled rejection): ${text(reason)}`)
+	target.on("uncaughtException", onException)
+	target.on("unhandledRejection", onRejection)
+	return () => {
+		target.off("uncaughtException", onException)
+		target.off("unhandledRejection", onRejection)
+	}
+}
 
 async function main(): Promise<void> {
 	const pairing = new Pairing()
-	/** Ends the process after revoking what was paired: a signal, or the deadline. */
-	const giveUp = (why: string) => {
-		void pairing
-			.revoke()
-			.catch(() => false)
-			.then(() => {
-				process.stdout.write(
-					formatReport({
-						healthy: false,
-						cannotRun: why,
-						revokedAtEnd: pairing.revoked,
-					}) + "\n",
-				)
-				process.exit(2)
-			})
+	const aborts = new AbortHooks()
+	let options: Options
+	try {
+		options = parseOptions(process.argv.slice(2))
+	} catch (error) {
+		process.stdout.write(
+			formatReport({
+				healthy: false,
+				cannotRun:
+					error instanceof CannotRun
+						? error.message
+						: `ui-check failed: ${error instanceof Error ? error.message.split("\n")[0] : "unknown error"}`,
+				revokedAtEnd: null,
+			}) + "\n",
+		)
+		process.exitCode = 2
+		return
 	}
-	process.once("SIGINT", () => giveUp("Interrupted"))
-	process.once("SIGTERM", () => giveUp("Terminated"))
-	const limit = process.argv.includes("--measure")
-		? MEASURE_DEADLINE_MS
-		: process.argv.includes("--flow=layout")
-			? LAYOUT_DEADLINE_MS
-			: DEADLINE_MS
+	const end = endOnce(pairing, aborts)
+	// on, not once: a second signal (Ctrl-C reaches scripts/ui-check.mjs and this process, which forwards it)
+	// must not take the default exit while giveUp restores
+	process.on("SIGINT", () => end("Interrupted"))
+	process.on("SIGTERM", () => end("Terminated"))
+	process.on("SIGHUP", () => end("Hung up"))
+	installCrashHandlers(process, end)
+	// scripts/ui-check.mjs runs this in its own process group and holds an IPC channel to it: the channel closing
+	// means the wrapper went (killed, crashed) and nobody forwards a Ctrl-C any more, so the run ends, restoring
+	// first, instead of driving a core alone. Unreferenced: it must not keep a finished run alive.
+	if (process.channel) {
+		process.channel.unref()
+		process.on("disconnect", () =>
+			end("The scripts/ui-check.mjs wrapper went away"),
+		)
+	}
+	const limit =
+		options.target === "core"
+			? targetDeadline(options).ms
+			: options.measure
+				? MEASURE_DEADLINE_MS
+				: options.scenarios.length > 0
+					? SCENARIO_DEADLINE_MS
+					: options.flow === "layout"
+						? LAYOUT_DEADLINE_MS
+						: DEADLINE_MS
 	const deadline = setTimeout(
-		() => giveUp(`Not finished after ${limit / 1000} s`),
+		() => end(`Not finished after ${limit / 1000} s`),
 		limit,
 	)
 	try {
-		const { report, healthy, unobserved } = await run(
-			parseOptions(process.argv.slice(2)),
-			pairing,
-		)
+		const { report, healthy, unobserved } = await run(options, pairing, aborts)
 		process.stdout.write(formatReport(report) + "\n")
 		process.stderr.write(String(report["summary"]) + "\n")
 		process.exitCode = healthy ? 0 : unobserved ? 3 : 1
 	} catch (error) {
 		const message =
-			error instanceof CannotRun
+			error instanceof CannotRun || error instanceof ReceiverOwned
 				? error.message
 				: `ui-check failed: ${error instanceof Error ? error.message.split("\n")[0] : "unknown error"}`
 		process.stdout.write(

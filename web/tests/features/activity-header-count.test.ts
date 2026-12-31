@@ -88,12 +88,12 @@ function setup() {
 			total: s.total,
 			truncated: s.countsTruncated,
 			chip: s.chip,
-			column: false,
+			loaded: false,
 			events: 2,
 			more: true,
 		})
 	}
-	return { c, facets, header, held, release: () => release?.() }
+	return { c, sockets, facets, header, held, release: () => release?.() }
 }
 
 describe("activity header count", () => {
@@ -108,7 +108,32 @@ describe("activity header count", () => {
 		setActivityPaneOpen(false)
 	})
 	afterEach(() => {
+		vi.useRealTimers()
 		vi.unstubAllGlobals()
+	})
+
+	it("throttles chip counts on rename hints even outside the list", async () => {
+		vi.useFakeTimers()
+		const { c, sockets, facets } = setup()
+		c.setChip("voice")
+		const off = c.attach()
+		await vi.advanceTimersByTimeAsync(10)
+		expect(c.get().counts?.["voice"]).toBe(812)
+		const rows = c.feed.get().items
+		facets.truncated = true
+		for (const id of ["other", "another"])
+			sockets.last().receive({
+				type: "activity:renamed",
+				channel: "activity",
+				data: [id],
+			})
+		expect(facets.reads).toBe(1)
+		await vi.advanceTimersByTimeAsync(10_000)
+		expect(c.get().counts?.["voice"]).toBe(50_000)
+		expect(facets.reads).toBe(2)
+		expect(c.feed.get().items).toBe(rows)
+		off()
+		c.dispose()
 	})
 
 	it("drops the total when the search, range or audio filter changes, until the new read answers", async () => {
@@ -227,7 +252,7 @@ describe("activity header count", () => {
 			counts: { voice: 1_234 },
 			total: 2_350,
 			chip: null,
-			column: false,
+			loaded: false,
 			events: 1_500,
 			more: true,
 		}
@@ -237,7 +262,7 @@ describe("activity header count", () => {
 			core: true,
 		})
 		expect(headerCount({ ...input, chip: "voice" }).text).toBe(countText(1_234))
-		expect(headerCount({ ...input, column: true })).toEqual({
+		expect(headerCount({ ...input, loaded: true })).toEqual({
 			text: "1,500+",
 			title: "1,500 loaded events; older events are not loaded yet",
 			core: false,

@@ -53,7 +53,7 @@ describe("data keyed against a carrier", () => {
 	)
 
 	it("a keying period that leaves a block straddling each edge holds from 20 dB", () => {
-		// 125/125 ms at 8 dB can fall under the edge bound on a snapshot: docs/SCANNER.md states it.
+		// 125/125 ms at 8 dB can fall under the edge bound on a snapshot: docs/engineering/scanner-rules.md#how-a-signals-class-is-measured states it.
 		const gen = keyedData([-1200, 1200], 4800, 0.5, 125, 125)
 		for (const snrDb of [20, 30]) {
 			const tracks = runVisit({ name: "keyed", gen }, snrDb, 4120, 3).filter(
@@ -66,7 +66,7 @@ describe("data keyed against a carrier", () => {
 
 	it("keying crossed by a line beside its carrier is not read as speech", () => {
 		// With the carrier itself on a line the bare phase is dropped and only the data phases are
-		// left, which do not repeat cleanly: docs/SCANNER.md states that limit.
+		// left, which do not repeat cleanly: docs/engineering/scanner-rules.md#how-a-signals-class-is-measured states that limit.
 		for (const name of ["dstar", "nxdn48"] as const)
 			for (const t of runVisit({ name, gen: MODES[name] }, 20, 4120, 4, 50, [
 				[173, 3],

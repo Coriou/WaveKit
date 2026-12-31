@@ -75,14 +75,37 @@ export async function transmissionFlow(
 		page.evaluate(() => document.querySelector(".wkt-view") !== null)
 	const toneText = () =>
 		page.evaluate(() => {
-			for (const row of document.querySelectorAll(".wkt-known-row"))
+			for (const row of document.querySelectorAll(".wkt-tile"))
 				if (row.querySelector("dt")?.textContent?.trim() === "Tone")
-					return row.querySelector("dd")?.textContent?.trim() ?? null
+					return [
+						row.querySelector("dd strong")?.textContent?.trim() ?? "",
+						row.querySelector("dd span")?.textContent?.trim() ?? "",
+						row.getAttribute("title") ?? "",
+					].join(" | ")
 			return null
 		})
 	const openRow = async (id: string) => {
 		const row = page.locator(`.wkr-item[data-row-id="${id}"]`)
-		await row.scrollIntoViewIfNeeded(bounded)
+		// the list mounts only the rows near the view: scroll it a screen at a time until this one is centred
+		await page.evaluate(() => {
+			const list = document.querySelector(".wkr-list")
+			if (list !== null) list.scrollTop = 0
+		})
+		await until(() =>
+			page.evaluate(key => {
+				const list = document.querySelector(".wkr-list")
+				if (list === null) return false
+				const found = list.querySelector(
+					`.wkr-item[data-row-id="${CSS.escape(key)}"]`,
+				)
+				if (found === null) {
+					list.scrollTop += list.clientHeight / 2
+					return false
+				}
+				found.scrollIntoView({ block: "center" })
+				return true
+			}, id),
+		)
 		if ((await row.getAttribute("data-open")) === null)
 			await row.locator(".wkr-row").click(bounded)
 		await row.getByRole("button", { name: "Details" }).click(bounded)
@@ -154,7 +177,7 @@ export async function transmissionFlow(
 				await page.locator(".wka-list").waitFor(bounded)
 			}
 			if (activityOk) {
-				await page.locator(".wkt-known, .wkt-listen").first().waitFor(bounded)
+				await page.locator(".wkt-tiles, .wkt-listen").first().waitFor(bounded)
 				const inActivity = await page.evaluate(
 					() =>
 						document.querySelector(".wka-drawer .wkt-view") !== null &&
@@ -183,25 +206,23 @@ export async function transmissionFlow(
 			location.hash = "#/recordings"
 		})
 		await page.locator(".wkr-item").first().waitFor(bounded)
-		// the value, then the hint when it has one (the row's text is both)
-		const expected: [string, string, string, string][] = [
-			["tone-ctcss", "ctcss", "CTCSS 88.5 Hz", ""],
-			["tone-dcs", "dcs", "DCS 023", ""],
-			["tone-none-heard", "none heard", "No tone heard", ""],
+		// the tile's value, its note, its hint
+		const expected: [string, string, string][] = [
+			["tone-ctcss", "ctcss", "88.5 Hz | CTCSS | "],
+			["tone-dcs", "dcs", "023 | DCS | "],
+			["tone-none-heard", "none heard", "None | No tone heard | "],
 			[
 				"tone-missing",
 				"missing",
-				"Not measured",
-				"Not determined for this recording",
+				"Unknown | Not measured | Not determined for this recording",
 			],
 			[
 				"tone-no-facts",
 				"no facts",
-				"Not measured",
-				"This recording did not store its tone",
+				"Unknown | Not measured | This recording did not store its tone",
 			],
 		]
-		for (const [name, state, text, hint] of expected) {
+		for (const [name, state, text] of expected) {
 			const id = rows[state]
 			if (id === undefined) {
 				await record(name, false, `the mock has no ${state} recording`)
@@ -217,10 +238,7 @@ export async function transmissionFlow(
 			}
 			await record(
 				name,
-				got !== null &&
-					got.startsWith(text) &&
-					got.includes(hint) &&
-					!got.includes("steady"),
+				got === text,
 				`Tone: ${got ?? details[name] ?? "not shown"}`,
 			)
 			await goBack().catch(() => undefined)

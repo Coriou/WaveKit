@@ -23,6 +23,23 @@ describe("usb-dongle", () => {
 		expect(result.probeFailed).toBe(false)
 	})
 
+	it("keeps the host's preferred model when the USB listing contains several radios", async () => {
+		const { detectDongle } = await import("../../src/utils/usb-dongle.js")
+		const execRunner = vi
+			.fn()
+			.mockResolvedValueOnce({
+				stdout:
+					"Bus 001 Device 002: ID 0bda:2832 Test A\nBus 001 Device 003: ID 0bda:2838 Test B",
+			})
+			.mockResolvedValueOnce({ stdout: "" })
+		const result = await detectDongle(logger, execRunner, {
+			readdir: async () => [],
+			readFile: async () => "",
+		})
+		expect(result.usb).toEqual({ vid: "0bda", pid: "2838", bus: 1, device: 3 })
+		expect(result.product).toBe("Test B")
+	})
+
 	it("reports a failed lsusb apart from an observed absence", async () => {
 		const { detectDongle } = await import("../../src/utils/usb-dongle.js")
 		const execRunner = vi.fn().mockRejectedValueOnce(new Error("timed out"))

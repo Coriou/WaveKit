@@ -68,6 +68,7 @@ import { Button } from "../ui/index.ts"
 import {
 	AXIS_CSS,
 	DISCOVERY_ROW_CSS,
+	DRAG_THRESHOLD_PX,
 	LANES_CSS,
 	RULER_CSS,
 	plotLayout,
@@ -81,6 +82,7 @@ import { ReceiverPausedBadge } from "../features/receiver/ReceiverIsland.tsx"
 import { StatusGuest } from "../shell/layout/StatusGuest.tsx"
 import { PlotLayoutContext } from "../shell/layout/stores.ts"
 import { feedControllerFor, shownSourceFor } from "../features/receiver/feed.ts"
+import { noSourceText } from "../features/receiver/summary.ts"
 import { scanHasReceiver as scanHasReceiverOf } from "../features/tuning.ts"
 import { HandleController, squelchLineDbfs } from "./handle-controller.ts"
 import { SquelchLine, VfoEdges } from "./HandleOverlays.tsx"
@@ -90,6 +92,7 @@ import type { SpectrumProbe } from "../spectrum/index.ts"
 import { SavedTags } from "./SavedTags.tsx"
 import { graphicsAfter, type PlotGraphics } from "./graphics.ts"
 import { spectrumStream } from "./spectrum-stream.ts"
+import { useNavTrace } from "./nav-trace.ts"
 import {
 	DISCOVERY_POP_CLASS,
 	DiscoveryTags,
@@ -153,7 +156,6 @@ const SPECTRUM_BACKFILL_MS = 10_000
 const SPECTRUM_STARTING_AFTER_MS = 2000
 /** Bursty signals keep their label this long after the last burst. */
 const TRACK_HOLD_MS = 1500
-const DRAG_THRESHOLD_PX = 3
 
 /** The plot's note for the spectrum link; null while live or still within its first tries. */
 function linkNoteFor(link: {
@@ -176,6 +178,8 @@ function linkNoteFor(link: {
 
 export function Plot({ data, className, stepHz, paused }: PlotProps) {
 	const sources = useStore(data.sources, s => s.sources)
+	const coreAnswered = useStore(data.access, s => s.access !== null)
+	const noSource = useStore(data.sources, s => noSourceText(s, coreAnswered))
 	const feeds = useStore(feedControllerFor(data), s => s.bySource)
 	// the shown source sticks through a pause (its waterfall freezes under the paused label) and is
 	// only replaced once it is gone or neither connected nor paused (plotSourceId); the Receiver island,
@@ -356,6 +360,8 @@ export function Plot({ data, className, stepHz, paused }: PlotProps) {
 	}
 	controller.setContext(context)
 	const tunerCentre = context.centreHz
+	// dev and test builds: the navigation trace's view of this plot (nav-trace.ts); a no-op in production
+	const navEngine = useNavTrace(bodyRef, view, capture, vfoHz)
 	useEffect(
 		() => controller.captureChanged(),
 		[controller, capStart, capEnd, tunerCentre],
@@ -554,6 +560,7 @@ export function Plot({ data, className, stepHz, paused }: PlotProps) {
 					sourcePaused={stream.paused}
 					resync={stream.resync}
 					probeRef={probeRef}
+					traceEngineRef={navEngine}
 				/>
 				{/* a guest in the shell's status slot, off the plot's labels */}
 				<StatusGuest id="paused" kind="paused">
@@ -705,9 +712,9 @@ export function Plot({ data, className, stepHz, paused }: PlotProps) {
 						/>
 					</>
 				)}
-				{sourceId === null && (
+				{sourceId === null && noSource !== null && (
 					<PlotNote id="no-source" status={false}>
-						No source connected
+						{noSource}
 					</PlotNote>
 				)}
 				{linkNote !== null &&

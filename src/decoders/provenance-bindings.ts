@@ -3,6 +3,7 @@ import type {
 	ActivityProvenanceLookup,
 } from "../core/activity/types.js"
 import type { TunerControlMode, TunerState } from "@wavekit/api-types"
+import { VFO_CHANNEL_TYPES } from "./enablement/placement.js"
 import { placementKey } from "./enablement/contract.js"
 import { readExtraArgsOption } from "./option-values.js"
 import type { DecoderBandDeclaration, DecoderStatus } from "./types.js"
@@ -12,6 +13,7 @@ type ProvenanceDecoderEvent =
 	| "decoder:created"
 	| "decoder:started"
 	| "decoder:removed"
+	| "decoder:placement-removed"
 
 /** The DecoderManager surface the provenance index reads (structural, for tests). */
 export interface ProvenanceDecoderSource {
@@ -22,7 +24,7 @@ export interface ProvenanceDecoderSource {
 		id: string,
 	):
 		| (Pick<DecoderStatus, "sourceId" | "targetFrequenciesHz"> &
-				Partial<Pick<DecoderStatus, "type">>)
+				Partial<Pick<DecoderStatus, "type" | "placements">>)
 		| undefined
 	getDecoder(id: string): ProvenanceDecoder | undefined
 }
@@ -102,6 +104,8 @@ interface Entry {
 	/** Configured source; undefined means the default source; null means own device. */
 	configured: string | null | undefined
 	targets: readonly number[]
+	/** A single raw audio channel follows the capture by its configured offset. */
+	rawOffsetHz: number | undefined
 	/** Source and centre captured on `decoder:created` / `decoder:started` (WG5 req 6.3). */
 	bindSourceId: string | null
 	bindCentre: number | undefined
@@ -227,9 +231,19 @@ export function createDecoderProvenanceIndex(
 				() => {},
 			)?.some(arg => arg.startsWith("-f")) ??
 				false)
+		const offset = decoder?.config?.options?.["offsetHz"] ?? 0
+		const follows =
+			VFO_CHANNEL_TYPES.includes(status.type ?? "") &&
+			status.placements?.some(
+				p => p.primary && p.reach === "raw" && p.channelHz === undefined,
+			)
 		entries.set(id, {
 			configured,
 			targets,
+			rawOffsetHz:
+				follows && typeof offset === "number" && Number.isFinite(offset)
+					? offset
+					: undefined,
 			bindSourceId: sourceId,
 			bindCentre,
 			operatorCentre,
@@ -299,6 +313,7 @@ export function createDecoderProvenanceIndex(
 	decoders.on("decoder:removed", unbind)
 	if (tuner) {
 		decoders.on("decoder:started", bind)
+		decoders.on("decoder:placement-removed", unbind)
 		tuner.on("state-changed", onState)
 		tuner.on("control-mode-changed", onMode)
 		tuner.on("source-removed", onRemoved)
@@ -308,6 +323,24 @@ export function createDecoderProvenanceIndex(
 		lookup: (id, context) => {
 			let entry = entries.get(id)
 			if (!entry) return null
+			// Only the target follows the tuner. The centre at start still governs trust.
+			if (
+				entry.rawOffsetHz !== undefined &&
+				entry.bindSourceId !== null &&
+				tuner
+			) {
+				const capture = snapshots.get(entry.bindSourceId)
+				const hz = capture?.bindable
+					? capture.frequency + entry.rawOffsetHz
+					: undefined
+				const target =
+					hz !== undefined && Number.isFinite(hz) && hz > 0 ? hz : undefined
+				// Recordings and SDR++ have no tuner snapshot. Keep their declared target.
+				if (capture && entry.targets[0] !== target) {
+					entry.targets = Object.freeze(target === undefined ? [] : [target])
+					entry.cache = {}
+				}
+			}
 			if (context) {
 				entry = {
 					...entry,
@@ -381,6 +414,7 @@ export function createDecoderProvenanceIndex(
 			decoders.off("decoder:removed", unbind)
 			if (tuner) {
 				decoders.off("decoder:started", bind)
+				decoders.off("decoder:placement-removed", unbind)
 				tuner.off("state-changed", onState)
 				tuner.off("control-mode-changed", onMode)
 				tuner.off("source-removed", onRemoved)

@@ -84,12 +84,28 @@ export function switchText(
 	return tuner[field] ? "On" : "Off"
 }
 
-/** The head's one line: "2.4 MS/s · 29.7 dB" (the rate as rateText words it). */
+/** The plot's words without a source: absent only when the core listed none; null while its list is not known. */
+export function noSourceText(
+	sources: { loaded: boolean; error: string | null },
+	coreAnswered: boolean,
+): string | null {
+	if (sources.loaded) return "No source connected"
+	// a core that cannot be reached is the connection chip's to say
+	return coreAnswered && sources.error !== null
+		? "Couldn’t load the receiver"
+		: null
+}
+
+/**
+ * The head's one line: "2.4 MS/s · 29.7 dB" (the rate as rateText words it). "No receiver" only once the core
+ * has listed its sources (`listed`): until then, or while it cannot be reached, nothing is known.
+ */
 export function receiverSummary(
 	tuner: TunerState | undefined,
 	source: ExtendedSourceStatus | undefined,
+	listed = true,
 ): string {
-	if (!tuner && !source) return "No receiver"
+	if (!tuner && !source) return listed ? "No receiver" : "—"
 	if (!tuner) return source?.connected ? "Connected" : "Offline"
 	const parts = [rateText(tuner, "Rate unknown"), gainText(tuner)]
 	if (tuner.agcMode && !isUnknown(tuner, "agcMode")) parts.push("AGC")

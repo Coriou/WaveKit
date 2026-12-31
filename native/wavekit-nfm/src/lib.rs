@@ -6,18 +6,12 @@
 //! `FmAudioDemod` discriminator (de-emphasis, 127-tap low-pass, decimation by 6 to 8 kHz s16) and
 //! the 300 Hz Butterworth high- and low-pass biquads (written audio and its tone-band twin).
 //!
-//! Equivalence with the JS chain is stated, not bit for bit: pcm and tone within ±1 LSB.
-//! - Every constant (the U8 lookup, the NCO rotation, every tap, the biquad coefficients, the
-//!   discriminator scale and de-emphasis factor) is written by JS, not recomputed here.
-//! - Stage 1 (f64x2 lanes of (re, im)) keeps the JS operand order lane by lane: a subtraction is
-//!   an addition of an exactly negated product, so it matches the JS path bit for bit.
-//! - Every value JS stores into a Float32Array (the stage-2 and channel delay lines, the 48 kHz
-//!   discriminator input) is rounded to f32 here at the same point.
-//! - The three FIRs sum with four partial accumulators instead of one running sum: products are
-//!   identical (f32 × f32 is exact in f64 for the complex FIRs), only the summation order moves,
-//!   a few f64 ULP before the next f32 rounding. That is the one source of difference.
-//! - `Math.hypot` (the NCO renormalisation) is V8's algorithm, `Math.round` is half-up as in JS,
-//!   and `atan2` is the fdlibm algorithm V8 uses too.
+//! The wasm mixer processes complete 7- and 10-sample groups at the two common
+//! decimations in f32x4, with an f64 phase anchor. Its first FIR uses f32x4 too.
+//! Other shapes use pairwise f64. The channel and discriminator filters keep
+//! four f64 partial sums. The JS fallback receives the actual filtered values
+//! and the sample-by-sample state of any unfinished group. Tests compare audio
+//! to ±1 LSB on the reference scenes and require exact output across splits.
 //!
 //! Memory is the host's: the module imports a fixed `env.memory` (one per chain) and allocates
 //! nothing. The host lays out every region after a control block (`C_*`, `F_*`); `nfm_check` and
@@ -75,7 +69,10 @@ mod float {
 }
 
 /// Bumped on any change to the control block or the region order.
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
+
+#[cfg(target_arch = "wasm32")]
+mod mixer;
 
 // Control block: CTL_U32 u32 slots, then CTL_F64 f64 slots. Offsets are byte addresses.
 pub const C_ABI: usize = 0;
@@ -124,10 +121,15 @@ pub const F_LAST_Q: usize = 36;
 pub const F_DEEMPH: usize = 37;
 /// Biquad state (x1, x2, y1, y2), in the coefficients' order.
 pub const F_BIQUAD_STATE: usize = 38;
-pub const CTL_F64: usize = 56;
+// Start of an unfinished SIMD group: anchor, triangle carry, then up to
+// 18 bytes of CU8. These bytes are part of the host's rollback snapshot.
+const F_ANCHOR: usize = 54;
+const F_CARRY: usize = 56;
+const F_PENDING: usize = 58;
+pub const CTL_F64: usize = 62;
 pub const CTL_BYTES: usize = CTL_U32 * 4 + CTL_F64 * 8;
 
-/// The NCO recurrence is renormalised this often (wideband-nfm.ts RENORM_EVERY).
+/// NCO normalisation period in pairs. SIMD applies it at the next group boundary.
 pub const RENORM_EVERY: u32 = 4096;
 /// The discriminator decimates 48 kHz to 8 kHz (fm-audio.ts).
 pub const DEMOD_DECIMATION: u32 = 6;
@@ -541,23 +543,21 @@ fn s16_round_clamped(t: f64) -> i16 {
 /// `taps` reversed to match. Four partial sums, joined as (s0 + s1) + (s2 + s3).
 #[inline(always)]
 fn cfir(taps: &[f64], win: &[f64]) -> V2 {
-    let t = taps.len();
-    let win = &win[..2 * t];
+    let win = &win[..2 * taps.len()];
     let mut a0 = V2::zero();
     let mut a1 = V2::zero();
     let mut a2 = V2::zero();
     let mut a3 = V2::zero();
-    let mut j = 0;
-    while j + 4 <= t {
-        a0 = a0.add(V2::splat(taps[j]).mul(V2::load(win, 2 * j)));
-        a1 = a1.add(V2::splat(taps[j + 1]).mul(V2::load(win, 2 * j + 2)));
-        a2 = a2.add(V2::splat(taps[j + 2]).mul(V2::load(win, 2 * j + 4)));
-        a3 = a3.add(V2::splat(taps[j + 3]).mul(V2::load(win, 2 * j + 6)));
-        j += 4;
+    let (groups, tail) = taps.as_chunks::<4>();
+    let (samples, rest) = win.as_chunks::<8>();
+    for (t, w) in groups.iter().zip(samples) {
+        a0 = a0.add(V2::splat(t[0]).mul(V2::load(w, 0)));
+        a1 = a1.add(V2::splat(t[1]).mul(V2::load(w, 2)));
+        a2 = a2.add(V2::splat(t[2]).mul(V2::load(w, 4)));
+        a3 = a3.add(V2::splat(t[3]).mul(V2::load(w, 6)));
     }
-    while j < t {
-        a0 = a0.add(V2::splat(taps[j]).mul(V2::load(win, 2 * j)));
-        j += 1;
+    for (&t, w) in tail.iter().zip(rest.chunks_exact(2)) {
+        a0 = a0.add(V2::splat(t).mul(V2::load(w, 0)));
     }
     a0.add(a1).add(a2.add(a3))
 }
@@ -670,9 +670,9 @@ pub unsafe fn check_only(mem: Mem, ctl: usize) -> u32 {
 /// Runs the chain over the `N_IN` CU8 samples in `Input`; writes `N_OUT` frames to `Pcm` and
 /// `Tone` and the state back to the control block. `E_ABI`, `E_LAYOUT`, `E_STATE` and `E_INPUT`
 /// are returned before anything is touched; `E_OUTPUT` (more frames than `OUT_CAP`, which the
-/// host's sizing rules out) stops mid-run and leaves the chain unusable. The state slots are
-/// written only at the end of a successful run, but the delay lines change in place, so the host
-/// copies the control block and the lines aside before each call and, after any failure or trap,
+/// host's sizing rules out) stops mid-run and leaves the chain unusable. The delay lines and
+/// unfinished group change in place. The host copies the control block and the lines aside
+/// before each call and, after any failure or trap,
 /// continues in its JS chain from that copy (wideband-nfm-wasm.ts `NfmKernel.state`).
 ///
 /// # Safety
@@ -746,33 +746,115 @@ pub unsafe fn run(mem: Mem, ctl: usize) -> u32 {
     let (t2, tc) = (d.t2, d.tc);
     let kf = k as f64;
 
-    for i in 0..n {
-        let x = V2::new(lut[input[2 * i] as usize], lut[input[2 * i + 1] as usize]);
-        // mr = xr·phRe − xi·phIm, mi = xr·phIm + xi·phRe
-        let mix = x
-            .dup_lo()
-            .mul(ph)
-            .add(x.dup_hi().mul(ph.swap().mul(neg_lo)));
-        ph = ph.dup_lo().mul(rot).add(ph.dup_hi().mul(rot_s));
-        since_renorm += 1;
-        if since_renorm == RENORM_EVERY {
-            let mag = hypot_js(ph.lo(), ph.hi());
-            ph = V2::new(ph.lo() / mag, ph.hi() / mag);
-            since_renorm = 0;
+    let grouped = cfg!(target_arch = "wasm32")
+        && matches!((d.k, d.m, t2), (7, 3, 31) | (10, 5, 51));
+    #[cfg(target_arch = "wasm32")]
+    let mut mixer = grouped.then(|| mixer::Mixer::new(d.k, rot, s2_taps, s2_line));
+
+    // A slice ending partway through a group must still expose the state
+    // at its exact end for JS recovery. Only the mixer has advanced there:
+    // on continuation restore its anchor and combine the saved prefix with
+    // the new input. A complete group always sees the same bytes and phase.
+    let mut prefix = 0;
+    let mut pending = [0u8; 20];
+    // SAFETY: this is the reserved byte area at the end of the checked
+    // control block. No typed state slot or delay line overlaps it.
+    let saved = core::slice::from_raw_parts_mut(
+        mem.at::<u8>(ctl + CTL_U32 * 4 + F_PENDING * 8),
+        (CTL_F64 - F_PENDING) * 8,
+    );
+    if grouped && phase != 0 && n != 0 {
+        prefix = phase as usize;
+        pending[..2 * prefix].copy_from_slice(&saved[..2 * prefix]);
+        ph = V2::new(f(F_ANCHOR), f(F_ANCHOR + 1));
+        cur = V2::new(f(F_CARRY), f(F_CARRY + 1));
+        saved.fill(0);
+        for slot in F_ANCHOR..F_PENDING {
+            mem.set_f64(ctl, slot, 0.0);
         }
-        let p = phase as f64;
-        cur = cur.add(V2::splat(kf - p).mul(mix));
-        nxt = nxt.add(V2::splat(p).mul(mix));
-        phase += 1;
-        if phase < k {
-            continue;
-        }
+        nxt = V2::zero();
+        since_renorm = (since_renorm + RENORM_EVERY - phase) % RENORM_EVERY;
         phase = 0;
+    }
+
+    let mut rest = input;
+    while !rest.is_empty() {
+        let take = (d.k - phase as usize - prefix).min(rest.len() / 2);
+        let (part, remaining) = rest.split_at(2 * take);
+        rest = remaining;
+        let bytes = if prefix == 0 {
+            part
+        } else {
+            let end = 2 * (prefix + take);
+            pending[2 * prefix..end].copy_from_slice(part);
+            prefix = 0;
+            &pending[..end]
+        };
+        let complete = bytes.len() == 2 * d.k;
+        if grouped && !complete {
+            mem.set_f64(ctl, F_ANCHOR, ph.lo());
+            mem.set_f64(ctl, F_ANCHOR + 1, ph.hi());
+            mem.set_f64(ctl, F_CARRY, cur.lo());
+            mem.set_f64(ctl, F_CARRY + 1, cur.hi());
+            saved[..bytes.len()].copy_from_slice(bytes);
+        }
+
+        // A constant receiver input can put the entire signal in the
+        // stopband. Keep precision through cancellation on those groups.
+        let flat = grouped
+            && complete
+            && bytes[0] == bytes[2]
+            && bytes[2..] == bytes[..bytes.len() - 2];
+        if grouped && complete && !flat {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mix = mixer.as_ref().unwrap();
+                (ph, cur, nxt) = if k == 7 {
+                    mix.group::<7>(bytes, ph, cur)
+                } else {
+                    mix.group::<10>(bytes, ph, cur)
+                };
+            }
+            since_renorm += k;
+            // Switching precision here spoils cancellation at triangle nulls.
+            // Normalise only the anchor and keep the sample remainder.
+            if since_renorm >= RENORM_EVERY {
+                let mag = hypot_js(ph.lo(), ph.hi());
+                ph = V2::new(ph.lo() / mag, ph.hi() / mag);
+                since_renorm -= RENORM_EVERY;
+            }
+        } else {
+            // General factors, partial groups and constant input use the
+            // sample-by-sample recurrence.
+            for pair in bytes.chunks_exact(2) {
+                let x = V2::new(lut[pair[0] as usize], lut[pair[1] as usize]);
+                let mix = x.dup_lo().mul(ph).add(x.dup_hi().mul(ph.swap().mul(neg_lo)));
+                ph = ph.dup_lo().mul(rot).add(ph.dup_hi().mul(rot_s));
+                since_renorm += 1;
+                if since_renorm == RENORM_EVERY {
+                    let mag = hypot_js(ph.lo(), ph.hi());
+                    ph = V2::new(ph.lo() / mag, ph.hi() / mag);
+                    since_renorm = 0;
+                }
+                let p = phase as f64;
+                cur = cur.add(V2::splat(kf - p).mul(mix));
+                nxt = nxt.add(V2::splat(p).mul(mix));
+                phase += 1;
+            }
+            if phase < k {
+                break;
+            }
+            phase = 0;
+        }
         let s1 = cur.mul(cic).round_f32();
         cur = nxt;
         nxt = V2::zero();
         s1.store(s2_line, 2 * s2_head);
         s1.store(s2_line, 2 * (s2_head + t2));
+        #[cfg(target_arch = "wasm32")]
+        if let Some(mix) = &mut mixer {
+            mix.push(s2_head, t2, s1);
+        }
         let s2_win = 2 * (s2_head + 1);
         s2_head = if s2_head + 1 == t2 { 0 } else { s2_head + 1 };
         s2_phase += 1;
@@ -780,7 +862,14 @@ pub unsafe fn run(mem: Mem, ctl: usize) -> u32 {
             continue;
         }
         s2_phase = 0;
-        let s2 = cfir(s2_taps, &s2_line[s2_win..]).round_f32();
+        let general = || cfir(s2_taps, &s2_line[s2_win..]).round_f32();
+        #[cfg(target_arch = "wasm32")]
+        let s2 = match &mixer {
+            Some(mix) if !flat => mix.fir(s2_win, t2),
+            _ => general(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let s2 = general();
         s2.store(ch_line, 2 * ch_head);
         s2.store(ch_line, 2 * (ch_head + tc));
         let ch_win = 2 * (ch_head + 1);

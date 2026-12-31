@@ -4,9 +4,9 @@
 
 Run natively, the core binds `api.host`, which defaults to `0.0.0.0`: every
 network interface. Set `api.host: "127.0.0.1"` (or `WAVEKIT_API__HOST`) to keep it on
-this machine. The Docker `app` profile publishes its ports on `127.0.0.1` only, so
-there the host's loopback is the boundary. To let other devices reach WaveKit, run it
-in **protected mode**: every browser is paired once with a one-time code, and every
+this machine. The Docker `app` profile publishes its ports on `127.0.0.1` only.
+Local programs and browsers can still reach those ports. Before sharing WaveKit
+with other devices, enable **protected mode**. Each browser pairs once with a one-time code, and every
 route, WebSocket and audio stream then needs that paired session (or the machine
 credential). The exceptions are the public liveness probes (`/health` and
 `/health/live`), `GET /api/access/bootstrap`, which tells a browser it must pair,
@@ -32,8 +32,10 @@ the RTL-TCP relay are disabled in protected mode.
   [Get a machine token](AGENTS-API.md#get-a-machine-token).
 - A core that loses its private directory stops admitting: see
   [When a core loses its private directory](#when-a-core-loses-its-private-directory).
-- In the default legacy mode the core checks no credential: a token adds nothing, and
-  the bind address above is the only boundary.
+- Default legacy mode checks [Host and Origin](API.md#cors) on REST, WebSocket
+  and HTTP audio requests. It accepts requests without an Origin header and
+  checks no credential. Any program that can reach the listener can supply
+  an accepted Host. Keep the ports on a trusted network.
 
 ### When a core loses its private directory
 

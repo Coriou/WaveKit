@@ -169,10 +169,13 @@ export function followSavedNames(store: {
 export function savedNameAt(
 	hz: number | null | undefined,
 	saved: readonly SavedName[] = savedNames.get(),
-	stepHz: number = stepAt(hz),
+	stepHz?: number,
 ): string | null {
-	if (typeof hz !== "number" || !Number.isFinite(hz)) return null
-	const step = Number.isFinite(stepHz) && stepHz > 0 ? stepHz : DEFAULT_STEP_HZ
+	if (!saved.length || typeof hz !== "number" || !Number.isFinite(hz))
+		return null
+	// A playback queue asks once per recording. Only consult the plan if there are names to match.
+	const raster = stepHz ?? stepAt(hz)
+	const step = Number.isFinite(raster) && raster > 0 ? raster : DEFAULT_STEP_HZ
 	let best: SavedName | null = null
 	for (const f of saved) {
 		const off = Math.abs(f.frequencyHz - hz)

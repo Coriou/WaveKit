@@ -67,33 +67,107 @@ impl Nco {
         self.phase_cycles = 0.0;
     }
 
+    // A retune back to zero can leave a nonzero phase or a phase bias.
+    fn is_identity(&self) -> bool {
+        self.step == 0.0 && self.phase_cycles == 0.0 && self.re == 1.0 && self.im == 0.0
+    }
+
     pub fn mix(&mut self, i: &mut [f32], q: &mut [f32]) {
         debug_assert_eq!(i.len(), q.len());
-        // The zero-offset fast path is an identity only while the phasor is still 1.
-        // After a retune back to 0 Hz the accumulator is kept and must still be applied.
-        if self.step == 0.0 && self.phase_cycles == 0.0 && self.re == 1.0 && self.im == 0.0 {
+        if self.is_identity() {
             self.n += i.len() as u64;
             return;
         }
         for (si, sq) in i.iter_mut().zip(q.iter_mut()) {
             if self.n.is_multiple_of(NCO_RESYNC) {
-                // `phase_cycles == 0` is the original absolute-index formula, bit for bit.
-                let wrapped = if self.phase_cycles == 0.0 {
-                    ((self.n as f64) * self.step).rem_euclid(1.0)
-                } else {
-                    (self.phase_cycles + (self.n as f64) * self.step).rem_euclid(1.0)
-                };
-                let ph = -TAU * wrapped;
-                self.re = ph.cos();
-                self.im = ph.sin();
+                self.resync();
             }
-            let (xi, xq) = (*si as f64, *sq as f64);
-            *si = (xi * self.re - xq * self.im) as f32;
-            *sq = (xi * self.im + xq * self.re) as f32;
-            let re = self.re * self.c - self.im * self.s;
-            self.im = self.re * self.s + self.im * self.c;
-            self.re = re;
+            (*si, *sq) = self.rotate_one(*si, *sq);
             self.n += 1;
+        }
+    }
+
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        let bits = |n: &Self| [n.step, n.phase_cycles, n.re, n.im, n.c, n.s].map(f64::to_bits);
+        self.n == other.n && bits(self) == bits(other)
+    }
+
+    /// Oscillator phase at the next input, in cycles before the mixing sign.
+    pub(crate) fn cycles(&self) -> f64 {
+        let turns = self.n as f64 * self.step;
+        if self.phase_cycles == 0.0 {
+            turns.rem_euclid(1.0)
+        } else {
+            (self.phase_cycles + turns).rem_euclid(1.0)
+        }
+    }
+
+    pub(crate) fn set_initial_phase(&mut self, cycles: f64) {
+        debug_assert_eq!(self.n, 0);
+        self.phase_cycles = cycles.rem_euclid(1.0);
+    }
+
+    fn resync(&mut self) {
+        let ph = -TAU * self.cycles();
+        self.re = ph.cos();
+        self.im = ph.sin();
+    }
+
+    #[inline(always)]
+    fn rotate_one(&mut self, i: f32, q: f32) -> (f32, f32) {
+        let (x, y) = (i as f64, q as f64);
+        let out = (
+            (x * self.re - y * self.im) as f32,
+            (x * self.im + y * self.re) as f32,
+        );
+        let re = self.re * self.c - self.im * self.s;
+        self.im = self.re * self.s + self.im * self.c;
+        self.re = re;
+        out
+    }
+
+    /// Append directly to the first filter's history from the shared input.
+    /// Partial spans stay serial. Full spans start at absolute resyncs, so two
+    /// phasors can advance independently without changing the order within either.
+    fn mix_to(&mut self, i: &[f32], q: &[f32], oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
+        assert_eq!(i.len(), q.len());
+        if self.is_identity() {
+            oi.extend_from_slice(i);
+            oq.extend_from_slice(q);
+            self.n += i.len() as u64;
+            return;
+        }
+        let base = oi.len();
+        oi.resize(base + i.len(), 0.0);
+        oq.resize(base + i.len(), 0.0);
+        let (di, dq) = (&mut oi[base..], &mut oq[base..]);
+        let mut at = 0;
+        const SPAN: usize = NCO_RESYNC as usize;
+        while at < i.len() {
+            let rem = self.n as usize % SPAN;
+            if rem == 0 {
+                self.resync();
+            }
+            if rem == 0 && i.len() - at >= 2 * SPAN {
+                let mut second = self.clone();
+                second.n += NCO_RESYNC;
+                second.resync();
+                for k in at..at + SPAN {
+                    (di[k], dq[k]) = self.rotate_one(i[k], q[k]);
+                    let j = k + SPAN;
+                    (di[j], dq[j]) = second.rotate_one(i[j], q[j]);
+                }
+                second.n += NCO_RESYNC;
+                *self = second;
+                at += 2 * SPAN;
+            } else {
+                let take = (SPAN - rem).min(i.len() - at);
+                for k in at..at + take {
+                    (di[k], dq[k]) = self.rotate_one(i[k], q[k]);
+                }
+                self.n += take as u64;
+                at += take;
+            }
         }
     }
 }
@@ -187,6 +261,13 @@ unsafe fn dots_avx<const P: usize>(
 #[cfg(target_arch = "x86_64")]
 const TWO_OUTPUT_MIN_TAPS: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    // The serial runtime can exercise the old dispatch alongside a pooled candidate.
+    pub(crate) static PORTABLE_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Polyphase L/M resampler. Output k sits at upsampled index kM: n = ⌊kM/L⌋, phase p = kM mod L.
 /// Output k is emitted as soon as input n has arrived, so n inputs yield ⌈nL/M⌉ outputs (plan A12).
 /// The stage does not try to hit ⌊nL/M⌋; `ChannelDsp` applies one schedule for the whole chain.
@@ -241,6 +322,15 @@ impl RationalFir {
         self.proto_len
     }
 
+    /// Both halves use the same fixed prototype. Only the relative next
+    /// window and the two histories affect future outputs.
+    pub(crate) fn same_half_state(&self, other: &Self) -> bool {
+        let bits = |x: &f32| x.to_bits();
+        self.next_n - self.consumed == other.next_n - other.consumed
+            && self.hist_i.iter().map(bits).eq(other.hist_i.iter().map(bits))
+            && self.hist_q.iter().map(bits).eq(other.hist_q.iter().map(bits))
+    }
+
     pub fn reset(&mut self) {
         self.hist_i = vec![0.0; self.t - 1];
         self.hist_q = vec![0.0; self.t - 1];
@@ -253,23 +343,208 @@ impl RationalFir {
     /// kernel gives the same bits on finite input (a NaN's payload may differ), so a host's CPU changes the cost and never the output.
     pub fn process(&mut self, i: &[f32], q: &[f32], oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
         debug_assert_eq!(i.len(), q.len());
-        let base = self.consumed;
-        let end = base + i.len() as u64;
         self.hist_i.extend_from_slice(i);
         self.hist_q.extend_from_slice(q);
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx") {
-            // SAFETY: AVX was just detected on this CPU.
-            unsafe { self.outputs_avx(base, end, oi, oq) };
+        self.finish_block(i.len(), oi, oq);
+    }
+
+    /// Capture input has whole CU8 pairs. Mix them straight into the first
+    /// filter's history without two planar full-rate scratch buffers.
+    pub(crate) fn process_cu8(
+        &mut self,
+        nco: &mut Nco,
+        pairs: &[[u8; 2]],
+        oi: &mut Vec<f32>,
+        oq: &mut Vec<f32>,
+    ) {
+        use crate::convert::CU8_TABLE;
+        self.hist_i.reserve(pairs.len());
+        self.hist_q.reserve(pairs.len());
+        if nco.is_identity() {
+            for &[i, q] in pairs {
+                self.hist_i.push(CU8_TABLE[i as usize]);
+                self.hist_q.push(CU8_TABLE[q as usize]);
+            }
+            nco.n += pairs.len() as u64;
         } else {
-            self.outputs(base, end, oi, oq);
+            // Only resync needs the absolute index. Rotate each span in
+            // order, then advance the index once for the whole span.
+            let mut rest = pairs;
+            while !rest.is_empty() {
+                let rem = nco.n % NCO_RESYNC;
+                if rem == 0 {
+                    nco.resync();
+                }
+                let take = rest.len().min((NCO_RESYNC - rem) as usize);
+                for &[i, q] in &rest[..take] {
+                    let (x, y) = nco.rotate_one(CU8_TABLE[i as usize], CU8_TABLE[q as usize]);
+                    self.hist_i.push(x);
+                    self.hist_q.push(y);
+                }
+                nco.n += take as u64;
+                rest = &rest[take..];
+            }
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        self.outputs(base, end, oi, oq);
+        self.finish_block(pairs.len(), oi, oq);
+    }
+
+    pub(crate) fn process_mixed(
+        &mut self,
+        nco: &mut Nco,
+        i: &[f32],
+        q: &[f32],
+        oi: &mut Vec<f32>,
+        oq: &mut Vec<f32>,
+    ) {
+        nco.mix_to(i, q, &mut self.hist_i, &mut self.hist_q);
+        self.finish_block(i.len(), oi, oq);
+    }
+
+    fn finish_block(&mut self, count: usize, oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
+        let base = self.consumed;
+        let end = base + count as u64;
+        self.filter(base, end, oi, oq);
         self.consumed = end;
         let drop = self.hist_i.len() - (self.t - 1);
         self.hist_i.drain(..drop);
         self.hist_q.drain(..drop);
+    }
+
+    fn use_halves(&self) -> bool {
+        self.l == 1 && self.m == 2
+    }
+
+    fn filter(&mut self, base: u64, end: u64, oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
+        // A full tile needs the last of 64 windows to start before end.
+        #[cfg(target_arch = "x86_64")]
+        if self.use_halves() && end.saturating_sub(self.next_n) >= 127
+            && matches!(self.t, 11 | 13 | 15)
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            #[cfg(test)]
+            if PORTABLE_HALVES.get() {
+                return self.outputs_portable(base, end, oi, oq);
+            }
+            #[cfg(test)]
+            TILE_CALLS.set(TILE_CALLS.get() + 1);
+            // SAFETY: AVX2 detected above. Leave any incomplete tile to the
+            // existing portable loop, starting at the updated next_n.
+            unsafe {
+                match self.t {
+                    11 => self.tiles::<11>(base, end, oi, oq),
+                    13 => self.tiles::<13>(base, end, oi, oq),
+                    15 => self.tiles::<15>(base, end, oi, oq),
+                    _ => unreachable!(),
+                }
+            }
+            if self.next_n >= end {
+                return;
+            }
+        }
+        // Keep paired AVX for long filters and AVX for other ratios.
+        #[cfg(target_arch = "x86_64")]
+        if (!self.use_halves() || self.t >= TWO_OUTPUT_MIN_TAPS)
+            && std::arch::is_x86_feature_detected!("avx")
+        {
+            // SAFETY: AVX was just detected on this CPU.
+            return unsafe { self.outputs_avx(base, end, oi, oq) };
+        }
+        self.outputs_portable(base, end, oi, oq);
+    }
+
+    fn outputs_portable(&mut self, base: u64, end: u64, oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
+        if self.use_halves() {
+            self.halves::<1>(base, end, oi, oq, |[h], [i], [q]| ([dot(h, i)], [dot(h, q)]));
+        } else {
+            self.outputs(base, end, oi, oq);
+        }
+    }
+
+    /// L=1, M=2: the only phase is zero. Start at offset 0 or 1 depending on the
+    /// previous block's parity and slide the same window two samples per output.
+    /// Emit complete groups of P, leaving any unpaired output to the P=1 loop.
+    #[inline(always)]
+    fn halves<const P: usize>(
+        &mut self,
+        base: u64,
+        end: u64,
+        oi: &mut Vec<f32>,
+        oq: &mut Vec<f32>,
+        dots: impl Fn([&[f32]; P], [&[f32]; P], [&[f32]; P]) -> ([f32; P], [f32; P]),
+    ) {
+        let h = self.phases_rev[0].as_slice();
+        let mut at = (self.next_n - base) as usize;
+        let len = (end - base) as usize;
+        let count = len.saturating_sub(at).div_ceil(2);
+        oi.reserve(count);
+        oq.reserve(count);
+        while at + 2 * (P - 1) < len {
+            let i = std::array::from_fn(|p| &self.hist_i[at + 2 * p..][..h.len()]);
+            let q = std::array::from_fn(|p| &self.hist_q[at + 2 * p..][..h.len()]);
+            let (x, y) = dots([h; P], i, q);
+            oi.extend_from_slice(&x);
+            oq.extend_from_slice(&y);
+            at += 2 * P;
+        }
+        self.next_n = base + at as u64;
+    }
+
+    /// One lane per output. Separate the even and odd samples relative to the
+    /// first window, so all eight inputs for a given tap form one vector.
+    /// Each lane follows `dot` exactly, including its initial positive zeros.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn tiles<const T: usize>(
+        &mut self,
+        base: u64,
+        end: u64,
+        oi: &mut Vec<f32>,
+        oq: &mut Vec<f32>,
+    ) {
+        use std::arch::x86_64::*;
+        let h: &[f32; T] = self.phases_rev[0].as_slice().try_into().unwrap();
+        let at = (self.next_n - base) as usize;
+        let count = ((end - self.next_n) as usize).div_ceil(2);
+        let full = count / 64 * 64;
+        // The longer rail holds ceil((126 + 15) / 2) floats at most.
+        let mut rails = [[0.0f32; 71]; 2];
+        for (history, out) in [(&self.hist_i, oi), (&self.hist_q, oq)] {
+            let start = out.len();
+            out.reserve(count);
+            out.resize(start + full, 0.0);
+            for (tile, dst) in out[start..].chunks_exact_mut(64).enumerate() {
+                let src = &history[at + tile * 128..][..126 + T];
+                // T is odd. The final window needs one more even sample.
+                for j in 0..src.len() / 2 {
+                    rails[0][j] = src[2 * j];
+                    rails[1][j] = src[2 * j + 1];
+                }
+                rails[0][src.len() / 2] = src[src.len() - 1];
+                for (g, eight) in dst.chunks_exact_mut(8).enumerate() {
+                    let product = |k: usize| {
+                        let x = &rails[k % 2][8 * g + k / 2..][..8];
+                        // SAFETY: eight contiguous elements, unaligned load.
+                        let v = unsafe { _mm256_loadu_ps(x.as_ptr()) };
+                        _mm256_mul_ps(_mm256_set1_ps(h[k]), v)
+                    };
+                    let add = |a, b| _mm256_add_ps(a, b);
+                    let v = |k| add(_mm256_setzero_ps(), product(k));
+                    let mut sum = add(
+                        add(add(v(0), v(4)), add(v(1), v(5))),
+                        add(add(v(2), v(6)), add(v(3), v(7))),
+                    );
+                    for k in 8..T {
+                        sum = add(sum, product(k));
+                    }
+                    // SAFETY: chunks_exact_mut supplies eight writable floats.
+                    unsafe { _mm256_storeu_ps(eight.as_mut_ptr(), sum) };
+                }
+            }
+        }
+        self.next_n += (2 * full) as u64;
     }
 
     /// The output that follows output `(n, p)`.
@@ -298,6 +573,14 @@ impl RationalFir {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx")]
     unsafe fn outputs_avx(&mut self, base: u64, end: u64, oi: &mut Vec<f32>, oq: &mut Vec<f32>) {
+        if self.use_halves() {
+            // SAFETY: both kernels run under this function's AVX contract.
+            if self.t >= TWO_OUTPUT_MIN_TAPS {
+                self.halves::<2>(base, end, oi, oq, |h, i, q| unsafe { dots_avx(h, i, q) });
+            }
+            self.halves::<1>(base, end, oi, oq, |h, i, q| unsafe { dots_avx(h, i, q) });
+            return;
+        }
         let t = self.t;
         while self.next_n < end {
             let (n, p) = (self.next_n, self.next_p);
@@ -527,8 +810,9 @@ mod tests {
         }
     }
 
-    /// Runs a stage through the reference `outputs` loop, whatever the CPU.
-    fn run_reference(
+    /// Exercise a specific output loop regardless of host CPU features.
+    fn run_kernel(
+        kernel: impl Fn(&mut RationalFir, u64, u64, &mut Vec<f32>, &mut Vec<f32>),
         st: &mut RationalFir,
         i: &[f32],
         q: &[f32],
@@ -539,7 +823,7 @@ mod tests {
         let end = base + i.len() as u64;
         st.hist_i.extend_from_slice(i);
         st.hist_q.extend_from_slice(q);
-        st.outputs(base, end, oi, oq);
+        kernel(st, base, end, oi, oq);
         st.consumed = end;
         let drop = st.hist_i.len() - (st.t - 1);
         st.hist_i.drain(..drop);
@@ -547,11 +831,76 @@ mod tests {
     }
 
     #[test]
+    fn short_halves_match_general_windows_at_tile_edges() {
+        for t in [11, 13, 15] {
+            #[cfg(target_arch = "x86_64")]
+            let calls = TILE_CALLS.get();
+            for seed in 1..=100u32 {
+                let mut state = seed;
+                let mut sample = || {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    match state % 16 {
+                        0 => -0.0,
+                        1 => 0.0,
+                        2 => f32::from_bits(state & 0x807f_ffff),
+                        _ => state as i32 as f32 * 1e-8,
+                    }
+                };
+                let mut h: Vec<_> = (0..t).map(|_| sample()).collect();
+                let mut i: Vec<_> = (0..4097).map(|_| sample()).collect();
+                let q: Vec<_> = (0..4097).map(|_| sample()).collect();
+                if seed == 1 {
+                    // In a complete tile, 1 + 2^-11 cancels the rounded
+                    // product (1 + 2^-12)^2, but not a fused product.
+                    let a = 1.0 + 2.0f32.powi(-12);
+                    h.fill(0.0);
+                    h[t - 1] = -1.0 - 2.0f32.powi(-11);
+                    h[t - 9] = a;
+                    i[0] = 1.0;
+                    i[8] = a;
+                } else if seed == 2 {
+                    h.fill(1.0);
+                    i.fill(-0.0);
+                }
+                let mut tiled = RationalFir::new(1, 2, &h);
+                let mut general = tiled.clone();
+                let (mut oi, mut oq, mut ri, mut rq) = (vec![], vec![], vec![], vec![]);
+                for n in [127, 0, 1, 126, 128, 129, 128, 255, 256, 257, 4095, 4096, 4097] {
+                    if n == 4095 {
+                        tiled.reset();
+                        general.reset();
+                    }
+                    tiled.process(&i[..n], &q[..n], &mut oi, &mut oq);
+                    run_kernel(RationalFir::outputs, &mut general, &i[..n], &q[..n],
+                        &mut ri, &mut rq);
+                    assert!(tiled.same_half_state(&general));
+                    assert_eq!(tiled.next_n, general.next_n);
+                    assert_eq!(tiled.next_p, 0);
+                    assert_eq!(oi.len(), ri.len());
+                    assert_eq!(oq.len(), rq.len());
+                }
+                for (x, y) in [(oi, ri), (oq, rq)] {
+                    assert!(x.iter().map(|v| v.to_bits()).eq(y.iter().map(|v| v.to_bits())),
+                        "taps={t}, seed={seed}");
+                }
+            }
+            // The comparison above also holds when the vector path is never taken.
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                assert!(TILE_CALLS.get() > calls, "taps={t} never used the vector path");
+            }
+        }
+    }
+
+    #[test]
     fn stage_output_is_the_bits_of_the_reference_loop() {
         // Per-phase lengths on both sides of TWO_OUTPUT_MIN_TAPS, ratios with one phase and many,
         // and cuts that leave a last output alone at the end of a block.
         for (l, m, transition) in [
-            (1usize, 2usize, 0.05),
+            (1usize, 2usize, 0.4),
+            (1, 2, 0.05),
             (1, 2, 0.004),
             (3, 4, 0.05),
             (3, 4, 0.004),
@@ -569,10 +918,21 @@ mod tests {
                 RationalFir::new(l, m, &proto),
             );
             let (mut oi, mut oq, mut ri, mut rq) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut portable = st.clone();
+            let (mut pi, mut pq) = (Vec::new(), Vec::new());
             let mut last = 0;
-            for cut in [1usize, 2, 3, 500, 501, 4_000, 7_001] {
+            for cut in [1usize, 1, 2, 3, 500, 501, 4_000, 7_001] {
                 st.process(&i[last..cut], &q[last..cut], &mut oi, &mut oq);
-                run_reference(
+                run_kernel(
+                    RationalFir::outputs_portable,
+                    &mut portable,
+                    &i[last..cut],
+                    &q[last..cut],
+                    &mut pi,
+                    &mut pq,
+                );
+                run_kernel(
+                    RationalFir::outputs,
                     &mut reference,
                     &i[last..cut],
                     &q[last..cut],
@@ -583,6 +943,8 @@ mod tests {
             }
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert!(!oi.is_empty());
+            assert_eq!(bits(&pi), bits(&ri), "{l}/{m} portable I");
+            assert_eq!(bits(&pq), bits(&rq), "{l}/{m} portable Q");
             assert_eq!(bits(&oi), bits(&ri), "{l}/{m} I, {} taps", proto.len());
             assert_eq!(bits(&oq), bits(&rq), "{l}/{m} Q, {} taps", proto.len());
         }
@@ -602,7 +964,8 @@ mod tests {
                 let (mut oi, mut oq, mut ri, mut rq) =
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 RationalFir::new(l, m, &proto).process(&i, &q, &mut oi, &mut oq);
-                run_reference(
+                run_kernel(
+                    RationalFir::outputs,
                     &mut RationalFir::new(l, m, &proto),
                     &i,
                     &q,
@@ -631,6 +994,42 @@ mod tests {
             for (name, kernel) in avx_kernels() {
                 prop_assert_eq!(kernel(&a, &b).to_bits(), want, "{}", name);
             }
+        }
+    }
+
+    #[test]
+    fn direct_history_matches_serial_mix_across_resyncs_and_retunes() {
+        let rate = 1_024_000.0;
+        let mut serial = Nco::new(0.0, rate);
+        let mut paired = serial.clone();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut history_i = vec![0.125];
+        let mut history_q = vec![-0.25];
+        let (mut expected_i, mut expected_q) = (history_i.clone(), history_q.clone());
+        for (len, offset) in [
+            (4095, 0.0),
+            (1, -70_003.5),
+            (8192, -70_003.5),
+            (1, 0.0),
+            (16_384, 0.0),
+            (4097, 123_456.75),
+            (0, 123_456.75),
+            (20_481, 123_456.75),
+        ] {
+            serial.set_frequency(offset, rate);
+            paired.set_frequency(offset, rate);
+            let i: Vec<_> = (0..len).map(|k| (k as f32 * 0.13).sin()).collect();
+            let q: Vec<_> = (0..len).map(|k| (k as f32 * 0.37).cos()).collect();
+            let start = expected_i.len();
+            expected_i.extend_from_slice(&i);
+            expected_q.extend_from_slice(&q);
+            serial.mix(&mut expected_i[start..], &mut expected_q[start..]);
+            paired.mix_to(&i, &q, &mut history_i, &mut history_q);
+            assert_eq!(bits(&history_i), bits(&expected_i));
+            assert_eq!(bits(&history_q), bits(&expected_q));
+            assert_eq!(paired.n, serial.n);
+            assert_eq!(paired.re.to_bits(), serial.re.to_bits());
+            assert_eq!(paired.im.to_bits(), serial.im.to_bits());
         }
     }
 

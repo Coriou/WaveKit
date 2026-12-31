@@ -15,11 +15,18 @@
  * against the live receiver's ports before the child starts, and every source endpoint the child
  * logs must be the fake upstream, or the child is killed and the test fails.
  */
+import { createHash } from "node:crypto"
+import { PrivateAccessStorage } from "../../../src/access/private-storage.js"
+import { CURRENT_SCANNER_STATE_FORMAT as current } from "../../../src/core/state-backup.js"
 import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import {
 	mkdir,
 	mkdtemp,
+	readdir,
+	readFile,
+	stat,
+	utimes,
 	realpath,
 	rm,
 	symlink,
@@ -28,7 +35,7 @@ import {
 import { request } from "node:http"
 import * as net from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { build } from "esbuild"
@@ -184,7 +191,7 @@ function childEnv(root: string, configFile: string): NodeJS.ProcessEnv {
 		HOME: root,
 		NODE_ENV: "test",
 		WAVEKIT_CONFIG: configFile,
-		DOTENV_CONFIG_PATH: join(root, "empty.env"),
+		DOTENV_CONFIG_PATH: join(root, "empty-fixture"),
 		DOTENV_CONFIG_QUIET: "true",
 	}
 	const tmp = process.env["TMPDIR"]
@@ -217,7 +224,13 @@ function guardEndpoints(
 	core.child.kill("SIGKILL")
 }
 
-function runCore(root: string, configFile: string, upstreamPort: number): Core {
+function runCore(
+	root: string,
+	configFile: string,
+	upstreamPort: number,
+	protectedMode = false,
+	preload?: string,
+): Core {
 	const env = childEnv(root, configFile)
 	for (const name of Object.keys(env))
 		if (
@@ -227,11 +240,17 @@ function runCore(root: string, configFile: string, upstreamPort: number): Core {
 				name !== "DOTENV_CONFIG_QUIET")
 		)
 			throw new Error(`Unexpected ${name} in the child environment`)
-	const child = spawn(process.execPath, [entry], {
-		cwd: root,
-		env,
-		stdio: ["ignore", "pipe", "pipe"],
-	})
+	if (protectedMode)
+		env["WAVEKIT_ACCESS_PRIVATE_DIRECTORY"] = join(root, "private")
+	const child = spawn(
+		process.execPath,
+		preload ? ["--import", preload, entry] : [entry],
+		{
+			cwd: root,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	)
 	children.push(child)
 	let stdout = ""
 	let stderr = ""
@@ -271,6 +290,12 @@ async function bootCore(
 	root: string,
 	upstreamPort: number,
 	stateDir: string,
+	options: {
+		enabled?: boolean
+		protectedMode?: boolean
+		dir?: string
+		preload?: string
+	} = {},
 ): Promise<{ core: Core; api: number }> {
 	const configFile = join(root, "config.yaml")
 	for (let attempt = 1; ; attempt++) {
@@ -301,7 +326,11 @@ async function bootCore(
 			decoders: [],
 			decoderPolicy: { catalogue: false },
 			stateDir,
-			scanner: { enabled: false },
+			scanner: {
+				enabled: options.enabled ?? false,
+				storage: { dir: options.dir },
+				iqCapture: { enabled: options.protectedMode ?? false },
+			},
 			resources: { enabled: false },
 			channelizer: { enabled: false },
 			api: { host: LOOPBACK, port: api },
@@ -310,7 +339,34 @@ async function bootCore(
 			liveDemod: { enabled: false, httpPort: ports.liveDemod },
 			digitalVoice: { enabled: false, httpPort: ports.digitalVoice },
 			logging: { level: "info" },
-			access: { mode: "legacy" },
+			access: options.protectedMode
+				? {
+						mode: "protected",
+						listenerScheme: "http",
+						exposure: "local-http",
+						allowedAuthorities: [`${LOOPBACK}:${api}`],
+						allowedOrigins: [`http://${LOOPBACK}:${api}`],
+						audio: {
+							analog: {
+								allowedAuthorities: [`${LOOPBACK}:${ports.liveDemod}`],
+								bindHost: LOOPBACK,
+							},
+							digital: {
+								allowedAuthorities: [`${LOOPBACK}:${ports.digitalVoice}`],
+								bindHost: LOOPBACK,
+							},
+						},
+						publicOrigins: {
+							api: `http://${LOOPBACK}:${api}`,
+							analogAudio: `http://${LOOPBACK}:${ports.liveDemod}`,
+							digitalAudio: `http://${LOOPBACK}:${ports.digitalVoice}`,
+						},
+						healthProbe: {
+							target: `http://${LOOPBACK}:${api}`,
+							host: `${LOOPBACK}:${api}`,
+						},
+					}
+				: { mode: "legacy" },
 		}
 		const source = config.sources[0]
 		if (source?.host !== LOOPBACK || source.port !== upstreamPort)
@@ -319,9 +375,15 @@ async function bootCore(
 			if (FORBIDDEN_PORTS.has(port))
 				throw new Error(`Refusing a forbidden port ${port}`)
 		await writeFile(configFile, JSON.stringify(config))
-		await writeFile(join(root, "empty.env"), "")
+		await writeFile(join(root, "empty-fixture"), "")
 
-		const core = runCore(root, configFile, upstreamPort)
+		const core = runCore(
+			root,
+			configFile,
+			upstreamPort,
+			options.protectedMode,
+			options.preload,
+		)
 		try {
 			await started(core)
 			return { core, api }
@@ -364,8 +426,10 @@ async function started(core: Core): Promise<void> {
 
 async function http(
 	port: number,
-	method: "GET" | "POST",
+	method: "GET" | "POST" | "PATCH" | "DELETE" | "PUT",
 	path: string,
+	token?: string,
+	body?: object,
 ): Promise<{ status: number | undefined; body: unknown }> {
 	return new Promise((resolve, reject) => {
 		const req = request(
@@ -374,7 +438,11 @@ async function http(
 				port,
 				path,
 				method,
-				headers: { Connection: "close" },
+				headers: {
+					Connection: "close",
+					...(token ? { Authorization: `Bearer ${token}` } : {}),
+					...(body ? { "Content-Type": "application/json" } : {}),
+				},
 			},
 			response => {
 				let text = ""
@@ -390,7 +458,7 @@ async function http(
 		)
 		req.setTimeout(5000, () => req.destroy(new Error("Request timed out")))
 		req.on("error", reject)
-		req.end()
+		req.end(body ? JSON.stringify(body) : undefined)
 	})
 }
 
@@ -475,3 +543,569 @@ describe("paused receiver feed across a core restart", () => {
 		expect(await stop(second)).toBe(0)
 	}, 60_000)
 })
+
+/** Include directories and mtimes, so even a same-byte rewrite or an empty new store fails. */
+async function tree(root: string) {
+	const entries: Record<string, unknown> = {}
+	for (const name of (await readdir(root, { recursive: true })).sort()) {
+		const path = join(root, name)
+		const info = await stat(path)
+		entries[name] = [
+			info.mode,
+			info.mtimeMs,
+			info.isDirectory()
+				? "dir"
+				: createHash("sha256")
+						.update(await readFile(path))
+						.digest("hex"),
+		]
+	}
+	return entries
+}
+
+const marks = ["fileVersion", "heldJournalFormat", "revision"] as const
+const cases = marks.flatMap(field =>
+	[false, true].flatMap(enabled =>
+		[false, true].map(populated => ({ field, enabled, populated })),
+	),
+)
+
+describe("newer scanner state through real startup and SIGTERM", () => {
+	it.each(cases)(
+		"$field alone, scanner enabled=$enabled, populated=$populated",
+		async ({ field, enabled, populated }) => {
+			const upstream = await fakeRtlTcp()
+			const root = await mkdtemp(join(tmpdir(), "wavekit-newer-"))
+			roots.push(root)
+			const state = join(root, "state")
+			const scanner = join(state, "scanner")
+			await mkdir(scanner, { recursive: true })
+			if (populated) {
+				const first = await bootCore(root, upstream.port, state, { enabled })
+				expect(
+					await http(first.api, "PATCH", "/api/scanner/settings", undefined, {
+						cpuBudgetCores: 1.25,
+					}),
+				).toMatchObject({ status: 200 })
+				expect(await stop(first.core)).toBe(0)
+				expect(
+					JSON.parse(
+						await readFile(join(scanner, "state-format.json"), "utf8"),
+					),
+				).toEqual(current)
+				expect(await readdir(scanner)).toEqual(
+					expect.arrayContaining([
+						"jobs.json",
+						"settings.json",
+						"discoveries.json",
+					]),
+				)
+			}
+			await writeFile(
+				join(scanner, "state-format.json"),
+				JSON.stringify({ ...current, [field]: current[field] + 1 }),
+			)
+			const before = await tree(state)
+			const { core, api } = await bootCore(root, upstream.port, state, {
+				enabled,
+			})
+			expect(core.stdout().match(/state-too-new/g)).toHaveLength(1)
+			expect(await http(api, "GET", "/api/scanner")).toMatchObject({
+				status: 200,
+				body: { stateIssue: "state-too-new" },
+			})
+			expect(
+				await http(api, "PATCH", "/api/scanner/settings", undefined, {
+					cpuBudgetCores: 2,
+				}),
+			).toMatchObject({ status: 503, body: { code: "state-too-new" } })
+			expect((await http(api, "GET", "/api/scanner/settings")).status).toBe(200)
+			if (populated)
+				expect(
+					JSON.stringify(
+						(await http(api, "GET", "/api/scanner/settings")).body,
+					),
+				).toContain("1.25")
+			for (const path of [
+				"/api/spectrum",
+				"/api/live-audio/status",
+				"/api/scanner/jobs",
+				"/api/scanner/discoveries",
+			]) {
+				expect((await http(api, "GET", path)).status, path).toBe(200)
+			}
+			expect(
+				(
+					await http(api, "PATCH", "/api/live-audio/config", undefined, {
+						squelch: -60,
+					})
+				).status,
+			).toBe(200)
+			expect((await http(api, "POST", "/api/live-audio/stop")).status).toBe(200)
+			expect(await tree(state)).toEqual(before)
+			expect(await stop(core)).toBe(0)
+			expect(await tree(state)).toEqual(before)
+		},
+		60000,
+	)
+
+	it("keeps all repair, capture, recording, backup and settings paths closed in protected mode", async () => {
+		const upstream = await fakeRtlTcp()
+		const root = await mkdtemp(join(tmpdir(), "wavekit-newer-protected-"))
+		roots.push(root)
+		const state = join(root, "state")
+		const dir = join(state, "custom")
+		const storage = await PrivateAccessStorage.open({
+			directory: join(root, "private"),
+			mode: "provision",
+			ownership: "single-host-pid-namespace",
+		})
+		const token = storage.useMachineCredential(value => value)
+		await storage.close()
+		const files = {
+			"source-feed.json": '{"version":1,"paused":["old-source"]}',
+			"station.json": '{"schemaVersion":2,"revision":7,"fields":{}}',
+			"station.json.corrupt-1": "prior",
+			"decoder-settings.json": '{"schemaVersion":2,"revision":7}',
+			"station.json.123.tmp": "temp",
+			"decoder-settings.json.123.tmp": "temp",
+			"recording-keeps.json.123.tmp": "temp",
+			"recordings/dv-calls/.wavekit-delete-ABC123/verified": "recording",
+			"iq-captures/example.cu8.partial": "partial",
+			"custom/state-format.json": JSON.stringify({
+				...current,
+				revision: current.revision + 1,
+			}),
+			"custom/jobs.json": '{"version":2,"leases":[]}',
+			"custom/settings.json": '{"version":2}',
+			"custom/discoveries.json": '{"version":2}',
+			"custom/engine/rtl.json":
+				'{"version":2,"absoluteFloors":[],"spurs":[],"kByRange":[]}',
+			"custom/engine/occupancy/rtl.json": '{"version":2}',
+			"custom/journal/observations-20200101.jsonl":
+				'{"at":"2020-01-01T00:00:00Z","seq":1,"op":"operator","payload":{"discoveries":[],"observations":[],"deleted":[],"heldFormat":4}}\n',
+			"custom/journal/observations-20260101.jsonl": '{"seq":2',
+			"custom/consolidation-plan.json": "{",
+			"custom/.backups/pre-unmarked.1/backup.json": "{}",
+			"custom/trial-memory.json": "{",
+			"custom/iq-captures/11111111-1111-4111-8111-111111111111.cf32.tmp":
+				"partial",
+			"custom/captures/.tmp/capture.cu8": "partial",
+			"custom/captures/example.tmp": "orphan",
+			"custom/recordings/dv/probe-a/audio.wav": "probe",
+			"custom/recordings/dv/d_old/.wavekit-delete-ABC123/verified": "recording",
+			"custom/evidence/d_old/psd.json": "{}",
+		}
+		for (const [name, text] of Object.entries(files)) {
+			const path = join(state, name)
+			await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+			await writeFile(path, text)
+			await utimes(path, 1, 1)
+		}
+		const before = await tree(state)
+		const { core, api } = await bootCore(root, upstream.port, state, {
+			enabled: true,
+			protectedMode: true,
+			dir,
+		})
+		expect((await http(api, "GET", "/api/scanner")).status).toBe(401)
+		expect(await http(api, "GET", "/api/scanner", token)).toMatchObject({
+			status: 200,
+			body: { jobs: { active: null, total: null } },
+		})
+		expect(await http(api, "GET", "/api/agent/status", token)).toMatchObject({
+			status: 200,
+			body: { scanner: { activeJobs: null, heldJobs: null, job: null } },
+		})
+		expect((await http(api, "GET", "/api/spectrum", token)).status).toBe(200)
+		for (const [method, path] of [
+			["GET", "/api/scanner/discoveries"],
+			["GET", "/api/scanner/jobs"],
+			["GET", "/api/scanner/settings"],
+			["GET", "/api/scanner/captures"],
+			["DELETE", "/api/scanner/captures/test"],
+			["POST", "/api/scanner/jobs"],
+			["PATCH", "/api/scanner/jobs/test"],
+			["POST", "/api/scanner/identify"],
+			["PATCH", "/api/scanner/discoveries/test"],
+			["DELETE", "/api/scanner/discoveries/test"],
+			["GET", "/api/iq/captures"],
+			["POST", "/api/iq/captures"],
+			["DELETE", "/api/iq/captures/test"],
+			["PUT", "/api/recordings/test/keep"],
+			["DELETE", "/api/recordings/test"],
+			["PATCH", "/api/station"],
+			["PUT", "/api/tuner-band-gain"],
+			["POST", "/api/sources/rtl/pause"],
+			["GET", "/api/operator-data"],
+			["GET", "/api/activity"],
+		] as const) {
+			expect(
+				await http(api, method, path, token),
+				method + " " + path,
+			).toMatchObject({ status: 503, body: { code: "state-too-new" } })
+		}
+		expect(await tree(state)).toEqual(before)
+		expect(await stop(core)).toBe(0)
+		expect(await tree(state)).toEqual(before)
+	}, 60000)
+})
+
+describe("publication before state writers", () => {
+	it.each([false, true])(
+		"fails closed on marker directory sync, enabled=%s",
+		async enabled => {
+			const upstream = await fakeRtlTcp()
+			const root = await mkdtemp(join(tmpdir(), "wavekit-marker-"))
+			roots.push(root)
+			const state = join(root, "state")
+			const scanner = join(state, "scanner")
+			const marker = join(scanner, "state-format.json")
+			await mkdir(state)
+			const storage = await PrivateAccessStorage.open({
+				directory: join(root, "private"),
+				mode: "provision",
+				ownership: "single-host-pid-namespace",
+			})
+			const token = storage.useMachineCredential(value => value)
+			await storage.close()
+			const station = join(state, "station.json")
+			const settings = join(state, "decoder-settings.json")
+			// Writable opens move these aside, even if nobody calls the API.
+			await writeFile(station, "{")
+			await writeFile(settings, "{")
+			const preload = join(root, "fault.mjs")
+			// Only the synthetic child sees the fault. Confirm fsync of the file, then the
+			// published name, before failing its directory sync. No test hooks in the core.
+			await writeFile(
+				preload,
+				`
+			import fs from "node:fs/promises"
+			import { syncBuiltinESMExports } from "node:module"
+			const open = fs.open
+			let fileSynced = false
+			fs.open = async (path, ...args) => {
+				const handle = await open(path, ...args)
+				const sync = handle.sync.bind(handle)
+				if (String(path).includes("/state-format.json.")) {
+					handle.sync = async () => { await sync(); fileSynced = true }
+				}
+				if (String(path).endsWith("/state/scanner")) {
+					handle.sync = async () => {
+						if (fileSynced && await fs.readFile(path + "/state-format.json", "utf8"))
+							process.stdout.write("marker-published-before-sync-fault\\n")
+						throw new Error("synthetic directory sync failure")
+					}
+				}
+				return handle
+			}
+			syncBuiltinESMExports()
+		`,
+			)
+			const { core, api } = await bootCore(root, upstream.port, state, {
+				enabled,
+				protectedMode: true,
+				preload,
+			})
+			expect(core.stdout()).toContain("marker-published-before-sync-fault")
+			expect((await stat(scanner)).mode & 0o777).toBe(0o700)
+			expect(JSON.parse(await readFile(marker, "utf8"))).toEqual(current)
+			expect(await http(api, "GET", "/api/scanner", token)).toMatchObject({
+				status: 200,
+				body: { stateIssue: "state-marker-unavailable" },
+			})
+			expect(await http(api, "PATCH", "/api/station", token, {})).toMatchObject(
+				{
+					status: 503,
+					body: {
+						code: "state-marker-unavailable",
+						message: expect.stringMatching(
+							/scanner\.storage\.dir.*parent folder/,
+						),
+					},
+				},
+			)
+			expect(await stop(core)).toBe(0)
+			expect(await readFile(station, "utf8")).toBe("{")
+			expect(await readFile(settings, "utf8")).toBe("{")
+			expect(await readdir(scanner)).toEqual(["state-format.json"])
+			// Retry must sync the already visible marker before admitting writers again.
+			const retry = await bootCore(root, upstream.port, state, {
+				enabled,
+				protectedMode: true,
+			})
+			expect(
+				(
+					await http(retry.api, "PATCH", "/api/scanner/settings", token, {
+						cpuBudgetCores: 1.25,
+					})
+				).status,
+			).toBe(200)
+			expect(await stop(retry.core)).toBe(0)
+			expect(
+				(await readdir(state)).some(n => n.startsWith("station.json.corrupt-")),
+			).toBe(true)
+			expect(
+				(await readdir(state)).some(n =>
+					n.startsWith("decoder-settings.json.corrupt-"),
+				),
+			).toBe(true)
+		},
+		60000,
+	)
+})
+
+describe("unknown backup inventory at startup", () => {
+	it.each([false, true])(
+		"keeps live controls and refuses all saved changes until restart, scanner enabled=%s",
+		async enabled => {
+			const upstream = await fakeRtlTcp()
+			const root = await mkdtemp(join(tmpdir(), "wk-hidden-"))
+			roots.push(root)
+			const state = join(root, "state")
+			const files = {
+				"scanner/state-format.json": JSON.stringify(current),
+				"scanner/.backups/pre-unmarked.1/backup.json": "{",
+				"scanner/captures/.tmp/capture.cu8": "preserve",
+				"scanner/recordings/dv/d_old/.wavekit-delete-ABC123/verified":
+					"recording",
+				"scanner/iq-captures/11111111-1111-4111-8111-111111111111.cf32.tmp":
+					"scratch",
+				"scanner/jobs.json": "{",
+				"scanner/settings.json": "{",
+				"station.json": "{",
+			}
+			for (const [name, text] of Object.entries(files)) {
+				const path = join(state, name)
+				await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+				await writeFile(path, text)
+				await utimes(path, 1, 1)
+			}
+			const before = await tree(state)
+			const { core, api } = await bootCore(root, upstream.port, state, {
+				enabled,
+			})
+			expect(await http(api, "GET", "/api/scanner")).toMatchObject({
+				status: 200,
+				body: {
+					stateIssue: "state-marker-unavailable",
+					stateBackup: { outcome: "skipped", reason: "unreadable" },
+				},
+			})
+			for (const path of [
+				"/api/scanner/discoveries/d_old",
+				"/api/scanner/captures/example",
+				"/api/recordings/example",
+			]) {
+				expect((await http(api, "DELETE", path)).status, path).toBe(503)
+			}
+			expect(
+				(
+					await http(api, "PATCH", "/api/live-audio/config", undefined, {
+						squelch: -60,
+					})
+				).status,
+			).toBe(200)
+			expect((await http(api, "GET", "/api/spectrum")).status).toBe(200)
+			expect(upstream.connections()).toBeGreaterThan(0)
+			expect(await stop(core)).toBe(0)
+			expect(await tree(state)).toEqual(before)
+		},
+		60000,
+	)
+})
+
+it("protects originals while a private backup stalls and again when the next start fails", async () => {
+	const upstream = await fakeRtlTcp()
+	const root = await mkdtemp(join(tmpdir(), "wk-stage-"))
+	roots.push(root)
+	const state = join(root, "state")
+	const scanner = join(state, "scanner")
+	const storage = await PrivateAccessStorage.open({
+		directory: join(root, "private"),
+		mode: "provision",
+		ownership: "single-host-pid-namespace",
+	})
+	const token = storage.useMachineCredential(value => value)
+	await storage.close()
+	for (const [name, text] of Object.entries({
+		"state-format.json": JSON.stringify({ ...current, revision: 0 }),
+		"jobs.json": '{"version":1,"jobs":[]}',
+		"recordings/dv/d_old/a.wav": "original recording",
+		"recordings/dv/d_old/.wavekit-delete-ABC123/verified": "pending deletion",
+		"captures/.tmp/old.cu8": "capture",
+		"iq-captures/11111111-1111-4111-8111-111111111111.cf32.tmp":
+			"disposable IQ",
+		"evidence/d_old/psd.json": "{}",
+	})) {
+		const file = join(scanner, name)
+		await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+		await writeFile(file, text)
+		await utimes(file, 1, 1)
+	}
+	const originals = async () =>
+		Object.fromEntries(
+			Object.entries(await tree(scanner)).filter(
+				([name]) => !name.startsWith(".backups"),
+			),
+		)
+	const before = await originals()
+	for (const outcome of ["pending", "skipped"]) {
+		const preload = join(root, "interrupt.mjs")
+		// Stop after the private tree is durable, before the marker can change.
+		await writeFile(
+			preload,
+			`
+   import fs from "node:fs/promises"
+   import {syncBuiltinESMExports} from "node:module"
+   const open=fs.open
+   fs.open=async(path,...args)=>{
+    const handle=await open(path,...args)
+    if(String(path).endsWith("/state/scanner")){
+     const sync=handle.sync.bind(handle)
+     handle.sync=async()=>{
+      await sync()
+      if(${outcome === "pending"}) await new Promise(resolve=>setTimeout(resolve,60000))
+      throw Object.assign(new Error("synthetic interruption"),{code:"EIO"})
+     }
+    }
+    return handle
+   }
+   syncBuiltinESMExports()
+  `,
+		)
+		const { core, api } = await bootCore(root, upstream.port, state, {
+			enabled: true,
+			protectedMode: true,
+			preload,
+		})
+		expect(await http(api, "GET", "/api/scanner", token)).toMatchObject({
+			body: {
+				stateIssue: "state-marker-unavailable",
+				stateBackup: { outcome },
+			},
+		})
+		expect(
+			(await readdir(join(scanner, ".backups"))).some(n =>
+				n.startsWith(".pre-"),
+			),
+		).toBe(true)
+		for (const path of [
+			"/api/recordings/test",
+			"/api/scanner/discoveries/d_old",
+			"/api/scanner/captures/test",
+			"/api/iq/captures/test",
+		]) {
+			expect((await http(api, "DELETE", path, token)).status, path).toBe(503)
+		}
+		expect((await http(api, "GET", "/api/spectrum", token)).status).toBe(200)
+		expect(await originals()).toEqual(before)
+		if (outcome === "pending") {
+			core.child.kill("SIGKILL")
+			await core.exited
+		} else expect(await stop(core)).toBe(0)
+		expect(await originals()).toEqual(before)
+	}
+}, 60000)
+
+it("holds writes for the whole start when only the initial marker read is denied", async () => {
+	const upstream = await fakeRtlTcp()
+	const root = await mkdtemp(join(tmpdir(), "wk-marker-read-"))
+	roots.push(root)
+	const state = join(root, "state")
+	const scanner = join(state, "scanner")
+	await mkdir(scanner, { recursive: true })
+	await writeFile(
+		join(scanner, "state-format.json"),
+		JSON.stringify({ ...current, revision: 0 }),
+	)
+	await writeFile(join(scanner, "jobs.json"), '{"version":1,"jobs":[]}')
+	const before = await tree(state)
+	const preload = join(root, "deny.mjs")
+	await writeFile(
+		preload,
+		`
+ import fs from "node:fs/promises"
+ import {syncBuiltinESMExports} from "node:module"
+ const readFile=fs.readFile
+ let denied=false
+ fs.readFile=async(path,...args)=>{
+  if(!denied && String(path).endsWith("/scanner/state-format.json")){
+   denied=true
+   throw Object.assign(new Error("denied"),{code:"EACCES"})
+  }
+  return readFile(path,...args)
+ }
+ syncBuiltinESMExports()
+ `,
+	)
+	const { core, api } = await bootCore(root, upstream.port, state, {
+		enabled: true,
+		preload,
+	})
+	expect(await http(api, "GET", "/api/scanner")).toMatchObject({
+		body: { stateIssue: "state-marker-unavailable" },
+	})
+	expect(
+		(await http(api, "DELETE", "/api/scanner/discoveries/test")).status,
+	).toBe(503)
+	expect(await stop(core)).toBe(0)
+	expect(await tree(state)).toEqual(before)
+}, 60000)
+
+it("keeps Activity and listening live when a journal read stalls before migration", async () => {
+	const upstream = await fakeRtlTcp()
+	const root = await mkdtemp(join(tmpdir(), "wavekit-history-"))
+	roots.push(root)
+	const state = join(root, "state")
+	const scanner = join(state, "scanner")
+	await mkdir(join(scanner, "journal"), { recursive: true })
+	await writeFile(
+		join(scanner, "state-format.json"),
+		JSON.stringify({ ...current, revision: 0 }),
+	)
+	await writeFile(join(scanner, "journal", "observations-20261212.jsonl"), "{")
+	const before = await tree(scanner)
+	const preload = join(root, "stall.mjs")
+	await writeFile(
+		preload,
+		`
+		import fs from "node:fs/promises"
+		import { syncBuiltinESMExports } from "node:module"
+		const readdir = fs.readdir
+		fs.readdir = (path, ...args) => String(path).endsWith("/scanner/journal")
+			? new Promise(resolve => setTimeout(resolve, 60000))
+			: readdir(path, ...args)
+		syncBuiltinESMExports()
+	`,
+	)
+	const { core, api } = await bootCore(root, upstream.port, state, {
+		enabled: true,
+		preload,
+	})
+	expect(await http(api, "GET", "/api/scanner")).toMatchObject({
+		body: { stateIssue: "state-unreadable" },
+	})
+	for (const method of ["DELETE", "PATCH"] as const) {
+		expect(
+			await http(api, method, "/api/scanner/discoveries/d_test"),
+		).toMatchObject({
+			status: 503,
+			body: { code: "state-unreadable" },
+		})
+	}
+	expect((await http(api, "GET", "/api/spectrum")).status).toBe(200)
+	expect(
+		(
+			await http(api, "PATCH", "/api/live-audio/config", undefined, {
+				squelch: -60,
+			})
+		).status,
+	).toBe(200)
+	expect(await http(api, "GET", "/api/activity/status")).toMatchObject({
+		status: 200,
+		body: { enabled: true },
+	})
+	expect(await stop(core)).toBe(0)
+	expect(await tree(scanner)).toEqual(before)
+}, 60000)

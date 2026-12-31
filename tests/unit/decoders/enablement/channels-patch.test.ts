@@ -10,6 +10,7 @@ import fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
+import type { DecoderSettingsView } from "@wavekit/api-types"
 import Fastify, { type FastifyInstance } from "fastify"
 import pino from "pino"
 import { afterEach, expect, it, vi } from "vitest"
@@ -37,11 +38,13 @@ afterEach(async () => {
 
 async function setup({
 	channelizer = true,
+	catalogue = false,
 	enablement = true,
 	type = "dsd-fme",
 	voice = {},
 }: {
 	channelizer?: boolean
+	catalogue?: boolean
 	enablement?: boolean
 	type?: string
 	voice?: Partial<DecoderConfig>
@@ -94,7 +97,7 @@ async function setup({
 							planner: planPlacements,
 							gate,
 							resolveMode: () => ({ mode: "auto", source: "default" }),
-							isCatalogue: () => false,
+							isCatalogue: () => catalogue,
 							unavailable: () => false,
 							recheckAvailable: async () => true,
 							vfo: () => null,
@@ -158,7 +161,15 @@ async function setup({
 			payload: { options },
 			headers,
 		})
-	return { manager, provider, patch, settings, sources }
+	const read = async () => {
+		const response = await app.inject({
+			method: "GET",
+			url: "/api/decoders/voice/settings",
+		})
+		expect(response.statusCode).toBe(200)
+		return response.json<DecoderSettingsView>()
+	}
+	return { manager, provider, patch, read, settings, sources }
 }
 
 interface Field {
@@ -176,6 +187,42 @@ const placementSet = (f: Fixture) =>
 		primary: p.primary,
 		channelHz: p.channelHz,
 	}))
+
+it.each(["multimon-ng", "direwolf", "dsd-fme"])(
+	"%s reports channelsHz as read-only on raw input, including after a revert",
+	async type => {
+		const f = await setup({ type, voice: { options: { channelsHz: CHANNELS } } })
+		const setting = (view: DecoderSettingsView) =>
+			view.options.find(o => o.key === "channelsHz")
+		const channel = setting(await f.read())
+		expect(channel).toMatchObject({ patchable: false, present: true })
+		expect(channel).not.toHaveProperty("value")
+		expect((await f.patch({ channelsHz: [CENTRE] })).statusCode).toBe(400)
+		const revert = await f.patch({ channelsHz: null })
+		expect(revert.statusCode).toBe(200)
+		expect(
+			setting(revert.json<{ settings: DecoderSettingsView }>().settings),
+		).toEqual(channel)
+	},
+)
+
+it.each(["multimon-ng", "direwolf", "dsd-fme"])(
+	"%s accepts channel lists for catalogue and channelized YAML decoders",
+	async type => {
+		for (const catalogue of [true, false]) {
+			const f = await setup({
+				type,
+				catalogue,
+				voice: { useChannelizer: !catalogue },
+			})
+			const view = await f.read()
+			expect(view.options.find(o => o.key === "channelsHz")?.patchable).toBe(
+				true,
+			)
+			expect((await f.patch({ channelsHz: CHANNELS })).statusCode).toBe(200)
+		}
+	},
+)
 
 it("a YAML decoder without useChannelizer refuses a channelsHz list and names the supported ways", async () => {
 	const f = await setup()

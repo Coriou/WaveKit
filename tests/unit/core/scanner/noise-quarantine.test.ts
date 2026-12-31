@@ -13,17 +13,22 @@ import {
 	mkdir,
 	symlink,
 	mkdtemp,
+	open,
 	readFile,
 	readdir,
 	realpath,
 	rm,
+	unlink,
 	writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { wavHeader } from "../../../../src/core/scanner/channel/wav-writer.js"
-import type { AnalogMetadataAdapter } from "../../../../src/core/scanner/store/analog-operations.js"
+import type {
+	AnalogMetadataAdapter,
+	AnalogOperationIo,
+} from "../../../../src/core/scanner/store/analog-operations.js"
 import { DiscoveryStore } from "../../../../src/core/scanner/store/discovery-store.js"
 import { EvidenceStore } from "../../../../src/core/scanner/store/evidence-store.js"
 import {
@@ -31,6 +36,7 @@ import {
 	NOISE_QUARANTINE_DIR,
 	NOISE_QUARANTINE_MAX_AGE_MS,
 	NOISE_QUARANTINE_MAX_BYTES,
+	NOISE_QUARANTINE_MAX_FILES,
 	NoiseQuarantine,
 	NoiseQuarantineSidecarSchema,
 	ORPHAN_GRACE_MS,
@@ -42,6 +48,15 @@ import type { RecordingBinding } from "../../../../src/core/scanner/store/record
 import { createRecordingInventory } from "../../../../src/core/recordings/inventory.js"
 import { createLogger } from "../../../../src/utils/logger.js"
 import { counterIds, makeObs } from "../../../mocks/scanner/observations.js"
+import { FskSource } from "./wideband-nfm-fixtures.js"
+import {
+	harness as recorderHarness,
+	input,
+	LOW,
+	LOW_FS as fs,
+	LOW_OFFSET as offset,
+	snapshot,
+} from "./wideband-recorder-harness.js"
 
 const logger = createLogger({ level: "fatal" })
 const NOW = Date.UTC(2026, 10, 22, 12, 0, 0)
@@ -147,9 +162,17 @@ describe("noise quarantine bounds", () => {
 		expect(NOISE_QUARANTINE_MAX_BYTES / 16_000 / 3600).toBeCloseTo(9.1, 1)
 		expect(Math.floor(NOISE_QUARANTINE_MAX_BYTES / 80_044)).toBe(6_549)
 		expect(NOISE_QUARANTINE_DIR).toBe(join("quarantine", "noise"))
-		// A measured file is at least 94 frames (48 044 B): 500 MiB holds at most ~10 900 of
-		// them, so the 20 000 count bound never applies before the size bound.
-		expect(Math.floor(NOISE_QUARANTINE_MAX_BYTES / 48_044)).toBe(10_912)
+		// At 150 files/hour even five-second files fill the byte limit before
+		// seven days. These are upper bounds before sidecars.
+		const hours = (seconds: number) =>
+			Math.floor(NOISE_QUARANTINE_MAX_BYTES / (44 + seconds * 16_000)) / 150
+		expect(hours(5)).toBeCloseTo(43.66, 2)
+		expect(hours(120)).toBeCloseTo(1.82, 2)
+		// At the partial floor (47 × 32 ms) there can be over 20,000 WAVs.
+		expect(NOISE_QUARANTINE_MAX_FILES).toBe(20_000)
+		expect(
+			Math.floor(NOISE_QUARANTINE_MAX_BYTES / (44 + 47 * 256 * 2)),
+		).toBeGreaterThan(NOISE_QUARANTINE_MAX_FILES)
 	})
 
 	it("age: 7 d − 1 ms kept, 7 d + 1 ms pruned, exactly 7 d kept", async () => {
@@ -250,11 +273,15 @@ describe("noise quarantine bounds", () => {
 		})
 		const a = await plant(q, mtimes, 10, NOW - 3000)
 		const b = await plant(q, mtimes, 10, NOW - 2000)
+		const sidecar = (wav: string) => wav.replace(/\.wav$/, ".json")
+		for (const wav of [a, b]) await writeFile(sidecar(wav), "{}")
 		await q.prune()
 		expect([a, b].map(p => existsSync(p))).toEqual([true, true])
 		const c = await plant(q, mtimes, 10, NOW - 1000)
+		await writeFile(sidecar(c), "{}")
 		await q.prune()
 		expect([a, b, c].map(p => existsSync(p))).toEqual([false, true, true])
+		expect(existsSync(sidecar(a))).toBe(false)
 	})
 
 	it("a missing folder is not an error; a folder inside a day folder is left alone", async () => {
@@ -867,7 +894,10 @@ describe("noise quarantine admit", () => {
 })
 
 async function harness(
-	opts: { noiseQuarantine?: false | { fs: NoiseQuarantineFs } } = {},
+	opts: {
+		noiseQuarantine?: false | { fs: NoiseQuarantineFs }
+		analogIo?: AnalogOperationIo
+	} = {},
 ) {
 	const root = await tempRoot()
 	const store = new DiscoveryStore({
@@ -919,6 +949,7 @@ async function harness(
 		now: () => NOW,
 		statfs: async () => ({ freeBytes: 1e9 }),
 		isDiscoveryLive: id => !!store.get(id),
+		...(opts.analogIo ? { analogIo: opts.analogIo } : {}),
 		...(opts.noiseQuarantine !== undefined
 			? { noiseQuarantine: opts.noiseQuarantine }
 			: {}),
@@ -979,6 +1010,127 @@ describe("noise quarantine through the analog operation's cancel", () => {
 		expect(await h.inventory.resolve(`scan:${alias}`)).toBeNull()
 		expect(h.evidence.recordingPath(alias)).toBeNull()
 	})
+
+	it.each(["close", "mkdir", "rename", "sidecar", "cleanup-rmdir", "clear"])(
+		"checks a late encryption veto while noise is pending (%s)",
+		async stage => {
+			const entered = Promise.withResolvers<void>()
+			const release = Promise.withResolvers<void>()
+			const wait = async (at: string) => {
+				if (stage !== at && !(stage === "clear" && at === "close")) return
+				entered.resolve()
+				await release.promise
+			}
+			let moves = 0
+			const h = await harness({
+				analogIo: {
+					unlink,
+					checkpoint: wait,
+					wavIo: {
+						open: async (path, flags) => {
+							const file = await open(path, flags)
+							return {
+								write: (b, off, len, pos) => file.write(b, off, len, pos),
+								sync: () => file.sync(),
+								close: async () => {
+									await wait("close")
+									await file.close()
+								},
+							}
+						},
+						unlink,
+						inspect: async () => {
+							throw new Error("A noise cancel must not finalize the WAV")
+						},
+					},
+				},
+				noiseQuarantine: {
+					fs: {
+						...nodeNoiseQuarantineFs,
+						mkdir: async path => {
+							await nodeNoiseQuarantineFs.mkdir(path)
+							await wait("mkdir")
+						},
+						rename: async (from, to) => {
+							moves++
+							await nodeNoiseQuarantineFs.rename(from, to)
+							await wait("rename")
+						},
+						writeFile: async (path, data) => {
+							await nodeNoiseQuarantineFs.writeFile(path, data)
+							await wait("sidecar")
+						},
+					},
+				},
+			})
+			// Admit before feeding synthetic IQ so the virtual clock cannot outrun disk I/O.
+			const op = h.evidence.beginAnalog({
+				discoveryId: h.discoveryId,
+				observationId: "o1",
+				binding: h.binding,
+			})
+			await op.ready
+			let writing = Promise.resolve()
+			let noise = false
+			const r = recorderHarness({
+				fs,
+				offset,
+				manualReports: true,
+				voicePrior: () => ({
+					labels: [],
+					class: "analog-fm",
+					analogVoice: () => false,
+				}),
+				beginWrap: () => () => ({
+					...op,
+					push: pcm => {
+						writing = op.push(pcm)
+						return writing
+					},
+					cancel: (...args) => {
+						noise = args[1] !== undefined
+						op.cancel(...args)
+					},
+				}),
+			})
+			const fsk = new FskSource({
+				fs,
+				offsetHz: offset,
+				levelsHz: [-1944, -648, 648, 1944],
+			})
+			await r.feed(1, false)
+			for (let i = 0; i < 240; i++) {
+				r.engine.write(fsk.next(fs / 40, true))
+				r.rec.track(input("a", snapshot("a", fs, r.engine.liveEdge(), LOW)))
+				await r.pump()
+				await writing
+			}
+			r.rec.closed("a", snapshot("a", fs, 7 * fs, LOW), null)
+			for (let i = 0; i < 120; i++) {
+				await r.feed(0.025, false)
+				await writing
+			}
+			const veto = r.rec.closed("b", snapshot("b", fs, 2 * fs, LOW), null)
+			r.rec.reportsThrough("rtl", { stream: 1, epoch: 1 }, Infinity)
+			try {
+				expect(await Promise.race([entered.promise, op.settled])).toBeUndefined()
+				expect(noise).toBe(true)
+				if (stage !== "clear") veto!()
+			} finally {
+				release.resolve()
+			}
+			await r.rec.idle()
+			expect((await op.settled).outcome).toBe("aborted")
+			expect(moves).toBe(stage === "close" || stage === "mkdir" ? 0 : 1)
+			const files = await filesUnder(join(h.root, NOISE_QUARANTINE_DIR))
+			expect(files).toEqual(
+				stage === "clear"
+					? ["json", "wav"].map(ext => join(DAY, `${op.operationId}.${ext}`))
+					: [],
+			)
+		},
+		60_000,
+	)
 
 	it("a non-noise cancel still deletes (no quarantine)", async () => {
 		const h = await harness()

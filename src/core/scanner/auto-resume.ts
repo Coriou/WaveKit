@@ -14,6 +14,14 @@ export class ResumeActivity {
 	/** First time an unchanged elapsed deadline was reported, so it stays stable. */
 	private elapsed: { deadline: number; at: number } | null = null
 
+	private formatted: { at: number; iso: string } | null = null
+
+	private timeOf(at: number): string {
+		if (this.formatted?.at !== at)
+			this.formatted = { at, iso: new Date(at).toISOString() }
+		return this.formatted.iso
+	}
+
 	status(
 		activity: { audio: boolean; recording: boolean; identify: boolean },
 		idleSince: number | null,
@@ -45,7 +53,7 @@ export class ResumeActivity {
 		const deadline = Math.max(idleSince, this.floor) + delay
 		if (deadline > now) {
 			this.elapsed = null
-			return { resumeAt: new Date(deadline).toISOString(), resumeHeldBy: null }
+			return { resumeAt: this.timeOf(deadline), resumeHeldBy: null }
 		}
 		// A deadline already passed (resume still pending, e.g. the lease is held
 		// elsewhere) reads as the moment it was first seen elapsed: never an epoch
@@ -53,7 +61,7 @@ export class ResumeActivity {
 		if (this.elapsed?.deadline !== deadline)
 			this.elapsed = { deadline, at: now }
 		return {
-			resumeAt: new Date(this.elapsed.at).toISOString(),
+			resumeAt: this.timeOf(this.elapsed.at),
 			resumeHeldBy: null,
 		}
 	}

@@ -20,8 +20,15 @@ import { isTxId } from "../transmissions/types.js"
 import { createComponentLogger, type Logger } from "../../utils/logger.js"
 import type { ActivityRecordingLinks } from "./runtime.js"
 import type { RecordingChangePayload } from "./storage/contract.js"
-import { activityChannelOf } from "./storage/row.js"
-import { RECORDINGS_IN_PROGRESS_MS } from "@wavekit/api-types"
+import {
+	activityChannelOf,
+	isRecordingContent,
+	isRecordingSignal,
+} from "./storage/row.js"
+import {
+	RECORDINGS_IN_PROGRESS_MS,
+	type RecordingMeasurements,
+} from "@wavekit/api-types"
 
 /** Between two sweeps of the linked keys (at most ACTIVITY_LINKS_MAX map reads each). */
 export const RECORDING_LINK_SWEEP_MS = 60_000
@@ -40,7 +47,14 @@ export const RECORDING_LINK_MISSING_MS = Math.max(
 /** Keys per unlink change (one writer transaction; about 2 ms per key at most). */
 export const RECORDING_LINK_UNLINK_CHUNK = 256
 
+type NameListener = (
+	id: string,
+	content: NonNullable<RecordingChangePayload["content"]>,
+) => void
+
 export interface RecordingKeptSource {
+	on(event: "recording-named", listener: NameListener): unknown
+	off(event: "recording-named", listener: NameListener): unknown
 	on(
 		event: "recording-kept",
 		listener: (kept: RecordingKeptEvent) => void,
@@ -63,8 +77,7 @@ export interface RecordingKeptEvent {
 	at: number
 	/**
 	 * The channel the file was kept on: the discovery owning it at the commit (through merge
-	 * aliases) and that discovery's frequency. Absent or malformed: the row has no channel and
-	 * keeps the older title.
+	 * aliases) and that discovery's frequency. Absent or malformed: the row has no channel.
 	 */
 	channel?: { discoveryId: string | null; frequencyHz: number } | null
 	/** The file's transmission (start) and the others it spans (at most 7); malformed: dropped. */
@@ -72,6 +85,8 @@ export interface RecordingKeptEvent {
 	moreTxIds?: readonly string[]
 	/** The file's own first-sample wall time (ISO); malformed: dropped. */
 	startedAt?: string | null
+	signal?: { startedAt: string; durationMs: number }
+	content?: RecordingChangePayload["content"]
 }
 
 export interface RecordingLinkWiringOptions {
@@ -100,6 +115,8 @@ export interface RecordingLinkWiringOptions {
 export interface RecordingLinkWiring {
 	/** The catalogue's `activityEventId` lookup (memory). */
 	activityEventId(key: string): string | null
+	recordingLinkRefused(key: string): boolean
+	recordingMeasurements(key: string): RecordingMeasurements | undefined
 	/** One sweep now (tests; the timer runs it every sweepMs). */
 	sweep(): void
 	close(): void
@@ -149,6 +166,8 @@ export function recordingChangeOf(
 			: null,
 		durationMs: duration,
 		finalizedAt: new Date(kept.at).toISOString(),
+		...(isRecordingSignal(kept.signal) ? { signal: { ...kept.signal } } : {}),
+		...(isRecordingContent(kept.content) ? { content: kept.content } : {}),
 		...(channel === null ? {} : { channel }),
 		...txMembersOf(kept),
 	}
@@ -244,6 +263,15 @@ export function wireRecordingLinks(
 			)
 	}
 
+	const onNamed: NameListener = (id, content) => {
+		if (!closed && isRecordingContent(content))
+			links?.link({
+				type: "name-recording",
+				recordingId: `scan:${id}`,
+				content,
+			})
+	}
+	options.scanner?.on("recording-named", onNamed)
 	options.scanner?.on("recording-kept", onKept)
 	const offLinks =
 		links?.onLinks(events => {
@@ -274,11 +302,16 @@ export function wireRecordingLinks(
 			if (closed || links === null) return null
 			return links.recordingEventId(key)
 		},
+		recordingLinkRefused: key =>
+			!closed && links?.recordingLinkRefused?.(key) === true,
+		recordingMeasurements: key =>
+			closed ? undefined : links?.recordingMeasurements?.(key),
 		sweep,
 		close() {
 			if (closed) return
 			closed = true
 			clearInterval(timer)
+			options.scanner?.off("recording-named", onNamed)
 			options.scanner?.off("recording-kept", onKept)
 			offLinks?.()
 			missing.clear()

@@ -273,7 +273,6 @@ describe("Rule P: a status item under an open panel's room yields (LY rules §2.
 	it("a docked item is seen only while its host is shown and its target exists", () => {
 		const sheet: DrawerInput = {
 			id: "activity",
-			wantedW: 420,
 			expanded: false,
 			pane: null,
 			hasNoticeSlot: true,
@@ -389,7 +388,6 @@ const drawerArb: fc.Arbitrary<DrawerInput | null> = fc.option(
 			"recordings" as const,
 			"settings" as const,
 		),
-		wantedW: fc.integer({ min: 360, max: 640 }),
 		expanded: fc.boolean(),
 		pane: fc.constant(null),
 		hasNoticeSlot: fc.boolean(),
@@ -676,7 +674,6 @@ describe("Rule D: a held card with no legal spot left (LY rules §4.1)", () => {
 			],
 			drawer: {
 				id: "activity",
-				wantedW: 420,
 				expanded: false,
 				pane: null,
 				hasNoticeSlot: true,

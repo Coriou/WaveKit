@@ -1,6 +1,8 @@
 //! One channel's DSP: NCO translation, the planned stage chain, and output encoding. Output
 //! timing follows one absolute schedule for the whole chain (plan A12).
 
+pub(crate) mod coarse;
+
 use crate::{
     afc::Afc,
     convert::f32_to_cu8,
@@ -61,6 +63,7 @@ pub struct ProcessOutcome {
 pub struct ChannelDsp {
     spec: ChannelSpec,
     nco: Nco,
+    split: Option<coarse::Split>,
     stages: Vec<RationalFir>,
     afc: Option<Afc>,
     filter_taps: usize,
@@ -72,7 +75,7 @@ pub struct ChannelDsp {
     emitted: u64,
     held_i: Vec<f32>,
     held_q: Vec<f32>,
-    // The chain's working buffers: one block's input after the NCO, then each stage's output.
+    // Ping-pong stage outputs, or the NCO output for a pass-through channel.
     work_i: Vec<f32>,
     work_q: Vec<f32>,
     next_i: Vec<f32>,
@@ -115,6 +118,7 @@ impl ChannelDsp {
         let lookahead = afc.as_ref().map_or(0, Afc::delay_samples) as f64;
         ChannelDsp {
             nco: Nco::new(spec.offset_hz, spec.input_rate as f64),
+            split: None,
             afc,
             group_delay: delay_s * spec.output_rate as f64 + lookahead,
             filter_taps: taps,
@@ -142,8 +146,16 @@ impl ChannelDsp {
     /// carrier correction (a capture recentre keeps the channel on the same signal); a move to
     /// another frequency also calls [`Self::restart_afc`].
     pub fn retune(&mut self, offset_hz: f64) {
-        self.nco
-            .set_frequency(offset_hz, self.spec.input_rate as f64);
+        self.recenter(offset_hz, offset_hz - self.spec.offset_hz);
+    }
+
+    pub(crate) fn recenter(&mut self, offset_hz: f64, delta: f64) {
+        let fs = self.spec.input_rate as f64;
+        if let Some(split) = &mut self.split {
+            split.retune(delta, fs);
+        } else {
+            self.nco.set_frequency(offset_hz, fs);
+        }
         self.spec.offset_hz = offset_hz;
     }
 
@@ -196,7 +208,7 @@ impl ChannelDsp {
 
     /// Number of filter stages in the planned chain (0 for pass-through).
     pub fn stage_count(&self) -> usize {
-        self.stages.len()
+        self.stages.len() + if self.split.is_some() { 2 } else { 0 }
     }
 
     /// Samples produced by the chain but not yet due under the A12 schedule (≤ `stage_count()`).
@@ -206,7 +218,12 @@ impl ChannelDsp {
 
     /// Fresh-start state (NCO index, filter history, polyphase phase, A12 schedule); used for input gaps.
     pub fn reset(&mut self) {
-        self.nco.reset();
+        if let Some(s) = &mut self.split {
+            s.reset(self.spec.input_rate as f64);
+            self.nco = s.fine(&self.spec);
+        } else {
+            self.nco.reset();
+        }
         for s in &mut self.stages {
             s.reset();
         }
@@ -227,10 +244,17 @@ impl ChannelDsp {
         debug_assert_eq!(i.len(), q.len());
         self.work_i.clear();
         self.work_q.clear();
-        self.work_i.extend_from_slice(i);
-        self.work_q.extend_from_slice(q);
-        self.nco.mix(&mut self.work_i, &mut self.work_q);
-        for st in &mut self.stages {
+        let mut stages = self.stages.iter_mut();
+        if let Some(first) = stages.next() {
+            let block = self.split.as_mut().map(|s| s.block(i, q));
+            let (i, q) = block.as_ref().map_or((i, q), |b| (&b.i[..], &b.q[..]));
+            first.process_mixed(&mut self.nco, i, q, &mut self.work_i, &mut self.work_q);
+        } else {
+            self.work_i.extend_from_slice(i);
+            self.work_q.extend_from_slice(q);
+            self.nco.mix(&mut self.work_i, &mut self.work_q);
+        }
+        for st in stages {
             self.next_i.clear();
             self.next_q.clear();
             st.process(
@@ -259,10 +283,10 @@ impl ChannelDsp {
         }
         self.emitted += release as u64;
         debug_assert!(
-            self.held_i.len() - release <= self.stages.len(),
+            self.held_i.len() - release <= self.stage_count(),
             "held {} > {} stages (plan A12)",
             self.held_i.len() - release,
-            self.stages.len()
+            self.stage_count()
         );
         release
     }
@@ -304,6 +328,20 @@ impl ChannelDsp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_same_output_state(&self, other: &Self) {
+        assert_eq!((self.n_in, self.emitted), (other.n_in, other.emitted));
+        assert_eq!(self.group_delay.to_bits(), other.group_delay.to_bits());
+        for (x, y) in [(&self.held_i, &other.held_i), (&self.held_q, &other.held_q)] {
+            assert!(x.iter().map(|v| v.to_bits()).eq(y.iter().map(|v| v.to_bits())));
+        }
+        match (&self.afc, &other.afc) {
+            (Some(a), Some(b)) => a.assert_same_decisions(b),
+            (None, None) => {}
+            _ => panic!("AFC configuration differs"),
+        }
+    }
+
     /// f32 output for property tests (no encoding); same schedule as `process`.
     pub fn process_f32(&mut self, i: &[f32], q: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let released = self.run_chain(i, q);
@@ -342,6 +380,102 @@ mod tests {
                 )
             })
             .unzip()
+    }
+
+    #[test]
+    fn halving_matches_polyphase_bytes_across_splits_gaps_retunes_and_pool_sizes() {
+        let mut plan = plan_chain(1_024_000, 48_000, 12_500.0, 6_250.0).unwrap();
+        check_halves(&plan);
+        // Include the shared front's 15-tap shape along with private 11 and 13.
+        plan.stages[0].prototype = crate::design::lowpass(0.25, 0.325, 1.0);
+        check_halves(&plan);
+    }
+
+    fn check_halves(plan: &ChainPlan) {
+        use crate::dsp_pool::{DspPool, Job};
+
+        struct Stream(ChannelDsp, Vec<u8>);
+        impl Job for Stream {
+            fn run(&mut self, i: &[f32], q: &[f32]) {
+                self.1.clear();
+                self.0.process(i, q, &mut self.1);
+            }
+        }
+
+        // L=2, M=4 always visits phase zero. Insert a zero between taps so that
+        // this phase has exactly the old coefficients, but takes the general loop.
+        let mut general = plan.clone();
+        let mut halves = 0;
+        for stage in &mut general.stages {
+            if (stage.spec.l, stage.spec.m) == (1, 2) {
+                halves += 1;
+                stage.spec.l = 2;
+                stage.spec.m = 4;
+                stage.prototype = stage.prototype.iter().flat_map(|&h| [h, 0.0]).collect();
+                stage.prototype.pop();
+            }
+        }
+        assert_eq!(halves, 4);
+        let channels = |plan: &ChainPlan| {
+            (0..6)
+                .map(|k| {
+                    let request = ChannelSpec {
+                        offset_hz: (k as f64 - 2.0) * 47_321.5,
+                        transition_hz: 6_250.0,
+                        ..afc_spec(1_024_000, (k < 3).then_some(2_000.0))
+                    };
+                    Stream(ChannelDsp::from_plan(request, plan), Vec::new())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (i, q) = ramp(262_144);
+        for helpers in 0..=3 {
+            let mut pool = DspPool::new(helpers);
+            let mut actual = channels(plan);
+            let mut expected = channels(&general);
+            let mut seed = 0x78ac_283du32;
+            let mut start = 0;
+            for step in 0.. {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let len = match step % 16 {
+                    0 => 4095,
+                    1 => 0,
+                    2 => 1,
+                    3 => 4096,
+                    4 => 4097,
+                    5 => 8192,
+                    6 => 16_384,
+                    9 => 12_301,
+                    _ => seed as usize % 16_385,
+                };
+                let end = (start + len).min(i.len());
+                for stream in actual.iter_mut().chain(&mut expected) {
+                    match step % 16 {
+                        4 => stream.0.retune(seed as i32 as f64 * 0.0001),
+                        8 => stream.0.retune(0.0),
+                        13 => stream.0.reset(),
+                        _ => {}
+                    }
+                }
+                pool.run(&mut actual, &i[start..end], &q[start..end]);
+                for (a, b) in actual.iter().zip(&mut expected) {
+                    // The serial oracle never sees two full NCO spans at once.
+                    b.1.clear();
+                    for (bi, bq) in i[start..end].chunks(4095).zip(q[start..end].chunks(4095)) {
+                        b.0.process(bi, bq, &mut b.1);
+                    }
+                    assert_eq!(a.1, b.1, "helpers={helpers}, step={step}");
+                    a.0.assert_same_output_state(&b.0);
+                }
+                start = end;
+                if start == i.len() {
+                    break;
+                }
+            }
+            assert_eq!(pool.started(), helpers);
+        }
     }
 
     #[test]

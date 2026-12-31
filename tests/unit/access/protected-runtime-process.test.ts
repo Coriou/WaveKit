@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process"
-import type { ChildProcess } from "node:child_process"
 import {
 	access,
 	mkdir,
@@ -25,6 +24,7 @@ import { z } from "zod"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { OperatorDataStorage } from "../../../src/operator-data/storage.js"
 import { PrivateAccessStorage } from "../../../src/access/private-storage.js"
+import { marker, type RunningCore } from "./process-marker.js"
 
 const repository = fileURLToPath(new URL("../../../", import.meta.url))
 let buildDirectory: string | undefined
@@ -564,13 +564,6 @@ afterAll(async () => {
 	if (buildDirectory) await rm(buildDirectory, { recursive: true, force: true })
 })
 
-interface RunningCore {
-	child: ChildProcess
-	exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
-	stdout(): string
-	stderr(): string
-}
-
 afterEach(async () => {
 	for (const socket of sockets.splice(0)) socket.terminate()
 	for (const core of processes.splice(0)) {
@@ -731,39 +724,8 @@ function run(
 	return core
 }
 
-async function started(core: RunningCore): Promise<void> {
-	const deadline = Date.now() + 8000
-	while (Date.now() < deadline) {
-		if (core.stdout().includes("WaveKit started successfully")) return
-		if (core.child.exitCode !== null || core.child.signalCode !== null)
-			throw new Error("Built core exited before startup completed")
-		await delay(20)
-	}
-	throw new Error("Built core startup deadline exceeded")
-}
-
-async function marker(core: RunningCore, value: string): Promise<void> {
-	if (core.stdout().includes(value)) return
-	await new Promise<void>((resolve, reject) => {
-		const check = () => {
-			if (core.stdout().includes(value)) {
-				cleanup()
-				resolve()
-			}
-		}
-		const ended = () => {
-			cleanup()
-			reject(new Error("Core exited before fixture marker"))
-		}
-		const cleanup = () => {
-			core.child.stdout?.off("data", check)
-			core.child.off("close", ended)
-		}
-		core.child.stdout?.on("data", check)
-		core.child.once("close", ended)
-		check()
-	})
-}
+const started = (core: RunningCore) =>
+	marker(core, "WaveKit started successfully", 8_000)
 
 async function http(
 	port: number,

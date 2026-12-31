@@ -145,7 +145,7 @@ it. Provenance `ranges[<i>].name` = `operator` when set.
 
 ## Protocol precedence
 
-Unchanged and documented in `docs/SCANNER.md`: an operator job-level `protocols`
+Unchanged and documented in [scanner jobs](../../engineering/scanner-rules.md#jobs): an operator job-level `protocols`
 (provenance `operator`, including `[]`) overrides every range; otherwise the union of the
 covering enabled ranges' protocols applies, per signal at runtime and per hop in the
 preview. Editing a range's `protocols` while job-level `protocols` is set changes the

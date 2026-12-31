@@ -1,7 +1,7 @@
 /**
  * Carrier quieting of a scanner analog file (QuietingMeter, fed by the file's SpeechContentMeter
- * when asked: `quieting: true`). Read by the recording admission on a channel with proven analog
- * voice (recording-verdict.ts noiseRuleJudges: the quieted periodic share): open-squelch static is rich in high frequencies, a
+ * when asked: `quieting: true`). Read by recording admission on every channel
+ * (recording-verdict.ts noiseRuleJudges): open-squelch static is rich in high frequencies, a
  * quieted FM carrier (voice or silence on it) is not. The measure is onset-trim.ts's: the second
  * difference of the 8 kHz audio (x[i] − 2·x[i−1] + x[i−2], a 12 dB/octave high-pass), its mean
  * energy per block in dB (+1: an all-zero block reads 0 dB).
@@ -17,10 +17,12 @@
  *   (measured: emitter static read 1 of 2 to 2 of 16 pitched, voice files 0 of 1 or 2).
  * - A quieted run: QUIET_RUN_BLOCKS blocks (15 × 20 ms = 300 ms) in a row all quieted (the lowest
  *   15-block window maximum at or under the threshold).
+ * - A weak reply can quiet only some blocks. Protect an indexed overlap
+ *   when a majority (8 of 15) are quieted in any gap-free window.
  *
  * A block or frame with more than half its samples exact zeros (a gap the recorder filled with
  * silence) is not audio heard: it is left out of the level and breaks a run. Bounded work: a few
- * operations per sample, a 15-value maximum per block, one walk of QUIET_BINS bins per reading;
+ * operations per sample, a 15-value sort per block, one walk of QUIET_BINS bins per reading;
  * about 3 KB of counters per meter whatever the file's length.
  */
 import { ONSET_BLOCK_SAMPLES } from "./onset-trim.js"
@@ -36,9 +38,8 @@ export const QUIET_DROP_DB = 8
 /** The static level is the 90th percentile of the file's block levels. */
 export const QUIET_STATIC_PERCENTILE = 0.9
 /**
- * The quieted run: 15 blocks of 20 ms = 300 ms. It no longer keeps a file on its own (finishPath:
- * on a discovery at the noise gate, DISCOVERY_NOISE_GATE, a file kept only by it spends the
- * evidence budget like noise); it is read for the file's readings. Measured on
+ * The quieted run: 15 blocks of 20 ms = 300 ms. A run rules out the
+ * unpitched noise verdict (noiseRuleJudges). Measured on
  * the live recall corpus: the shortest longest-quieted-run of a real over (182 files kept for
  * their own CTCSS tone) is 500 ms (25 blocks; 5th percentile 820 ms), so 300 ms leaves 200 ms of
  * margin under it; on pure static the noise emitter's runs reach 280 ms (14 blocks), and its 4 of
@@ -61,10 +62,16 @@ export interface QuietingReading {
 	readonly staticDb: number
 	/** Level frames at least QUIET_DROP_DB under it. */
 	readonly quietedFrames: number
+	/** Also available for short quiet intervals below the share’s reporting floor. */
+	readonly quietedPitchedFrames: number
+	/** Two consecutive pitched frames anywhere, even in a long bed of hiss. */
+	readonly pitchedRun: boolean
 	/** Their periodic share; null under QUIET_MIN_FRAMES of them. */
 	readonly quietedPeriodicShare: number | null
 	/** A run of QUIET_RUN_BLOCKS quieted blocks (300 ms) was heard. */
 	readonly quietedRun: boolean
+	/** At least eight quieted blocks in a gap-free 300 ms window. */
+	readonly quietedMajority: boolean
 }
 
 const binOf = (db: number): number =>
@@ -80,6 +87,8 @@ export class QuietingMeter {
 	private blockZeros = 0
 	private frameE = 0
 	private frameN = 0
+	private previousPitched = false
+	private pitchedRun = false
 	private blocks = 0
 	private readonly blockHist = new Uint32Array(QUIET_BINS)
 	private readonly frameTotal = new Uint32Array(QUIET_BINS)
@@ -89,6 +98,8 @@ export class QuietingMeter {
 	private inRow = 0
 	/** The lowest maximum of QUIET_RUN_BLOCKS blocks in a row. */
 	private minRunMax = Number.POSITIVE_INFINITY
+	private readonly sorted = new Float64Array(QUIET_RUN_BLOCKS)
+	private minRunMedian = Number.POSITIVE_INFINITY
 
 	/** One sample, in order. */
 	sample(x: number): void {
@@ -114,6 +125,8 @@ export class QuietingMeter {
 	 * test, `zeroHeavy` a gap frame (left out).
 	 */
 	frame(pitched: boolean, zeroHeavy: boolean): void {
+		if (pitched && !zeroHeavy && this.previousPitched) this.pitchedRun = true
+		this.previousPitched = pitched && !zeroHeavy
 		if (!zeroHeavy && this.frameN > 0) {
 			const bin = binOf(10 * Math.log10(this.frameE / this.frameN + 1))
 			this.frameTotal[bin]!++
@@ -148,8 +161,11 @@ export class QuietingMeter {
 		return {
 			staticDb,
 			quietedFrames: frames,
+			quietedPitchedFrames: pitched,
+			pitchedRun: this.pitchedRun,
 			quietedPeriodicShare: frames < QUIET_MIN_FRAMES ? null : pitched / frames,
 			quietedRun: this.minRunMax <= threshold,
+			quietedMajority: this.minRunMedian <= threshold,
 		}
 	}
 
@@ -167,9 +183,17 @@ export class QuietingMeter {
 		this.ring[this.blocks % QUIET_RUN_BLOCKS] = db
 		this.blocks++
 		if (++this.inRow < QUIET_RUN_BLOCKS) return
-		let max = Number.NEGATIVE_INFINITY
-		for (let i = 0; i < QUIET_RUN_BLOCKS; i++)
-			if (this.ring[i]! > max) max = this.ring[i]!
-		if (max < this.minRunMax) this.minRunMax = max
+		// The final static level is unknown while streaming. The lowest
+		// window median retains the eight-of-fifteen test for any threshold.
+		this.sorted.set(this.ring)
+		this.sorted.sort()
+		this.minRunMax = Math.min(
+			this.minRunMax,
+			this.sorted[QUIET_RUN_BLOCKS - 1]!,
+		)
+		this.minRunMedian = Math.min(
+			this.minRunMedian,
+			this.sorted[QUIET_RUN_BLOCKS >> 1]!,
+		)
 	}
 }

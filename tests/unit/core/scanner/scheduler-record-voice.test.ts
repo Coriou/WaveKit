@@ -30,7 +30,7 @@ const BLOCK_MS = 50
 const DWELL_MS = SETTLE_MS + 3 * BLOCK_MS
 const PROBE_START_MS = 300
 const HZ = 149.9 * MHZ
-/** L on 2 hops (docs/SCANNER.md, Fair holds): 28 000 − 3450 − 5000. */
+/** L on 2 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 3450 − 5000. */
 const L2 = 19_550
 /** L on 3 hops: 28 000 − 4600 − 5000. */
 const L3 = 18_400

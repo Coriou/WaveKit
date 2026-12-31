@@ -232,6 +232,9 @@
 		border-radius: var(--wk-r-4);
 		background: var(--wk-well-glass);
 	}
+	.wka-empty + .wka-listwrap {
+		background: none;
+	}
 	.wka-list {
 		flex: 1;
 		min-height: 0;

@@ -50,7 +50,6 @@ const drawerOf = (d: DrawerState): DrawerInput | null =>
 		? null
 		: {
 				id: (d === "expanded" ? "activity" : d) as DrawerId,
-				wantedW: d === "settings" ? 560 : 420,
 				expanded: d === "expanded",
 				pane: null,
 				hasNoticeSlot: true,
@@ -231,7 +230,7 @@ describe("computeLayout: frame and stack (expected rectangles)", () => {
 		const open = computeLayout(
 			input(1440, 900, { anchor: "tr", drawer: "recordings" }),
 		)
-		expect(open.card).toMatchObject({ anchor: "tr", x: 1004 - 16 - 340 })
+		expect(open.card).toMatchObject({ anchor: "tr", x: 982 - 16 - 340 })
 	})
 
 	it("hides the dock below 761 px, and wherever Listen and the compact dock cannot share the rail", () => {
@@ -264,15 +263,15 @@ describe("computeLayout: frame and stack (expected rectangles)", () => {
 
 describe("computeLayout: stage surfaces (player present: covering surfaces stand on the stack)", () => {
 	const cases: [number, number, DrawerState, Rect, string][] = [
-		[1440, 900, "activity", r(1004, 88, 420, 796), "edge"],
-		[1440, 900, "recordings", r(1004, 88, 420, 796), "edge"],
-		[1440, 900, "scanner", r(1004, 88, 420, 796), "edge"],
+		[1440, 900, "activity", r(982, 88, 442, 796), "edge"],
+		[1440, 900, "recordings", r(982, 88, 442, 796), "edge"],
+		[1440, 900, "scanner", r(982, 88, 442, 796), "edge"],
 		[1280, 800, "activity", r(844, 88, 420, 616), "rail"],
 		[1100, 800, "activity", r(664, 88, 420, 616), "rail"],
 		[390, 844, "activity", r(16, 152, 358, 510), "stack"],
-		[1440, 900, "settings", r(864, 88, 560, 716), "rail"],
-		[1280, 800, "settings", r(704, 88, 560, 616), "rail"],
-		[1100, 800, "settings", r(592, 88, 492, 616), "rail"],
+		[1440, 900, "settings", r(982, 88, 442, 796), "edge"],
+		[1280, 800, "settings", r(844, 88, 420, 616), "rail"],
+		[1100, 800, "settings", r(664, 88, 420, 616), "rail"],
 		[390, 844, "settings", r(16, 152, 358, 510), "stack"],
 		[1440, 900, "expanded", r(16, 88, 1408, 630), "stack"],
 		[1280, 800, "expanded", r(16, 88, 1248, 530), "stack"],
@@ -294,30 +293,94 @@ describe("computeLayout: stage surfaces (player present: covering surfaces stand
 		expect(L.drawer?.shape).toBe("sheet")
 	})
 
-	it("the column's foot reaches the window edge exactly when it clears the dock by a gutter", () => {
-		// 1440: dock ends 966, so the drawer's left edge must be at or right of 982: 420 wide clears it,
-		// 438 (x 986) clears it, 443 (x 981) does not
-		const w = (wantedW: number) =>
-			computeLayout({
-				...input(1440, 900),
-				drawer: { ...(drawerOf("activity") as DrawerInput), wantedW },
-			}).drawer
-		expect(w(442)?.foot).toBe("edge")
-		expect(w(443)?.foot).toBe("rail")
+	const DRAWER_IDS = ["activity", "recordings", "scanner", "settings"] as const
+
+	it("a column fills the room right of the dock down to the window's edge", () => {
+		for (const [W, H] of [
+			[1440, 900],
+			[1720, 960],
+			[2000, 1148],
+			[2560, 1400],
+		] as const) {
+			const L = computeLayout(input(W, H, { drawer: "scanner" }))
+			if (!L.dock || !L.drawer) throw new Error("dock and drawer expected")
+			expect(L.drawer.x).toBe(L.dock.x + L.dock.w + 16)
+			expect(L.drawer.x + L.drawer.w).toBe(W - 16)
+			expect(L.drawer.y + L.drawer.h).toBe(H - 16)
+			expect(L.drawer.foot).toBe("edge")
+		}
 	})
 
-	it("caps the column by the player storey and 640 px, and keeps it at least 360", () => {
-		const at = (W: number, wantedW: number) =>
-			computeLayout({
-				...input(W, 800),
-				drawer: { ...(drawerOf("settings") as DrawerInput), wantedW },
-			}).drawer
-		// 1100 − 16 − (16 + 560 + 16) = 492
-		expect(at(1100, 640)).toMatchObject({ w: 492, maxW: 492 })
-		// 1248 − 608 = 640: from there 640 is the cap
-		expect(at(1248, 640)).toMatchObject({ w: 640, maxW: 640 })
-		expect(at(1600, 700)).toMatchObject({ w: 640, maxW: 640 })
-		expect(at(1440, 200)).toMatchObject({ w: 360 })
+	it("with under 360 px right of the dock the column is 420 px wide and stands on the bottom rail", () => {
+		// the dock (492 px) stands at 452 up to 1395 px: 452 + 492 + 16 + 360 + 16 = 1336
+		expect(
+			computeLayout(input(1336, 800, { drawer: "activity" })).drawer,
+		).toMatchObject({ x: 960, w: 360, foot: "edge" })
+		expect(
+			computeLayout(input(1335, 800, { drawer: "activity" })).drawer,
+		).toMatchObject({ w: 420, foot: "rail" })
+	})
+
+	it("every drawer has the same rectangle, over the spectrum and over the map, with or without its pane", () => {
+		const map = {
+			railH: 300,
+			side: null,
+			station: null,
+			live: { w: 96, h: 44 },
+			scale: { w: 120, h: 18 },
+			footer: { w: 420, h: 14 },
+		}
+		for (const [W, H] of [
+			[1100, 700],
+			[1164, 760],
+			[1280, 720],
+			[1440, 900],
+			[2000, 1148],
+		] as const) {
+			const seen = new Set<string>()
+			for (const d of DRAWER_IDS)
+				for (const m of [null, map])
+					for (const want of [false, true]) {
+						const L = computeLayout({
+							...input(W, H),
+							map: m,
+							drawer: {
+								...(drawerOf(d) as DrawerInput),
+								pane: { want, pushIn: false },
+							},
+						})
+						seen.add(JSON.stringify(box(L.drawer)))
+						expect(L.pane !== null, `${d} ${W}`).toBe(want)
+						// the map names its sources wherever some of it shows
+						// in full: a credit is never cut for the tuned card
+						if (m && !want) expect(L.map?.footer?.w, `${d} ${W}`).toBe(420)
+						expect(layoutViolations(namedRects(L), L.viewport)).toEqual([])
+					}
+			expect([...seen], `${W}`).toHaveLength(1)
+		}
+	})
+
+	it("opening a pane never moves or resizes its drawer", () => {
+		for (const id of ["activity", "scanner"] as const)
+			for (const [W, H] of [
+				[1164, 760],
+				[1280, 720],
+				[1440, 900],
+				[2000, 1148],
+			] as const) {
+				const at = (want: boolean) =>
+					computeLayout({
+						...input(W, H),
+						drawer: {
+							...(drawerOf(id) as DrawerInput),
+							pane: { want, pushIn: false },
+						},
+					})
+				const closed = at(false)
+				const open = at(true)
+				expect(open.pane, `${id} ${W}`).not.toBeNull()
+				expect(open.drawer, `${id} ${W}`).toEqual(closed.drawer)
+			}
 	})
 
 	it("attaches a pane left of the column when it has the player storey's width, else pushes it in", () => {
@@ -330,20 +393,9 @@ describe("computeLayout: stage surfaces (player present: covering surfaces stand
 				},
 			})
 		const L = withPane(1440)
-		expect(L.pane).toEqual(r(16, 88, 1004 + 1 - 16, 734 - 16 - 88))
-		expect(L.drawer?.foot).toBe("rail")
+		expect(L.pane).toEqual(r(16, 88, 982 + 1 - 16, 734 - 16 - 88))
 		expect(L.card).toBeNull()
 		expect(PANE_MIN_W).toBe(560)
-		const narrow = computeLayout({
-			...input(1440, 900),
-			drawer: {
-				...(drawerOf("scanner") as DrawerInput),
-				wantedW: 640,
-				pane: { want: true, pushIn: true },
-			},
-		})
-		// 1440 − 16 − 640 = 784: room 769 ≥ 560
-		expect(narrow.pane).not.toBeNull()
 		const sheet = withPane(1000)
 		expect(sheet.pane).toBeNull()
 		expect(sheet.drawer?.pushed).toBe(true)
@@ -469,7 +521,6 @@ describe("computeLayout: status slot", () => {
 			...base,
 			drawer: {
 				id: "activity",
-				wantedW: 420,
 				expanded: false,
 				pane: { want: true, pushIn: false },
 				hasNoticeSlot: false,
@@ -502,9 +553,9 @@ describe("computeLayout: plot contract", () => {
 		// the strip at y 144 is 4 px above the body (148): it starts at −4 in body px
 		expect(L.plot.exclusions).toContainEqual(r(16, -4, 358, TWO_LINE_H))
 		const wide = computeLayout(input(1440, 900, { drawer: "recordings" }))
-		expect(wide.plot.exclusions).toContainEqual(r(1004, 4, 420, 796))
-		expect(wide.plot.noteCx).toBe(502)
-		expect(wide.plot.visible).toEqual(r(0, 84, 1004, 816))
+		expect(wide.plot.exclusions).toContainEqual(r(982, 4, 442, 796))
+		expect(wide.plot.noteCx).toBe(491)
+		expect(wide.plot.visible).toEqual(r(0, 84, 982, 816))
 		expect(computeLayout(input(1440, 900)).plot.noteCx).toBe(720)
 	})
 })
@@ -561,16 +612,10 @@ describe("stablePlot", () => {
 		expect(same).not.toBe(a)
 		expect(stablePlot(a, same)).toBe(a)
 		expect(stablePlot(null, same)).toBe(same)
-		// a grip move that changes the column's width changes the exclusions
+		// a wider dock changes the column's width, so the exclusions
 		const wider = computeLayout({
 			...input(1440, 900, { drawer: "activity" }),
-			drawer: {
-				id: "activity",
-				wantedW: 500,
-				expanded: false,
-				pane: null,
-				hasNoticeSlot: true,
-			},
+			dock: { wide: { w: 520, h: 64 }, compact: { w: 448, h: 64 } },
 		}).plot
 		expect(stablePlot(a, wider)).toBe(wider)
 		// a rail notice sits above the plot body: the plot's part is unchanged by it
@@ -620,10 +665,10 @@ describe("computeLayout: a strip beside a drawer column", () => {
 
 describe("computeLayout: the map station beside a settings column", () => {
 	it.each([
-		{ width: 488, x: 596, covered: false },
-		{ width: 489, x: 595, covered: true },
+		{ width: 362, x: 286, covered: false },
+		{ width: 364, x: 285, covered: true },
 	])(
-		"keeps the 16 px gutter with a $width px drawer",
+		"keeps the 16 px gutter from the column with a $width px station chip",
 		({ width, x, covered }) => {
 			const scene: LayoutInput = {
 				...input(1100, 400, { player: false }),
@@ -631,7 +676,7 @@ describe("computeLayout: the map station beside a settings column", () => {
 				map: {
 					railH: 120,
 					side: null,
-					station: { w: 225, h: 36 },
+					station: { w: width, h: 36 },
 					live: { w: 60, h: 44 },
 					scale: { w: 40, h: 18 },
 					footer: { w: 120, h: 14 },
@@ -639,18 +684,17 @@ describe("computeLayout: the map station beside a settings column", () => {
 				panels: [{ island: "tuner", size: { w: 240, h: 80 } }],
 			}
 			const station = computeLayout(scene).map?.station
-			expect(station).toMatchObject({ x: 355, w: 225 })
+			expect(station).toMatchObject({ x, w: width })
 			const L = computeLayout({
 				...scene,
 				drawer: {
 					id: "settings",
-					wantedW: width,
 					expanded: false,
 					pane: null,
 					hasNoticeSlot: true,
 				},
 			})
-			expect(L.drawer?.x).toBe(x)
+			expect(L.drawer?.x).toBe(664)
 			expect(L.map?.station).toEqual(covered ? null : station)
 			expect(L.map?.covered.includes("station")).toBe(covered)
 			expect(layoutViolations(namedRects(L), L.viewport)).toEqual([])

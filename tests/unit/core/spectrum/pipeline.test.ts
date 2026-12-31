@@ -131,6 +131,44 @@ describe("SpectrumPipeline", () => {
 		expect(blockEnds(h, 2).length).toBeGreaterThanOrEqual(5)
 	})
 
+	it.each([0, 0.5] as const)(
+		"bounds analysis by accepted frames after a marker and a gap (overlap %s)",
+		overlap => {
+			const h = new Harness({ overlap })
+			h.start()
+			const hop = N * (1 - overlap)
+			const settle = 5 * N + 37
+			h.pending({
+				centreHz: CENTRE,
+				expectMarker: true,
+				pllSettleSamples: settle,
+			})
+			h.pushBytes(counterRun(1024, 17))
+			h.pushBytes(new Uint8Array(2 * (3 * BLOCK + 2 * N)).fill(128))
+			const started = h.of("epoch-started").at(-1)!
+			expect(started.settleMode).toBe("marker")
+			const first = started.startSample - settle + 5 * N + hop
+			const before = h.of("block-summary")
+			expect(before).toHaveLength(2)
+			expect.soft(before[0]!.analysedFrom).toBe(first)
+			expect(before[0]!.summary.endSample).toBeLessThanOrEqual(
+				first + BLOCK - hop + N,
+			)
+			h.gap(BLOCK + 13)
+			const seam = h.sample
+			h.push(noise(3 * BLOCK))
+			const after = h.of("block-summary").slice(before.length)
+			expect(after[0]!.analysedFrom).toBeUndefined()
+			const complete = after.find(e => e.analysedFrom !== undefined)!
+			const start = complete.summary.endSample - BLOCK
+			const aligned = seam + Math.ceil((start - seam) / hop) * hop
+			expect(complete.analysedFrom).toBe(aligned)
+			expect(complete.summary.endSample).toBeLessThanOrEqual(
+				aligned + BLOCK - hop + N,
+			)
+		},
+	)
+
 	it("falls back to timer mode when no marker arrives before the timeout", () => {
 		const h = new Harness()
 		h.start()

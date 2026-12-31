@@ -262,6 +262,44 @@ describe("FrameSource counter runs", () => {
 		return bytes
 	}
 
+	it("matches bytewise delivery at every drain across counter boundaries", () => {
+		// In single-byte pushes there is never an interior to skip. Check frame
+		// hold-back as well as completed and still-active runs after each cut.
+		for (const overlap of [0, 0.5] as const) {
+			for (let offset = 0; offset < MIN_COUNTER_RUN_BYTES; offset++) {
+				const opts = { format: "U8_IQ" as const, fftSize: N, overlap, raw: true }
+				const whole = new FrameSource(opts)
+				const bytewise = new FrameSource(opts)
+				const bytes = new Uint8Array(1536)
+				const at = 128 + offset
+				bytes.set(counterRun(255, 253), at)
+				bytes.set(counterRun(256, 253), at + 255)
+				bytes.set(counterRun(300, 253), at + 512)
+				const trace = (src: FrameSource) => {
+					const events: number[] = []
+					const push = (from: number, to: number) => {
+						src.push(Math.floor(from / 2), bytes.subarray(from, to))
+						src.drain(
+							f => events.push(f.startSample),
+							r => events.push(-1, r.startSample, r.endSample),
+						)
+					}
+					return { events, push }
+				}
+				const batched = trace(whole)
+				const scalar = trace(bytewise)
+				let from = 0
+				for (const to of [256, at + 510, at + 511, at + 785, bytes.length]) {
+					batched.push(from, to)
+					for (let i = from; i < to; i++) scalar.push(i, i + 1)
+					expect(batched.events).toEqual(scalar.events)
+					expect(whole.activeCounterRun).toEqual(bytewise.activeCounterRun)
+					from = to
+				}
+			}
+		}
+	}, 30_000)
+
 	it("reports an aligned run once and keeps its samples out of every frame", () => {
 		const runAt = 2 * (3 * N + 10)
 		const bytes = withRun(6, 2 * 10 * N, runAt, 600)

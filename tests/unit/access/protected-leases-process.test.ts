@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process"
-import type { ChildProcess } from "node:child_process"
 import {
 	chmod,
 	mkdir,
@@ -12,7 +11,6 @@ import { createServer } from "node:net"
 import type { Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { build } from "esbuild"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
@@ -24,6 +22,7 @@ import {
 } from "../../helpers/access-browser/browser-client.js"
 import type { BrowserSocket } from "../../helpers/access-browser/browser-client.js"
 import { CookieJar } from "../../helpers/access-browser/cookie-jar.js"
+import { marker, type RunningCore } from "./process-marker.js"
 
 // Analog and digital listeners stay down unless a receiver source starts the
 // demodulator. Cross-port audio leases are covered in browser-lifecycle.test.ts
@@ -47,16 +46,6 @@ let entry = ""
 const roots: string[] = []
 const processes: RunningCore[] = []
 const reservations: Server[] = []
-
-interface RunningCore {
-	readonly child: ChildProcess
-	readonly exited: Promise<{
-		code: number | null
-		signal: NodeJS.Signals | null
-	}>
-	stdout(): string
-	stderr(): string
-}
 
 beforeAll(async () => {
 	// .agents is private memory. This cache stays git-ignored and still resolves
@@ -218,18 +207,13 @@ function run(configFile: string, directory: string): RunningCore {
 }
 
 async function started(core: RunningCore): Promise<void> {
-	const deadline = Date.now() + 12_000
-	while (Date.now() < deadline) {
-		if (core.stdout().includes("WaveKit started successfully")) return
-		if (core.child.exitCode !== null || core.child.signalCode !== null)
-			throw new Error(
-				`Built core exited before startup\n${core.stdout()}\n${core.stderr()}`,
-			)
-		await delay(20)
+	try {
+		await marker(core, "WaveKit started successfully", 12_000)
+	} catch (cause) {
+		throw new Error(`Core startup failed\n${core.stdout()}\n${core.stderr()}`, {
+			cause,
+		})
 	}
-	throw new Error(
-		`Built core startup deadline exceeded\n${core.stdout()}\n${core.stderr()}`,
-	)
 }
 
 function browserFor(env: { api: number; origin: string }): BrowserClient {

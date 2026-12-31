@@ -64,6 +64,7 @@ import type {
 } from "./contract.js"
 import { previewDigestFor } from "./domain.js"
 import {
+	BAND_PLAN_STATE_VERSION,
 	BandPlanStorage,
 	bandPlanStorageFailureReason,
 	validateBandPlanState,
@@ -216,7 +217,7 @@ function asImportedPack(
 }
 function emptyState(): BandPlanState {
 	return validateBandPlanState({
-		version: 1,
+		version: BAND_PLAN_STATE_VERSION,
 		storeId: randomUUID(),
 		revision: 0,
 		stack: null,

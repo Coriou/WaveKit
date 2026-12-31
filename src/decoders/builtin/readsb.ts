@@ -9,6 +9,7 @@ import type { DecoderReach } from "../enablement/contract.js"
  * - 22.4: WHEN configured, THE Readsb_Decoder SHALL expose its network ports for external feeders
  */
 
+import { StringDecoder } from "node:string_decoder"
 import { createHash } from "node:crypto"
 import { iqResampleCommand, shellCommand } from "../process-tools.js"
 import {
@@ -33,6 +34,9 @@ import {
 import { READSB_BOUNDS } from "../options/readsb.js"
 import type { RawAircraftMessage } from "@wavekit/api-types"
 import { safeErrorFields } from "../safe-error-fields.js"
+
+// Bound unterminated lines well above a single aircraft record.
+const MAX_LINE_CHARS = 1024 * 1024
 
 /** Mode S / ADS-B carrier (1090ES). */
 export const ADSB_FREQUENCY_HZ = 1_090_000_000
@@ -211,7 +215,13 @@ export class ReadsbDecoder extends NetworkProducerDecoder {
 	}
 
 	private options: ReadsbOptions
-	private lineBuffer: string = ""
+	private readonly text = new StringDecoder("utf8")
+	private lineBuffer: string | null = ""
+	// Beast timestamps (6), signal (1) and at most 14 Mode-S bytes, unescaped.
+	private readonly beastBody = Buffer.alloc(21)
+	private beastType = 0
+	private beastUsed = 0
+	private beastEscape = false
 	private readonly station: ReadsbStationSource
 	private readonly warnOption: NumericOptionWarn
 
@@ -471,104 +481,101 @@ export class ReadsbDecoder extends NetworkProducerDecoder {
 	 * @returns Array of DecoderOutput objects with AircraftData
 	 */
 	protected parseNetworkData(data: Buffer): DecoderOutput[] {
-		switch (this.options.outputFormat) {
-			case "sbs":
-				return this.parseSbsData(data)
-			case "beast":
-				return this.parseBeastData(data)
-			case "json":
-				return this.parseJsonData(data)
-			default:
-				return []
-		}
-	}
+		if (this.options.outputFormat === "beast") return this.parseBeastData(data)
 
-	/**
-	 * Parses SBS (BaseStation) format data.
-	 * SBS format is CSV with fields separated by commas.
-	 */
-	private parseSbsData(data: Buffer): DecoderOutput[] {
 		const outputs: DecoderOutput[] = []
-
-		// Add new data to line buffer
-		this.lineBuffer += data.toString()
-
-		// Process complete lines
-		const lines = this.lineBuffer.split("\n")
-		// Keep the last incomplete line in the buffer
-		this.lineBuffer = lines.pop() ?? ""
-
-		for (const line of lines) {
-			const trimmed = line.trim()
-			if (!trimmed) continue
-
-			const aircraft = parseSbsLine(trimmed)
-			if (aircraft) {
-				outputs.push({
-					timestamp: new Date(),
-					decoder: this.id,
-					type: "aircraft",
-					data: aircraft,
-				})
+		const parts = this.text.write(data).split("\n")
+		for (const [index, part] of parts.entries()) {
+			// null skips the rest of an oversized line, including subsequent reads.
+			if (this.lineBuffer !== null) {
+				if (this.lineBuffer.length + part.length > MAX_LINE_CHARS) {
+					this.stats.errors++
+					this.lineBuffer = null
+				} else {
+					this.lineBuffer += part
+				}
 			}
-		}
+			if (index === parts.length - 1) break
 
+			const line = this.lineBuffer?.trim()
+			this.lineBuffer = ""
+			if (!line) continue
+
+			const aircraft =
+				this.options.outputFormat === "sbs"
+					? parseSbsLine(line)
+					: this.parseJsonLine(line)
+			if (!aircraft) {
+				this.stats.errors++
+				continue
+			}
+			outputs.push({
+				timestamp: new Date(),
+				decoder: this.id,
+				type: "aircraft",
+				data: aircraft,
+			})
+		}
 		return outputs
 	}
 
-	/**
-	 * Parses Beast binary format data.
-	 * Beast format uses escape sequences and message type bytes.
-	 */
+	private parseJsonLine(line: string): AircraftData | null {
+		try {
+			return parseJsonAircraft(JSON.parse(line) as Record<string, unknown>)
+		} catch {
+			return null
+		}
+	}
+
+	protected override resetNetworkParser(): void {
+		const trailing = this.text.end()
+		if (this.lineBuffer !== null && (this.lineBuffer || trailing))
+			this.stats.errors++
+		this.lineBuffer = ""
+		if (this.beastType || this.beastEscape) this.stats.errors++
+		this.beastType = 0
+		this.beastUsed = 0
+		this.beastEscape = false
+	}
+
+	/** Beast doubles literal 0x1a bytes everywhere after the type byte. */
 	private parseBeastData(data: Buffer): DecoderOutput[] {
 		const outputs: DecoderOutput[] = []
-
-		// Beast format parsing
-		// Format: <escape> <type> <timestamp 6 bytes> <signal 1 byte> <message>
-		// Escape byte is 0x1a, doubled escapes (0x1a 0x1a) represent literal 0x1a
-
-		let offset = 0
-		while (offset < data.length) {
-			// Look for escape byte
-			if (data[offset] !== 0x1a) {
-				offset++
+		for (const byte of data) {
+			if (this.beastEscape) {
+				// Doubling encodes a literal only inside a body. While seeking
+				// a header, the second escape can start the next good frame.
+				if (!this.beastType && byte === 0x1a) {
+					this.stats.errors++
+					continue
+				}
+				this.beastEscape = false
+				if (byte !== 0x1a) {
+					// A new header interrupts any unfinished body.
+					if (this.beastType) this.stats.errors++
+					this.beastType =
+						byte === 0x31 || byte === 0x32 || byte === 0x33 ? byte : 0
+					this.beastUsed = 0
+					continue
+				}
+			} else if (byte === 0x1a) {
+				this.beastEscape = true
 				continue
 			}
 
-			// Check if we have enough data for the header
-			if (offset + 2 >= data.length) break
+			const type = this.beastType
+			if (!type) continue
+			this.beastBody[this.beastUsed++] = byte
+			const messageBytes = type === 0x31 ? 2 : type === 0x32 ? 7 : 14
+			if (this.beastUsed < 7 + messageBytes) continue
 
-			const msgType = data[offset + 1]
-
-			// Determine message length based on type
-			let msgLen: number
-			switch (msgType) {
-				case 0x31: // Mode-AC (2 bytes)
-					msgLen = 2
-					break
-				case 0x32: // Mode-S short (7 bytes)
-					msgLen = 7
-					break
-				case 0x33: // Mode-S long (14 bytes)
-					msgLen = 14
-					break
-				default:
-					// Unknown message type, skip
-					offset++
-					continue
-			}
-
-			// Check if we have the full message (escape + type + timestamp + signal + message)
-			const totalLen = 2 + 6 + 1 + msgLen
-			if (offset + totalLen > data.length) break
-
-			// Extract the message
-			const timestamp = data.subarray(offset + 2, offset + 8)
-			const signal = data[offset + 8] ?? 0
-			const message = data.subarray(offset + 9, offset + 9 + msgLen)
-
-			// Parse the Mode-S message to extract ICAO
-			const aircraft = parseBeastMessage(msgType, timestamp, signal, message)
+			this.beastType = 0
+			const aircraft = parseBeastMessage(
+				type,
+				this.beastBody.subarray(0, 6),
+				this.beastBody[6]!,
+				this.beastBody.subarray(7, this.beastUsed),
+			)
 			if (aircraft) {
 				outputs.push({
 					timestamp: new Date(),
@@ -577,50 +584,7 @@ export class ReadsbDecoder extends NetworkProducerDecoder {
 					data: aircraft,
 				})
 			}
-
-			offset += totalLen
 		}
-
-		return outputs
-	}
-
-	/**
-	 * Parses JSON Lines format data.
-	 * Each line is a complete JSON object.
-	 */
-	private parseJsonData(data: Buffer): DecoderOutput[] {
-		const outputs: DecoderOutput[] = []
-
-		// Add new data to line buffer
-		this.lineBuffer += data.toString()
-
-		// Process complete lines
-		const lines = this.lineBuffer.split("\n")
-		// Keep the last incomplete line in the buffer
-		this.lineBuffer = lines.pop() ?? ""
-
-		for (const line of lines) {
-			const trimmed = line.trim()
-			if (!trimmed) continue
-
-			try {
-				const json = JSON.parse(trimmed) as Record<string, unknown>
-				const aircraft = parseJsonAircraft(json)
-				if (aircraft) {
-					outputs.push({
-						timestamp: new Date(),
-						decoder: this.id,
-						type: "aircraft",
-						data: aircraft,
-					})
-				}
-			} catch {
-				// Skip invalid JSON lines
-				// Decoder output line: documented diagnostic exception to the no-option-text log rule (Main, WG7 HW R2).
-				this.logger.debug({ line: trimmed }, "Failed to parse JSON line")
-			}
-		}
-
 		return outputs
 	}
 }

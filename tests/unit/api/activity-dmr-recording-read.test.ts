@@ -22,7 +22,10 @@ import {
 } from "../../../src/api/activity-subscriptions.js"
 import { activityRoutes } from "../../../src/api/routes/activity.js"
 import { createActivityQueryService } from "../../../src/core/activity/query/service.js"
-import type { ActivitySummary } from "../../../src/core/activity/storage/contract.js"
+import type {
+	ActivitySearchPage,
+	ActivitySummary,
+} from "../../../src/core/activity/storage/contract.js"
 import type { JsonValue } from "../../../src/core/activity/types.js"
 import {
 	envelope,
@@ -122,7 +125,7 @@ function admitCalls(store: Store): void {
 			outputType: "call_end",
 			protocol: "ysf",
 			entityKey: null,
-			decodedData: { protocol: "ysf" },
+			decodedData: { protocol: "ysf", encrypted: false },
 		}),
 		undefined,
 		{ id: YSF_KEY, durationMs: 900 },
@@ -215,7 +218,7 @@ function admitSeeded(store: Store): void {
 			outputType: "call_end",
 			protocol: "ysf",
 			entityKey: null,
-			decodedData: { protocol: "ysf" },
+			decodedData: { protocol: "ysf", encrypted: false },
 		}),
 		undefined,
 		{ id: YSF_KEY, durationMs: 900 },
@@ -250,18 +253,23 @@ describe("activity: rows a baseline image linked to DMR call files (seeded store
 			const items = (all.json() as { items: ActivitySummary[] }).items
 			expect(items).toHaveLength(SEEDED_DMR_KEYS.length + 1)
 			expectSeededHidden(items, all.body)
-			// The stored link still matches hasRecording until the link sweep removes it
-			// (recording-links.ts; the catalogue answers false for these keys at once), but no
-			// row of that page presents a DMR recording either.
+			// No sweep has run. The filter already agrees with the visible links.
 			const linked = await app.inject({
 				method: "GET",
 				url: "/api/activity?hasRecording=true",
 			})
 			expect(linked.statusCode).toBe(200)
-			expectSeededHidden(
-				(linked.json() as { items: ActivitySummary[] }).items,
-				linked.body,
-			)
+			const recorded = linked.json<ActivitySearchPage>().items
+			expectSeededHidden(recorded, linked.body)
+			expect(recorded.map(row => row.eventId)).toEqual(["seeded-ysf"])
+			const without = await app.inject("/api/activity?hasRecording=false")
+			expect(without.statusCode).toBe(200)
+			expect(
+				without
+					.json<ActivitySearchPage>()
+					.items.map(row => row.eventId)
+					.sort(),
+			).toEqual(SEEDED_DMR_KEYS.map((_, i) => `seeded-dmr-${i}`))
 		} finally {
 			await app.close()
 			await service.close()
@@ -307,7 +315,133 @@ describe("activity: rows a baseline image linked to DMR call files (seeded store
 	})
 })
 
+describe("hasRecording follows each redacted summary", () => {
+	it.each([true, false])(
+		"pages and replays one candidate at a time (hasRecording=%s)",
+		async hasRecording => {
+			const store = await openStore()
+			const service = createActivityQueryService({
+				store,
+				logger,
+				execution: "inline",
+				limits: { replayPage: 1 },
+			})
+			const query = { hasRecording }
+			try {
+				const { replayCursor } = await service.search({ query })
+				const untrusted = YSF_KEY.replace("2006.wav", "2007.wav")
+				for (const [eventId, id] of [
+					["first", YSF_KEY],
+					["withheld", DMR_KEY],
+					["encrypted", untrusted],
+					["plain", null],
+					["last", YSF_KEY.replace("2006.wav", "2008.wav")],
+				] as const) {
+					store.admit(
+						envelope({
+							eventId,
+							category: "voice",
+							outputType: "call_end",
+							protocol: "ysf",
+							decodedData: {
+								protocol: "ysf",
+								encrypted: eventId === "encrypted",
+							},
+						}),
+						undefined,
+						id === null ? undefined : { id, durationMs: 1200 },
+					)
+				}
+				const pages: string[][] = []
+				let pageToken: string | null = null
+				do {
+					const page: ActivitySearchPage = await service.search({
+						query,
+						limit: 1,
+						...(pageToken ? { pageToken } : {}),
+					})
+					expect(pages.length).toBeLessThan(5)
+					pages.push(page.items.map(row => row.eventId))
+					pageToken = page.nextPageToken
+				} while (pageToken)
+				expect
+					.soft(pages)
+					.toEqual(
+						hasRecording
+							? [["last"], [], [], ["first"]]
+							: [[], ["plain"], ["encrypted"], ["withheld"], []],
+					)
+
+				const seen: ActivitySummary[] = []
+				let through = ""
+				const handle = service.replay(
+					{ query, cursor: replayCursor },
+					{
+						send(frame) {
+							if (frame.type === "records") seen.push(...frame.items)
+							if (frame.type !== "reset") through = frame.scannedThrough
+							return true
+						},
+					},
+				)
+				await expect.poll(() => through).toBe(store.identity().committedMax)
+				handle.stop()
+				expect(seen.map(row => row.eventId)).toEqual(
+					hasRecording ? ["first", "last"] : ["withheld", "encrypted", "plain"],
+				)
+				expect(
+					seen.every(row => (row.recording !== undefined) === hasRecording),
+				).toBe(true)
+				expect(JSON.stringify(seen)).not.toContain(untrusted)
+				expect(JSON.stringify(seen)).not.toContain(DMR_KEY)
+			} finally {
+				await service.close()
+			}
+		},
+	)
+})
+
 describe("activity: dsd-fme recording links at read time", () => {
+	it.each([
+		["dmr", "YSF", false],
+		["dmr", "DSTAR", false],
+		["dmr", "dsd-fme", false],
+		["ysf", "DSTAR", false],
+		["D-STAR", "YSF", false],
+		["D-STAR", "DSTAR", true],
+	] as const)("checks %s against %s on every read", async (protocol, system, allowed) => {
+		const store = await openStore()
+		const id = YSF_KEY.replace("YSF", system)
+		const wavFile = id.slice("dsd~".length)
+		const row = envelope({
+			decoderId: "dsd-fme",
+			category: "voice",
+			outputType: "call_end",
+			protocol,
+			decodedData: { protocol, encrypted: false, encryptionKnown: true, wavFile },
+		})
+		store.admit(row, undefined, { id, durationMs: 1200 })
+		const service = createActivityQueryService({
+			store,
+			logger,
+			execution: "inline",
+		})
+		const app = Fastify({ logger: false })
+		await app.register(activityRoutes, { service, enabled: true })
+		try {
+			const page = await service.search({ query: {} })
+			expect(page.items).toHaveLength(1)
+			expect(page.items[0]?.recording?.id).toBe(allowed ? id : undefined)
+			expect(store.recordingEventId?.(id)).toBe(allowed ? row.eventId : null)
+			const detail = await app.inject(`/api/activity/${row.eventId}`)
+			expect(detail.statusCode).toBe(200)
+			expect(detail.body.includes(wavFile)).toBe(allowed)
+		} finally {
+			await app.close()
+			await service.close()
+		}
+	})
+
 	it("the REST list presents YSF and dv recorder links, never a stored DMR, dsd-fme P25 or unlisted-label link", async () => {
 		const store = await openStore()
 		admitCalls(store)
@@ -531,17 +665,45 @@ const TRUST_ROWS: Array<{
 		presented: false,
 	},
 	{
+		eventId: "p25-numeric-evidence",
+		protocol: "p25",
+		key: DV_KEY,
+		data: { protocol: "p25p1", encryptionKnown: true, clearEvidence: 1 },
+		presented: false,
+	},
+	{
+		eventId: "nxdn-numeric-known",
+		protocol: "nxdn",
+		key: DV_DMR_ID_KEY.replace("dmr-main", "dsd-fme"),
+		data: { protocol: "nxdn48", encryptionKnown: 1, clearEvidence: true },
+		presented: false,
+	},
+	{
+		eventId: "ysf-no-decoded-protocol",
+		protocol: "ysf",
+		key: YSF_KEY.replace("2006.wav", "2010.wav"),
+		data: { encrypted: false },
+		presented: false,
+	},
+	{
+		eventId: "ysf-null-flag",
+		protocol: "ysf",
+		key: YSF_KEY,
+		data: { protocol: "ysf", encrypted: false, flags: { encrypted: null } },
+		presented: false,
+	},
+	{
 		eventId: "dstar-open",
 		protocol: "dstar",
 		key: "dsd~20261012_120130_20010_dsd-fme_GROUP_TGT_0_SRC_0.wav",
-		data: { callId: "t10", protocol: "dstar" },
+		data: { callId: "t10", protocol: "dstar", flags: { encrypted: false } },
 		presented: true,
 	},
 	{
 		eventId: "ysf-open",
 		protocol: "ysf",
 		key: "dsd~20261012_120140_20011_dsd-fme_GROUP_TGT_0_SRC_0.wav",
-		data: { callId: "t11", protocol: "ysf" },
+		data: { callId: "t11", protocol: "ysf", flags: { encrypted: false } },
 		presented: true,
 	},
 ]

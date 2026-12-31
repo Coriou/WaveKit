@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { classOf } from "../../../../../src/core/scanner/classify/classifier.js"
-import type { Segment } from "../../../../../src/core/spectrum/emissions/segmenter.js"
+import type {
+	MergeRules,
+	Segment,
+} from "../../../../../src/core/spectrum/emissions/segmenter.js"
 import {
 	LINE_PART_BLOCKS,
 	LINE_SIDEBAND_DB,
@@ -67,6 +70,7 @@ interface Scene {
 	/** Masked bins [start, end). */
 	readonly mask?: readonly (readonly [number, number])[]
 	readonly reach?: number
+	readonly mergeRules?: MergeRules
 	readonly blocks?: number
 	/** Blocks already run on this tracker. */
 	readonly from?: number
@@ -97,6 +101,7 @@ function run(scene: Scene, t = tracker()): TrackSnapshot[] {
 				gap: false,
 				overload: false,
 				...reach,
+				...(scene.mergeRules ? { mergeRules: scene.mergeRules } : {}),
 			},
 		)
 		for (const e of events)
@@ -215,6 +220,34 @@ describe("pieces joined across a spur line", () => {
 		expect(run(piecesAround(-30, -33, 0))).toHaveLength(1)
 		expect(run(piecesAround(-30, -33))).toHaveLength(1)
 	})
+
+	it.each([3, 18])(
+		"keeps a resolved peak %i dB below a line across a masked gap",
+		down => {
+			const mergeRules = {
+				channelEdges: [146],
+				channel: { minPeakBins: 0, perBin: new Uint16Array(N).fill(10) },
+				sideband: { db: SIDEBAND_DB, reachBins: 31 },
+				skirtDb: 30,
+			}
+			const scene: Scene = {
+				...piecesAround(-20, -54, 10),
+				// The hole stays over threshold. The carrier at 148 falls on both sides.
+				power: [
+					[140, 144, -20 - down],
+					[144, 148, -54],
+					[148, 151, -20],
+					[151, 152, -54],
+				],
+				blocks: 1,
+				mergeRules,
+			}
+			expect(run(scene)).toHaveLength(2)
+			expect(
+				run({ ...scene, mergeRules: { ...mergeRules, channelEdges: [] } }),
+			).toHaveLength(1)
+		},
+	)
 
 	it("peaks inside one channel are one emitter whatever the valley, as the segmenter says", () => {
 		expect(run(piecesAround(-30, -50, 9))).toHaveLength(1)
@@ -627,6 +660,47 @@ describe("a join across a line stays with its track", () => {
 		play("R", t, a.from, a.ids)
 		expect(a.ids.size).toBe(2)
 		expect(openOf(t)).toHaveLength(2)
+	})
+
+	it("keeps a held pager pair together across a channel edge and a masked line", () => {
+		const t = tracker()
+		const pager = (peak: number, flank: number, from: number, blocks: number) =>
+			run(
+				{
+					power: [
+						[137, 153, -48],
+						[144, 146, -45],
+						[139, 142, flank],
+						[148, 151, flank],
+						[140, 141, peak],
+						[149, 150, peak],
+					],
+					segments: [
+						[137, 143],
+						[147, 153],
+					],
+					mask: [[142, 148]],
+					reach: 10,
+					mergeRules: {
+						channelEdges: [145],
+						channel: { minPeakBins: 0, perBin: new Uint16Array(N).fill(10) },
+						sideband: { db: SIDEBAND_DB, reachBins: 31 },
+						skirtDb: 30,
+					},
+					from,
+					blocks,
+				},
+				t,
+			)
+
+		const first = pager(-40, -44, 0, 1)
+		expect(first).toHaveLength(1)
+		// Four deep dips can part an established track. Neither tone changed frequency.
+		const loud = pager(-30, -36, 1, 4)
+		const quiet = pager(-40, -44, 5, 40)
+		const ids = new Set([...first, ...loud, ...quiet].map(s => s.trackId))
+		expect(ids.size).toBe(1)
+		expect(openOf(t).map(o => o.id)).toEqual([first[0]!.trackId])
 	})
 
 	it("a block that allows it restarts the count", () => {

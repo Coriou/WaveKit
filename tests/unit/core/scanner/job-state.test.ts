@@ -127,9 +127,21 @@ const ROWS: [string[], string, string, string[]][] = [
 		"paused(preempted-job)",
 		["stop-probes", "release-lease"],
 	],
-	// the arbiter hands the lease over from a paused holder too (probes already stopped; the job keeps its own keyed decoder hold)
+	// Keep the decoder key until the successor is ready, but only a dropout waits for hand-back.
 	[
-		["paused(operator)", "paused(source-down)"],
+		["paused(operator)"],
+		"preempted-job",
+		"paused(operator)",
+		["release-lease"],
+	],
+	[
+		["paused(operator)"],
+		"preemptor-lost",
+		"paused(operator)",
+		["release-decoders"],
+	],
+	[
+		["paused(source-down)"],
 		"preempted-job",
 		"paused(preempted-job)",
 		["release-lease"],
@@ -408,7 +420,7 @@ describe("job transition table (§ 10.1)", () => {
 			),
 		).toEqual({
 			state: "paused",
-			reason: "preempted-job",
+			reason: "operator",
 			actions: ["release-lease"],
 		})
 		expect(

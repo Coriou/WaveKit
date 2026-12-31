@@ -187,6 +187,9 @@ describe("scanner-format", () => {
 				opts,
 			),
 		).toBe("Paused by Marine VHF")
+		expect(jobStateLine(paused({ reason: "preempted-job" }), opts)).toBe(
+			"Paused",
+		)
 		expect(jobStateLine(paused({ reason: "source-down" }), opts)).toBe(
 			"Source down",
 		)

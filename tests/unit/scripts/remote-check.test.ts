@@ -12,6 +12,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { parse } from "yaml"
 
 import { remoteCheck, type Deps } from "../../../scripts/remote-check.mjs"
 import {
@@ -33,11 +34,13 @@ import {
 	packShards,
 	parseDenylist,
 	parseVitestReport,
+	vitestLogDurations,
 	repoSlug,
 	scanHygiene,
 	setupFailure,
 	SETUP_STEPS,
 	sweep,
+	stepLines,
 	tailLines,
 	trimMessage,
 	FILE_OVERHEAD_S,
@@ -477,6 +480,19 @@ describe("vitest report and flaky classification", () => {
 		],
 	}
 
+	it("reads only Vitest file rows from native and workspace logs", () => {
+		const log = [
+			" \x1b[32m✓\x1b[0m tests/a.test.ts (1 test) 15555ms",
+			"   ✓ a slow case 15554ms",
+			"@wavekit/web:test:  ✓ src/b.test.tsx (5 tests | 1 skipped) 6123ms",
+			"stdout unrelated 300000ms",
+		]
+		expect(vitestLogDurations(log.join("\n"))).toEqual({
+			"tests/a.test.ts": 15.555,
+			"src/b.test.tsx": 6.123,
+		})
+	})
+
 	it("parses per-file results, durations and trimmed messages", () => {
 		const r = parseVitestReport(report, root)
 		expect(r.get("tests/a.test.ts")).toEqual({
@@ -701,6 +717,39 @@ describe("exit codes", () => {
 		expect(yml).not.toMatch(/workflow_dispatch/)
 	})
 
+	it("moves only the recorder files out of the serial kernel checks", () => {
+		type Step = { run?: string; if?: string; env?: Record<string, string> }
+		type Job = { steps: Step[]; env: Record<string, string> }
+		const workflow = (name: string) =>
+			parse(
+				fs.readFileSync(
+					new URL(`../../../.github/workflows/${name}.yml`, import.meta.url),
+					"utf8",
+				),
+			) as { jobs: Record<string, Job> }
+		const { steps, env } = workflow("ci-remote").jobs["native"]!
+		expect(env["RECORDER_TESTS"]).toBe(
+			"tests/unit/core/scanner/wideband-analog-record",
+		)
+		const reference = workflow("ci").jobs["channelizer"]!.steps.find(s =>
+			s.run?.includes("tests/unit/core/spectrum/frame-wasm"),
+		)
+		const [serial, recorder] = steps.filter(s =>
+			s.run?.includes("kernels-js pnpm"),
+		)
+		expect(serial?.if).toBe("matrix.suite == 'native'")
+		expect(serial?.run).toContain(
+			'--maxWorkers=1 --exclude="${RECORDER_TESTS}*.test.ts"',
+		)
+		// Keep every original filter, including channel-activity and new profiling files.
+		const filters = /tests\/unit\/core\/[\w/-]+/g
+		expect(serial?.run?.match(filters)).toEqual(reference?.run?.match(filters))
+		expect(recorder?.if).toBe("matrix.suite == 'recorder'")
+		expect(recorder?.run).toContain('--maxWorkers=3 "$RECORDER_TESTS"')
+		expect(recorder?.env).toEqual(serial?.env)
+		expect(recorder?.env?.["WAVEKIT_REQUIRE_NFM_WASM"]).toBe("1")
+	})
+
 	it("keys a check by its tree and merge base", () => {
 		const tree = "a".repeat(40)
 		const k = checkKey(tree, "b".repeat(40))
@@ -807,6 +856,17 @@ describe("summary", () => {
 		expect(lines.at(-2)).toBe("progress 100%")
 		expect(lines.at(-1)).toBe(`${"x".repeat(199)}…`)
 		expect(tailLines("")).toEqual([])
+	})
+
+	it.each(["", "@wavekit/sdr-host:test: "])("keeps Vitest errors (%s)", p => {
+		const test = "FAIL  tests/unit/example.test.ts > receiver > starts"
+		const message = "AssertionError: expected true to be false"
+		const footer = "task done\n".repeat(12) + "run failed"
+		const log = `${p}\x1b[31m${test}\x1b[0m\n${p}${message}\n${footer}`
+		const expected = [p + test, p + message, ...tailLines(footer, 6)]
+		expect(stepLines("workspace-tests", log)).toEqual(expected)
+		expect(stepLines("workspace-tests", footer)).toEqual(tailLines(footer))
+		expect(stepLines("lint", log)).toEqual(tailLines(footer))
 	})
 
 	it("prints the last 8 lines of the first two failed steps' output under their lines", () => {
@@ -1208,41 +1268,26 @@ describe("binary extensions", () => {
 
 describe("binaries whatever .gitattributes says", () => {
 	let dir = ""
+	let base = ""
+	let tree = ""
+	const g = (...args: string[]) =>
+		execFileSync("git", args, {
+			cwd: dir,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_NOSYSTEM: "1",
+			},
+		})
+
 	beforeEach(() => {
 		dir = fs.mkdtempSync(join(tmpdir(), "rc-attr-"))
-	})
-	afterEach(() => {
-		fs.rmSync(dir, { recursive: true, force: true })
-	})
-
-	it("finds a binary by its NUL bytes and reads text lines despite diff and -diff attributes", () => {
-		const g = (...args: string[]) =>
-			execFileSync(
-				"git",
-				[
-					"-c",
-					"user.name=t",
-					"-c",
-					`user.email=${at("t", "example.invalid")}`,
-					"-c",
-					"commit.gpgsign=false",
-					...args,
-				],
-				{
-					cwd: dir,
-					encoding: "utf8",
-					env: {
-						...process.env,
-						GIT_CONFIG_GLOBAL: "/dev/null",
-						GIT_CONFIG_NOSYSTEM: "1",
-					},
-				},
-			)
 		g("init", "-q")
 		fs.writeFileSync(join(dir, "keep.txt"), "base\n")
-		g("add", "-A")
-		g("commit", "-q", "-m", "base")
-		const base = g("rev-parse", "HEAD").trim()
+		g("add", "keep.txt")
+		// collectChanges compares trees. No commit, identity or hooks needed.
+		base = g("write-tree").trim()
 		// The tree's own attributes call the image text and the source binary.
 		fs.writeFileSync(join(dir, ".gitattributes"), "*.png diff\n*.ts -diff\n")
 		fs.writeFileSync(
@@ -1252,8 +1297,14 @@ describe("binaries whatever .gitattributes says", () => {
 		fs.writeFileSync(join(dir, "a.ts"), "export const x = 1\n")
 		// A tab in a name must not cut the path short and skip the binary check.
 		fs.writeFileSync(join(dir, "a\tb.png"), Buffer.from([0x50, 0, 0x4e]))
-		g("add", "-A")
-		const tree = g("write-tree").trim()
+		g("add", ".")
+		tree = g("write-tree").trim()
+	})
+	afterEach(() => {
+		fs.rmSync(dir, { recursive: true, force: true })
+	})
+
+	it("finds a binary by its NUL bytes and reads text lines despite diff and -diff attributes", () => {
 		const r = collectChanges(args => g(...args), base, tree)
 		expect(r.changes.map(c => [c.path, c.binary])).toEqual([
 			[".gitattributes", false],
@@ -1648,17 +1699,38 @@ describe("client with fake git and gh", () => {
 		expect(w.pushes).toBe(0)
 	})
 
-	it("writes a green run's per-file seconds into its cache directory, silently", async () => {
+	it("fits all nine jobs' slowest files in eight green lines", async ({ onTestFinished }) => {
+		const size = JOBS.length
+		JOBS.push("native", "recorder")
+		onTestFinished(() => {
+			JOBS.length = size
+		})
+		verdictFor = name => ({
+			...verdict(name),
+			durations: { "tests/quick.test.ts": 2, "tests/slow.test.ts": 17.45 },
+		})
+		const r = await remoteCheck(deps(), [])
+		expect(r.code).toBe(0)
+		expect(r.text.split("\n")).toHaveLength(8)
+		for (const job of JOBS)
+			expect(r.text).toContain(`${artifactName(job).slice(8)} slow 17.5s`)
+		expect(r.text).not.toContain("quick")
+	})
+
+	it("keeps the root duration table separate from other jobs", async () => {
 		verdictFor = name =>
 			name === "root (1)"
 				? {
 						...verdict(name),
 						durations: { "tests/a.test.ts": 7.4, "tests/b.test.ts": 1 },
 					}
-				: verdict(name)
+				: name === "static"
+					? { ...verdict(name), durations: { "src/web.test.ts": 15 } }
+					: verdict(name)
 		const r = await remoteCheck(deps(), [])
 		expect(r.code).toBe(0)
-		expect(r.text).not.toMatch(/durations/)
+		expect(r.text).toContain("root-1 a 7.4s")
+		expect(r.text).toContain("static web 15s")
 		expect(
 			JSON.parse(
 				fs.readFileSync(

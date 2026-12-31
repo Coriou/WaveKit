@@ -33,10 +33,14 @@ async function shadowTx(
 	await h.feed(seconds, true, () => {
 		for (const [i, id] of ids.entries())
 			h.rec.track(
-				input(id, snapshot(id, onset, h.engine.liveEdge()), {
-					...SHADOW,
-					sourceId: `s${i}`,
-				}),
+				input(
+					id,
+					snapshot(id, onset, h.engine.liveEdge(), { sourceId: `s${i}` }),
+					{
+						...SHADOW,
+						sourceId: `s${i}`,
+					},
+				),
 			)
 	})
 	return { onset, end: h.engine.liveEdge() }
@@ -63,7 +67,7 @@ describe("WidebandAnalogRecorder close veto", () => {
 			await h.feed(1, false)
 			const { onset, end } = await shadowTx(h, 3)
 			await h.feed(0.6, false)
-			h.rec.closed("o", snapshot("o", onset, end), null, {
+			h.rec.closed("o", snapshot("o", onset, end, { sourceId: "s0" }), null, {
 				...CLASSED,
 				...veto,
 			})
@@ -138,7 +142,12 @@ describe("WidebandAnalogRecorder retune before the close", () => {
 			// The file ended at the retune; nothing was written, the class has not come yet.
 			expect(h.ops).toEqual([])
 			expect(h.rec.owns("o")).toBe(kept)
-			h.rec.closed("o", snapshot("o", onset, end), "epoch-changed", CLASSED)
+			h.rec.closed(
+				"o",
+				snapshot("o", onset, end, { sourceId: "s0" }),
+				"epoch-changed",
+				CLASSED,
+			)
 			await h.feed(0.5, false)
 			await h.rec.idle()
 			if (!kept) {
@@ -171,7 +180,12 @@ describe("WidebandAnalogRecorder retune before the close", () => {
 			retune(h)
 			await h.feed(0.3, false)
 			expect(h.rec.owns("o")).toBe(true)
-			h.rec.closed("o", snapshot("o", onset, end), "epoch-changed", info)
+			h.rec.closed(
+				"o",
+				snapshot("o", onset, end, { sourceId: "s0" }),
+				"epoch-changed",
+				info,
+			)
 			await h.feed(0.5, false)
 			await h.rec.idle()
 			expect(h.ops).toEqual([])
@@ -194,8 +208,13 @@ describe("WidebandAnalogRecorder retune before the close", () => {
 			false,
 			...ids.slice(1).map(() => true),
 		])
-		for (const id of ids)
-			h.rec.closed(id, snapshot(id, onset, end), "epoch-changed", CLASSED)
+		for (const [i, id] of ids.entries())
+			h.rec.closed(
+				id,
+				snapshot(id, onset, end, { sourceId: `s${i}` }),
+				"epoch-changed",
+				CLASSED,
+			)
 		await h.feed(0.5, false)
 		await h.rec.idle()
 		expect(h.ops.map(o => o.input.observationId).sort()).toEqual(ids.slice(1))

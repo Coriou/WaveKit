@@ -15,7 +15,7 @@ afterEach(() => {
 
 function render(
 	job: Pick<ScanJob, "id" | "state" | "reason"> &
-		Partial<Pick<ScanJob, "impact">>,
+		Partial<Pick<ScanJob, "impact" | "preemptedBy">>,
 ): string {
 	// no core: every read fails, nothing is fetched while rendering
 	services = createServices({
@@ -97,9 +97,16 @@ describe("Resume in the plan and drawer footers", () => {
 		expect(render({ id: "j1", state: "paused", reason: "source-down" })).toBe(
 			"",
 		)
-		expect(render({ id: "j1", state: "paused", reason: "preempted-job" })).toBe(
-			"",
-		)
+		const displaced = {
+			id: "j1",
+			state: "paused",
+			reason: "preempted-job",
+		} as const
+		expect(
+			render({ ...displaced, preemptedBy: { jobId: "j2", name: null } }),
+		).toBe("")
+		// that scan has ended and the core did not hand the receiver back
+		expect(render(displaced)).toContain(">Resume</button>")
 		expect(render({ id: "j1", state: "running" })).toBe("")
 	})
 })

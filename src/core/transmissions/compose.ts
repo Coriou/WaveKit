@@ -66,7 +66,10 @@ export function composeTransmissions(opts: {
 		scanner: { transmissions: wiring.scanner },
 		liveDemod: { transmissions: wiring.liveDemod },
 		dsdFmeFactory: (config, logger) =>
-			createDsdFmeDecoder(config, logger, { transmissions: dv }),
+			createDsdFmeDecoder(config, logger, {
+				transmissions: dv,
+				disableNativeLookup: true,
+			}),
 		api: { transmissions: wiring.route },
 		bindSources(sources) {
 			const lost = (sourceId: string) => {

@@ -11,6 +11,7 @@ import {
 	accessBootstrapDtoSchema,
 	accessDevicesDtoSchema,
 } from "@wavekit/api-types"
+import { LegacyBrowserPolicy } from "../../../src/access/legacy-browser.js"
 import { SessionStore } from "../../../src/access/sessions.js"
 import { PrivateAccessStorage } from "../../../src/access/private-storage.js"
 import { openAccessRuntime } from "../../../src/access/runtime-context.js"
@@ -164,6 +165,9 @@ async function setup(
 	const server = new ApiServer(dependencies, {
 		host: "127.0.0.1",
 		port: 0,
+		...(options.legacy
+			? { legacyPolicy: new LegacyBrowserPolicy([origin]) }
+			: {}),
 		accessBootstrap: runtimeOptions(directory).bootstrap,
 		...(options.mapping === false
 			? {}

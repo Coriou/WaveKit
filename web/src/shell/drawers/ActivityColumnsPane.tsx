@@ -463,13 +463,18 @@ function ColumnEmpty({ feed, title }: { feed: ActivityFeed; title: string }) {
 		activity,
 		s => s.tokens.length > 0 || s.chip !== null,
 	)
-	if (!empty || status === "loading") return null
+	const more = useStore(feed, s => s.nextPageToken !== null)
+	const available = useStore(feed, s => s.available)
+	if (!available) return null // the drawer reports Activity's availability
+	if (!empty || status === "loading" || (status === "live" && more)) return null
 	const nothing = searching || query === null
 	return (
 		<div className="wkac-colempty">
 			{status === "error" ? (
 				<>
-					<p className="wkac-colempty-title">Could not load</p>
+					<p className="wkac-colempty-title" data-wk-load-failed="">
+						Could not load
+					</p>
 					<Button variant="outline" onClick={() => void feed.reload()}>
 						Try again
 					</Button>

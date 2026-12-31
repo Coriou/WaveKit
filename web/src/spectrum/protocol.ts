@@ -97,7 +97,8 @@ export interface InitMessage {
 export type MainToWorker =
 	| InitMessage
 	| { type: "subscribe"; subscription: SpectrumSubscription | null }
-	| { type: "view"; view: SpectrumViewSpan | null }
+	/** `seq` counts the main thread's view posts; a navigation trace reads back which one was drawn. */
+	| { type: "view"; view: SpectrumViewSpan | null; seq?: number }
 	| { type: "levels"; levels: SpectrumLevels }
 	| { type: "ramp"; ramp: Uint8Array }
 	| { type: "layout"; layout: SpectrumLayout }
@@ -114,6 +115,8 @@ export type MainToWorker =
 	| { type: "sourcePaused"; paused: boolean }
 	/** Frames are expected now (tab visible, feed or tuning changed): resubscribe a stream that is not live. */
 	| { type: "kick" }
+	/** Dev and test builds: echo every draw (`navDrawn`) while a navigation trace runs (web/src/plot/nav-trace.ts). */
+	| { type: "navTrace"; on: boolean }
 	| { type: "dispose" }
 
 /** The spectrum stream's link changed (worker → main, and on to SpectrumEngine status listeners). */
@@ -137,6 +140,22 @@ export interface ConnectionMessage {
 	attempts?: number
 }
 
+/**
+ * One draw, echoed while a navigation trace runs (dev and test builds only): the view sequence it drew
+ * with, when (ms since the Unix epoch, so both threads share the clock), the span it drew and the
+ * centre of the newest row it held, with that row's tuning trust.
+ */
+export interface NavDrawnMessage {
+	type: "navDrawn"
+	seq: number
+	atEpochMs: number
+	startHz: number | null
+	endHz: number | null
+	rowCentreHz: number | null
+	/** The tuning trust of the frame that gave that newest row (null before one, or none told). */
+	tuningTrust?: TuningTrust | null
+}
+
 export type WorkerToMain =
 	| { type: "meta"; meta: SpectrumFrameMeta }
 	/** History was cleared (new profile, source or frequency axis). */
@@ -153,6 +172,7 @@ export type WorkerToMain =
 	| { type: "probe"; id: number; db: number | null }
 	/** Answer to probeWebgl. */
 	| { type: "webgl"; id: number; available: boolean }
+	| NavDrawnMessage
 
 /**
  * The spectrum stream's link: "connecting" until the first live frame, "live" while live frames

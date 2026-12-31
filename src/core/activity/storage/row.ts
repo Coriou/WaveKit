@@ -2,6 +2,7 @@ import {
 	DCS_CODE_SET,
 	DCS_STANDARD_CODES,
 	LIVE_AUDIO_NOISE_QUIETING_DB,
+	recordingCategory,
 } from "@wavekit/api-types"
 import { isCtcssToneHz } from "../../audio-tones/ctcss.js"
 import { isDtmfDigitString } from "../../audio-tones/dtmf.js"
@@ -496,12 +497,66 @@ const RECORDING_CHANGE_OPTIONAL_KEYS = [
 	"txId",
 	"moreTxIds",
 	"startedAt",
+	"signal",
+	"content",
 ] as const
+
+type RecordingContent = NonNullable<RecordingChangePayload["content"]>
+
+const RECORDING_TITLES: Record<RecordingContent, string> = {
+	speech: "FM voice",
+	unknown: "FM transmission",
+	"pager-burst": "Digital signal",
+	"data-burst": "Digital signal",
+	"decoded-data": "Data",
+	pocsag: "POCSAG",
+	flex: "FLEX",
+	aprs: "APRS",
+}
+
+export function isRecordingContent(value: unknown): value is RecordingContent {
+	return typeof value === "string" && Object.hasOwn(RECORDING_TITLES, value)
+}
+
+/** Late data names live in the searchable summary. Keep the original record and retention bytes intact. */
+export function applyRecordingName(
+	payload: RecordingChangePayload,
+	summary: unknown,
+): void {
+	if (payload.content !== "unknown" || typeof summary !== "string") return
+	try {
+		const fields = plain(JSON.parse(summary))?.["fields"]
+		if (!Array.isArray(fields)) return
+		const content = plain(fields.find(f => plain(f)?.["key"] === "content"))?.[
+			"value"
+		]
+		if (isRecordingContent(content) && recordingCategory(content) !== "voice")
+			payload.content = content
+	} catch {
+		// An unreadable summary cannot improve on the original evidence.
+	}
+}
+
+export function isRecordingSignal(
+	value: unknown,
+): value is NonNullable<RecordingChangePayload["signal"]> {
+	const span = plain(value)
+	return (
+		span !== undefined &&
+		sameKeys(span, ["startedAt", "durationMs"]) &&
+		isIso(span["startedAt"]) &&
+		typeof span["durationMs"] === "number" &&
+		Number.isSafeInteger(span["durationMs"]) &&
+		span["durationMs"] >= 0
+	)
+}
 
 /** At most 7 more transmissions beside `txId` (a file names at most 8). */
 const RECORDING_CHANGE_MORE_TX_MAX = 7
 
-function isRecordingChange(value: unknown): value is RecordingChangePayload {
+export function isRecordingChange(
+	value: unknown,
+): value is RecordingChangePayload {
 	const body = plain(value)
 	if (!body) return false
 	const channel = body["channel"]
@@ -527,6 +582,10 @@ function isRecordingChange(value: unknown): value is RecordingChangePayload {
 	)
 		return false
 	if (body["startedAt"] !== undefined && !isIso(body["startedAt"])) return false
+	if (body["signal"] !== undefined && !isRecordingSignal(body["signal"]))
+		return false
+	if (body["content"] !== undefined && !isRecordingContent(body["content"]))
+		return false
 	const short = (v: unknown): boolean =>
 		typeof v === "string" && v.length > 0 && v.length <= 128
 	const frequency = body["frequencyHz"]
@@ -570,12 +629,15 @@ function recordingChangeRow(
 			: payload.frequencyHz === null
 				? null
 				: roundHz(payload.frequencyHz)
+	const category = recordingCategory(payload.content)
 	const title =
-		channel !== null
-			? SCANNER_RECORDING_TITLE
-			: frequencyHz === null
-				? "Scanner recording"
-				: `Recording ${formatMHz(frequencyHz)} MHz`
+		payload.content !== undefined
+			? RECORDING_TITLES[payload.content]
+			: channel !== null
+				? SCANNER_RECORDING_TITLE
+				: frequencyHz === null
+					? "Scanner recording"
+					: `Recording ${formatMHz(frequencyHz)} MHz`
 	const link = recordingLinkOf(payload.recordingId, payload.durationMs)
 	if (link === null) return corrupt("payload")
 	const summaryJson = fitSummary({
@@ -586,7 +648,7 @@ function recordingChangeRow(
 		decoderId: null,
 		sourceId: payload.sourceId,
 		protocol: "analog",
-		category: "voice",
+		category,
 		frequencyHz,
 		entityKey: null,
 		title,
@@ -597,6 +659,19 @@ function recordingChangeRow(
 				value: payload.durationMs,
 				unit: "ms",
 			},
+			...(payload.signal
+				? [
+						{
+							key: "signalDurationMs",
+							label: "Signal duration",
+							value: payload.signal.durationMs,
+							unit: "ms",
+						},
+					]
+				: []),
+			...(payload.content
+				? [{ key: "content", label: "Content", value: payload.content }]
+				: []),
 		],
 		recording: link,
 		...(channel === null ? {} : { channel: { ...channel } }),
@@ -612,7 +687,7 @@ function recordingChangeRow(
 		sourceId: payload.sourceId,
 		decoderId: null,
 		protocol: "analog",
-		category: "voice",
+		category,
 		frequencyHz,
 		entityKey: null,
 		summaryJson,
@@ -640,8 +715,8 @@ function txRefsOf(
 	return [txId, ...(more ?? [])].map(value => ({ type: "txId", value }))
 }
 
-/** A scanner analog recording row's title since `channel`: what it holds, never a frequency. */
-export const SCANNER_RECORDING_TITLE = "FM voice"
+/** With no evidence a channel alone says nothing about speech. */
+export const SCANNER_RECORDING_TITLE = RECORDING_TITLES.unknown
 
 /** `refs` with the channel's `channelHz` ref and its discovery's `discoveryId` ref added. */
 function channelRefs(

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest"
+import { makeObs } from "../../../../mocks/scanner/observations.js"
+import { dcCentredOf } from "../../../../../src/core/scanner/scanner-service.js"
+import { DiscoveryStore } from "../../../../../src/core/scanner/store/discovery-store.js"
+import { resolveBandplan } from "../../../../../src/core/scanner/bandplan/index.js"
+import {
+	dcGuardBins,
+	usableEdgeBins,
+} from "../../../../../src/core/spectrum/detector.js"
 import {
 	describeHop,
+	rasterItems,
 	planHops,
 } from "../../../../../src/core/scanner/plan/hop-planner.js"
 import type { HopPlanInput } from "../../../../../src/core/scanner/plan/hop-planner.js"
@@ -67,6 +76,99 @@ describe("planHops worked examples", () => {
 		expect(hop.channelCount).toBe(16)
 		expect(hop.dcMinEdgeHz).toBe(750)
 		expect(hop.dcAdjacentChannelsHz).toEqual([MHz(446.09375), MHz(446.10625)])
+	})
+
+	for (const sampleRateHz of [1_024_000, 2_400_000]) {
+		const rbwHz = sampleRateHz / (sampleRateHz === 1_024_000 ? 1024 : 2048)
+		it(`admits all 48 PMR centres on first sight at ${sampleRateHz}, still vetoing DC and spurs`, () => {
+			const ranges = resolveBandplan("pmr446", "EU")!.ranges
+			const spec = input({ ranges, sampleRateHz, rbwHz })
+			const { hops } = planHops(spec)
+			expect(hops).toHaveLength(1)
+			const hop = hops[0]!
+			expect(hop.channelCount).toBe(48)
+			const admit = (centreHz: number, obwHz: number, spur = false) => {
+				const store = new DiscoveryStore({
+					maxDiscoveries: 100,
+					now: () => 2000,
+					newId: () => "first",
+				})
+				const o = makeObs({
+					id: "first",
+					startedAt: 1000,
+					centreHz,
+					obwHz,
+					snrDb: 25,
+					gate: "passed",
+					spur,
+				})
+				return store.ingest({
+					...o,
+					dcCentred: dcCentredOf(centreHz, obwHz, hop.centreHz),
+				}).change
+			}
+			for (const { hz, widthHz } of rasterItems(ranges, [])) {
+				const width = widthHz === 6250 ? 4500 : 11_000
+				expect(admit(hz, width), String(hz)).toBe("created")
+				expect(admit(hz, width, true)).toBe("transient")
+			}
+			expect(admit(hop.centreHz, 4500)).toBe("transient")
+			const cut = planHops({
+				...spec,
+				tunerRange: { startHz: MHz(445), endHz: MHz(446.2) },
+				exclusions: [{ startHz: MHz(446.09), endHz: MHz(446.11) }],
+			})
+			expect(cut.hops).toHaveLength(1)
+			expect(cut.hops[0]!.centreHz).toBeLessThan(MHz(446))
+			expect(cut.hops[0]!.channelCount).toBe(42)
+		})
+
+		for (const id of ["marine-vhf", "amateur-2m", "amateur-70cm", "airband"])
+			it(`covers every ${id} channel at ${sampleRateHz}`, () => {
+				const ranges = resolveBandplan(id, "EU")!.ranges
+				const spec = input({ ranges, sampleRateHz, rbwHz })
+				const { hops, usableHalfSpanHz } = planHops(spec)
+				const dc = dcGuardBins(spec.dcGuardHz, rbwHz, rbwHz)
+				for (const { hz, widthHz } of rasterItems(ranges, []))
+					expect(
+						hops.some(h => {
+							const d = Math.abs(hz - h.centreHz)
+							return (
+								d + widthHz / 2 <= usableHalfSpanHz &&
+								Math.round(d / rbwHz) > dc
+							)
+						}),
+						String(hz),
+					).toBe(true)
+			})
+	}
+
+	it("keeps all 16 PMR voice channels clear of the segment edge at 1.024 Msps", () => {
+		const ranges = resolveBandplan("pmr446", "EU")!.ranges
+		const spec = input({ ranges, sampleRateHz: 1_024_000 })
+		const plan = planHops(spec)
+		expect(plan.hops).toHaveLength(1)
+		const wide = planHops({
+			...spec,
+			ranges: [...ranges, ...resolveBandplan("uhf-land-mobile", "EU")!.ranges],
+		})
+		const n = spec.sampleRateHz / spec.rbwHz
+		const edge = usableEdgeBins(n, spec.usableFraction)
+		const dc = dcGuardBins(spec.dcGuardHz, spec.rbwHz, spec.rbwHz)
+		// 11 kHz emission on the 12.5 kHz raster, including the 2 kHz segment gap.
+		for (let i = 0; i < 16; i++) {
+			const hz = 446_006_250 + i * 12_500
+			for (const { hops } of [plan, wide]) {
+				const clear = hops.some(hop => {
+					const offset = Math.abs(hz - hop.centreHz)
+					return (
+						Math.round(offset / spec.rbwHz) > dc &&
+						Math.floor((offset + 5500) / spec.rbwHz) + 2 < n / 2 - edge
+					)
+				})
+				expect(clear, String(hz)).toBe(true)
+			}
+		}
 	})
 
 	it("gives 1.75 kHz for 9 kHz digital: clears g but not g + m at 446 MHz", () => {
@@ -155,6 +257,64 @@ describe("planHops worked examples", () => {
 		expect(plan.hops).toEqual([])
 	})
 
+	it.each([20_000, 20_001])(
+		"tunes one offset hop for a %i Hz free range",
+		width => {
+			const startHz = MHz(100)
+			const plan = planHops(
+				input({
+					ranges: [{ startHz, endHz: startHz + width, rasters: [] }],
+					sampleRateHz: 1_024_000,
+					rbwHz: 250,
+					ppmMargin: 0,
+				}),
+			)
+			expect(plan.hops).toHaveLength(1)
+			const centre = plan.hops[0]!.centreHz
+			expect(Number.isInteger(centre)).toBe(true)
+			expect(centre - (startHz + width)).toBeGreaterThan(1_625)
+			expect(centre - startHz).toBeLessThanOrEqual(397_100)
+		},
+	)
+
+	it("rejects a sweep when the entire usable band is masked", () => {
+		expect(
+			planHops(
+				input({
+					ranges: [{ startHz: MHz(100), endHz: MHz(101) }],
+					sampleRateHz: 250_000,
+					dcGuardHz: 100_000,
+					rbwHz: 250_000 / 512,
+				}),
+			).hops,
+		).toEqual([])
+	})
+
+	it.each([100_180_000, 101_250_000])(
+		"parks on one shared window for two short ranges ending near %i",
+		second => {
+			const ranges = [100_000_000, second].map(startHz => ({
+				startHz,
+				endHz: startHz + 20_000,
+				rasters: [],
+			}))
+			const plan = planHops(input({ ranges }))
+			expect(plan.hops).toHaveLength(1)
+			for (const r of ranges) {
+				const c = plan.hops[0]!.centreHz
+				expect(Math.max(c - r.endHz, r.startHz - c)).toBeGreaterThan(2500)
+				expect(Math.max(c - r.startHz, r.endHz - c)).toBeLessThanOrEqual(806700)
+			}
+		},
+	)
+
+	it("covers 70 MHz of free spectrum in 58 hops at 2.048 Msps", () => {
+		const plan = planHops(
+			input({ ranges: [{ startHz: MHz(400), endHz: MHz(470), rasters: [] }] }),
+		)
+		expect(plan.hops).toHaveLength(58)
+	})
+
 	it("covers a free ISM range with 25 kHz planning width", () => {
 		const plan = planHops(
 			input({
@@ -188,7 +348,7 @@ describe("planHops worked examples", () => {
 		)
 	})
 
-	it("keeps the greedy centre for free-only hops in a mixed plan while raster hops get DC placement", () => {
+	it("pairs free hops across their DC masks independently of raster placement", () => {
 		const plan = planHops(
 			input({
 				ranges: [
@@ -202,18 +362,21 @@ describe("planHops worked examples", () => {
 				],
 			}),
 		)
-		// M = H − s = 806.7 kHz, step = 2H − w_max − 2s = 1588.4 kHz
-		expect(plan.hops.map(h => h.centreHz)).toEqual([
-			MHz(433.0375) + 806_700,
-			MHz(433.0375) + 806_700 + 1_588_400,
-			MHz(446.8125),
-		])
+		expect(plan.hops).toHaveLength(3)
+		for (let hz = MHz(433.05); hz <= MHz(434.79); hz += 1000)
+			expect(
+				plan.hops.some(h => {
+					const d = Math.abs(hz - h.centreHz)
+					return d > 2500 && d + 12500 <= plan.usableHalfSpanHz
+				}),
+			).toBe(true)
 		const [free1, free2, raster] = plan.hops
 		for (const h of [free1!, free2!]) {
 			expect(h.channelCount).toBe(0)
 			expect(h.dcMinEdgeHz).toBe(plan.usableHalfSpanHz)
 		}
-		// greedy 446.8067 MHz moves to the nearest half-raster point
+		// The raster midpoint is a half-raster point.
+		expect(raster!.centreHz).toBe(MHz(446.5))
 		expect((raster!.centreHz - MHz(446.00625)) % 12_500).toBe(6250)
 		expect(raster!.dcMinEdgeHz).toBe(1750)
 	})

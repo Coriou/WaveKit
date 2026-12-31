@@ -40,6 +40,7 @@ import { listenModeOf, type ListenSource } from "../listen/sound.ts"
 import type { Preset } from "../scanner/planner/plan.ts"
 import { settingsFor, type SettingEntry } from "../settings/registry.ts"
 import { channelSuggestions } from "../tuner/band.ts"
+import { scanResumable } from "../tuner/scan-hold.ts"
 import { modeSpec, MODES, type Modulation } from "../tuner/modes.ts"
 import { STEPS } from "../tuner/prefs.ts"
 import {
@@ -1372,11 +1373,7 @@ export class PaletteModel {
 				does: "Retunes the receiver to the scan's current hop · the scan holds until you choose this",
 				done: "Scan resumed",
 			})
-		else if (
-			s === "paused" &&
-			sweep.reason !== "source-down" &&
-			sweep.reason !== "preempted-job"
-		)
+		else if (scanResumable(sweep))
 			out.push({
 				id: "scan:resume",
 				title: "Resume scan",

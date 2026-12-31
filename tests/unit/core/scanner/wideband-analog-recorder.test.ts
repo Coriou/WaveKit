@@ -21,6 +21,7 @@ import {
 	OFFSET,
 	harness,
 	input,
+	shortRoll,
 	snapshot,
 	transmission,
 } from "./wideband-recorder-harness.js"
@@ -271,6 +272,7 @@ describe("WidebandAnalogRecorder", () => {
 		const onset = h.engine.liveEdge()
 		h.rec.track(input("s", snapshot("s", onset, onset + 10)))
 		await h.feed(1, true)
+		h.rec.reportsThrough("rtl", h.engine.epoch, Infinity)
 		await h.rec.stop()
 		expect(h.ops[0]!.cut).toBe("shutdown")
 		expect(h.ops[0]!.frames).toBeGreaterThan(8 * 1000)
@@ -343,19 +345,18 @@ describe("WidebandAnalogRecorder review regressions", () => {
 			release = r
 		})
 		const h = harness({ fs: LOW_FS, offset: LOW_OFFSET, hold })
-		await h.feed(0.5, false)
-		const ids = ["a", "b", "c", "d"]
-		for (const [i, id] of ids.entries()) {
-			// Each opens 2.5 s after the previous one's last sample: past the 2 s hang (a new
-			// file) but inside the 1 s holdback, so it follows in the same session.
-			if (i > 0) await h.feed(1.9, false)
-			await transmission(h, id, 1, {}, LOW)
-			// i files wait behind the first: the session lives up to MAX_WAITING_FILES. A 1 s over
-			// qualifies only at its end (VoiceActivityGate.conclude: 2 of its 4 windows), so the
-			// one past them is judged at its end; the ops below show it never begins.
-			if (i <= MAX_WAITING_FILES) expect(h.engine.tapCount).toBe(1)
+		// Four successive parts of one long over. Only rollovers share the queue.
+		const report = () =>
+			h.rec.track(input("a", snapshot("a", 0, h.engine.liveEdge(), LOW)))
+		await h.feed(0.1, true, report)
+		shortRoll(h, 3)
+		await h.feed(2.9, true, report)
+		for (let i = 0; i <= MAX_WAITING_FILES; i++) {
+			expect(h.engine.tapCount).toBe(1)
+			await h.feed(3, true, report)
 		}
-		await h.feed(1.9, false)
+		expect(h.rec.diagnostics().counts["discarded:store-backlog"]).toBe(1)
+		expect(h.engine.tapCount).toBe(0)
 		// Only the first file began; the fourth (a third waiting file) dropped the session.
 		expect(h.ops.map(o => o.input.binding.channelGeneration)).toEqual([1])
 		release()

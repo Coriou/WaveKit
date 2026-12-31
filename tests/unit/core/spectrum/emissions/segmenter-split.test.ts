@@ -131,6 +131,47 @@ describe("segmenter split rules (amendment 10)", () => {
 		])
 	})
 
+	it("resolves a separate peak across a channel edge only beside a narrow, asymmetric line", () => {
+		const pieces = (
+			valley: number,
+			flank = FLOOR,
+			shoulder = valley,
+			edge = 56,
+			peak = -38,
+		) => {
+			const s = spectrum(i => {
+				if (i === 50) return peak
+				if (i === 62) return -20
+				if (i === 59) return shoulder
+				if (i === 74) return flank
+				return i > 50 && i < 62 ? valley : FLOOR
+			})
+			return spans(
+				s,
+				opts({
+					rasterBinEdges: [edge],
+					channelEdges: [edge],
+					channel: { minPeakBins: 0, perBin: new Uint16Array(N).fill(13) },
+					sideband: { db: 10, reachBins: 31 },
+				}),
+			).filter(([lo]) => lo! < 63)
+		}
+		expect(pieces(-50)).toEqual([
+			[50, 56],
+			[56, 63],
+		])
+		// Once resolved, the same peaks stay apart through 10 dB down to parity.
+		for (const down of [10.1, 10, 9.9, 6, 5, 0])
+			expect(pieces(-50, FLOOR, -50, 56, -20 - down)).toEqual([
+				[50, 56],
+				[56, 63],
+			])
+		expect(pieces(-49.9)).toEqual([[50, 63]])
+		expect(pieces(-50, -38)).toEqual([[50, 63]])
+		expect(pieces(-50, FLOOR, -31)).toEqual([[50, 63]])
+		expect(pieces(-50, FLOOR, -50, 64)).toEqual([[50, 63]])
+	})
+
 	it("one channel per bin: adjacent 8.33 kHz peaks 8 bins apart with a 14 dB valley stay two under a 7-bin limit", () => {
 		// Review repro: equal peaks at bins 60 and 68, valley 14 dB down, a raster edge at 64.
 		const s = spectrum(i => {

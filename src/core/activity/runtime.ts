@@ -92,6 +92,8 @@ export interface ActivityRecordingLinks {
 	link(op: ActivityLinkOp): void
 	/** The newest row linked to a recording key, or null. */
 	recordingEventId(recordingId: string): string | null
+	recordingLinkRefused?(recordingId: string): boolean
+	recordingMeasurements?(recordingId: string): ActivityLinkEvent["measurements"]
 	/** The linked keys, in no order (at most ACTIVITY_LINKS_MAX). */
 	linkedRecordings(): readonly string[]
 	/** Link changes as they commit; returns the unsubscribe. */
@@ -308,6 +310,10 @@ function assemble(
 					}
 				},
 				recordingEventId: id => (closed ? null : links.recordingEventId(id)),
+				recordingLinkRefused: id =>
+					!closed && links.recordingLinkRefused?.(id) === true,
+				recordingMeasurements: id =>
+					closed ? undefined : links.recordingMeasurements?.(id),
 				linkedRecordings: () => (closed ? [] : links.linkedRecordings()),
 				onLinks: listener => links.onLinks(listener),
 			}
@@ -493,6 +499,8 @@ export async function startActivityRuntime(
 				},
 				link: op => store.link?.(op),
 				recordingEventId: id => store.recordingEventId?.(id) ?? null,
+				recordingLinkRefused: id => store.recordingLinkRefused?.(id) === true,
+				recordingMeasurements: id => store.recordingMeasurements?.(id),
 				linkedRecordings: () => store.linkedRecordings?.() ?? [],
 				onLinks: listener => store.onLinks?.(listener) ?? (() => {}),
 			},

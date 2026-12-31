@@ -1,5 +1,5 @@
 /**
- * The wideband analog recorder's decision log (docs/SCANNER.md, Recorder decisions): every
+ * The wideband analog recorder's decision log (docs/engineering/scanner-rules.md#recorder-decisions): every
  * decision gets a closed reason code (SCANNER_RECORDER_DECISIONS) and is kept for the API (a
  * bounded per-observation memory for discovery reads). A session decision is logged at info
  * within a rate limit and kept in the status ring of session decisions; a snapshot refusal (an
@@ -60,6 +60,11 @@ export interface RecorderDecisionRef {
 	readonly sourceId: string
 	readonly observationId: string
 	readonly discoveryId: string | null
+	/**
+	 * How the session got its discovery when not from the store's own admission: `voice-proof`
+	 * (WidebandAnalogDeps.proveVoice). Logged only (`discoveryVia`), not kept in the status DTO.
+	 */
+	readonly discoveryVia?: "voice-proof"
 }
 
 /**
@@ -91,6 +96,7 @@ interface ObservationMemory {
 
 interface Entry {
 	receipt: ReceiptDetail | undefined
+	discoveryVia?: "voice-proof"
 	code: ScannerRecorderDecision
 	at: number
 	sourceId: string
@@ -188,6 +194,9 @@ export class RecorderDecisions {
 		if (counted) this.counts.set(code, (this.counts.get(code) ?? 0) + 1)
 		const entry: Entry = {
 			receipt,
+			...(ref.discoveryVia === undefined
+				? {}
+				: { discoveryVia: ref.discoveryVia }),
 			code,
 			at,
 			sourceId: ref.sourceId,
@@ -208,11 +217,18 @@ export class RecorderDecisions {
 
 	/**
 	 * The observation's discovery became known (a shadow classed after its decisions, a refused
-	 * observation associated later, or an association first given at its close).
+	 * observation associated later, or an association first given at its close). `replace`: the
+	 * observation's discovery changed (a voice proof made again), not only became known.
 	 */
-	bindDiscovery(observationId: string, discoveryId: string): void {
+	bindDiscovery(
+		observationId: string,
+		discoveryId: string,
+		replace = false,
+	): void {
 		const memory = this.byObservation.get(observationId)
-		if (memory) memory.discoveryId ??= discoveryId
+		if (!memory) return
+		if (replace) memory.discoveryId = discoveryId
+		else memory.discoveryId ??= discoveryId
 	}
 
 	/** The decisions about `discoveryId`'s remembered observations, or null when there are none. */
@@ -313,6 +329,9 @@ function fields(
 		sourceId: entry.sourceId,
 		observationId: entry.observationId,
 		discoveryId: entry.discoveryId,
+		...(entry.discoveryVia === undefined
+			? {}
+			: { discoveryVia: entry.discoveryVia }),
 		...(u === null
 			? {}
 			: {

@@ -296,7 +296,7 @@ settings.effectiveConfig(c))` before `digitalVoice.prepareDecoderConfigs`; the m
 - SB: `src/index.ts` resolves the cap once and passes it through a new `ScannerService` dep to
   `new SpectrumService({ binsCap })` in `scanner-service.ts`; `src/config.ts`
   `spectrumSummaryBins` max → `SPECTRUM_SUMMARY_BINS_MAX`; `scanner/types.ts` comment;
-  `docs/SCANNER.md` bins and summary budget lines.
+  [spectrum bins and summary budget](../../engineering/scanner-rules.md#spectrum-and-waterfall).
 - Docs, coordination note, CLI grep, contract test updates after merges.
 
 ## Correctness properties

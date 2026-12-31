@@ -9,7 +9,7 @@
 use crate::{
     admission,
     args::Args,
-    channel::{ChannelDsp, ChannelSpec, ProcessOutcome},
+    channel::{coarse, ChannelDsp, ChannelSpec, ProcessOutcome},
     convert::InputAssembler,
     demod_channel::DemodChannel,
     disposal::{
@@ -112,14 +112,6 @@ enum Engine {
 }
 
 impl Engine {
-    fn reset(&mut self) {
-        match self {
-            Engine::Iq(dsp) => dsp.reset(),
-            Engine::Demod(dsp) => dsp.reset(),
-            Engine::Lent => unreachable!("DSP engine still lent"),
-        }
-    }
-
     fn output_rate(&self) -> u64 {
         match self {
             Engine::Iq(dsp) => dsp.output_rate(),
@@ -303,6 +295,8 @@ pub struct Runtime {
     out: Reporter,
     asm: InputAssembler,
     channels: BTreeMap<String, Open>,
+    #[cfg(test)]
+    private_fronts: bool,
     next_serial: u64,
     planner: Planner,
     pending: BTreeMap<String, Pending>,
@@ -377,6 +371,8 @@ impl Runtime {
             },
             asm: InputAssembler::default(),
             channels: BTreeMap::new(),
+            #[cfg(test)]
+            private_fronts: false,
             next_serial: 0,
             planner: Planner::new(),
             pending: BTreeMap::new(),
@@ -456,8 +452,13 @@ impl Runtime {
             } => {
                 // A2: without a position the gap is at the bytes received so far.
                 let at = at_input_byte.unwrap_or(self.received_bytes());
-                self.pending_gaps
-                    .push_back((at, dropped_input_bytes.unwrap_or(0)));
+                let dropped = dropped_input_bytes.unwrap_or(0);
+                // No further input may arrive. Keep odd seams pending until the pair is complete.
+                if self.pending_gaps.is_empty() && at <= self.asm.consumed_bytes {
+                    self.input_gap(at, dropped);
+                } else {
+                    self.pending_gaps.push_back((at, dropped));
+                }
             }
             Request::Shutdown => return Some(self.shutdown()),
         }
@@ -584,10 +585,16 @@ impl Runtime {
             None => (None, None),
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Err((SubmitError::PlannerBusy, preparation)) =
-            self.planner
-                .submit_observed(serial, spec, o.queue_bytes, cancel.clone(), preparation)
-        {
+        let has_peer = !self.pending.is_empty()
+            || self.channels.values().any(|ch| matches!(ch.dsp, Engine::Iq(_)));
+        if let Err((SubmitError::PlannerBusy, preparation)) = self.planner.submit_observed(
+            serial,
+            spec,
+            o.queue_bytes,
+            cancel.clone(),
+            preparation,
+            has_peer,
+        ) {
             drop(cancel);
             let attempt = preparation
                 .zip(observed)
@@ -741,6 +748,14 @@ impl Runtime {
             let gone = (self.gone_tx.clone(), o.id.clone(), serial);
             thread::spawn(move || writer(listener, p, q, c, gone))
         };
+        // Waiting channels can share only with others behind the same seam.
+        let timeline = self.received_recenter;
+        dsp.attach(self.channels.values().filter_map(|ch| match &ch.dsp {
+            Engine::Iq(peer) if ch.centre_seq.max(self.applied_recenter) == timeline => {
+                Some(peer.as_ref())
+            }
+            _ => None,
+        }));
         let (taps, delay) = (dsp.filter_taps(), dsp.group_delay_samples());
         self.channels.insert(
             o.id.clone(),
@@ -1020,7 +1035,7 @@ impl Runtime {
             }
             if let Engine::Iq(dsp) = &mut ch.dsp {
                 match dsp.admit_retune(previous + dsp.offset_hz(), moved.center_hz, fraction) {
-                    Ok(offset) => dsp.retune(offset),
+                    Ok(offset) => dsp.recenter(offset, previous - moved.center_hz),
                     Err(_) => outside.push(id.clone()),
                 }
             }
@@ -1274,8 +1289,6 @@ impl Runtime {
         let applied = self.applied_recenter;
         for (id, ch) in self.channels.iter_mut() {
             if ch.opened_at_byte >= at || ch.centre_seq > applied {
-                // Opened at or after the marked byte (a late mark), or still waiting for its centre: no input before
-                // the gap, no seam.
                 continue;
             }
             if let (Some(sink), Engine::Demod(dsp)) = (&ch.framer, &mut ch.dsp) {
@@ -1291,7 +1304,11 @@ impl Runtime {
                 push_output(id, ch, &out, start, &mut events);
             }
             events.extend(overflow_event(id, ch)); // A13: an open run is reported before the gap
-            ch.dsp.reset(); // NCO index, filter history, polyphase phase and the A12 schedule
+            match &mut ch.dsp {
+                Engine::Iq(dsp) => dsp.reset(),
+                Engine::Demod(dsp) => dsp.reset(),
+                Engine::Lent => unreachable!("DSP engine still lent"),
+            }
             let dropped = (dropped_in / 2) as u128 * ch.dsp.output_rate() as u128 / fs as u128;
             events.push(json!({
                 "type": "discontinuity",
@@ -1315,12 +1332,19 @@ impl Runtime {
         }
         // A channel opened after a move the input has not reached sits this block out.
         let applied = self.applied_recenter;
-        let live = if self.received_recenter == applied {
-            self.channels.len()
-        } else {
-            let waiting = |c: &&Open| c.centre_seq > applied;
-            self.channels.len() - self.channels.values().filter(waiting).count()
-        };
+        let (mut live, mut merge) = (0, false);
+        for ch in self.channels.values().filter(|ch| ch.centre_seq <= applied) {
+            live += 1;
+            merge |= matches!(&ch.dsp, Engine::Iq(d) if d.merge_due());
+        }
+        #[cfg(test)]
+        let merge = merge && !self.private_fronts;
+        if merge {
+            coarse::merge(self.channels.values_mut().filter_map(|ch| match &mut ch.dsp {
+                Engine::Iq(d) if ch.centre_seq <= applied => Some(d.as_mut()),
+                _ => None,
+            }));
+        }
         if self.pool.helpers() > 0 && live > 1 && i.len() >= PARALLEL_MIN_SAMPLES {
             return self.feed_parallel(i, q);
         }
@@ -3322,6 +3346,37 @@ mod tests {
         assert_eq!(&out_a[seam..], &out_b[..]);
     }
 
+    #[test]
+    fn reached_gap_is_reported_once_without_another_input_block() {
+        for end in ["close", "shutdown", "eof"] {
+            let dir = TempDir::new();
+            let (mut r, ev) = rt(&dir.0);
+            r.request_and_wait(open("g", 162e6, 1 << 20));
+            r.on_input(&[127; 4096]);
+            r.request_and_wait(Request::MarkGap {
+                at_input_byte: Some(4096),
+                dropped_input_bytes: Some(4096),
+            });
+            assert_eq!(of_cause(&ev, "input-gap").len(), 1, "{end}");
+            match end {
+                "close" => {
+                    r.request_and_wait(Request::Close { id: "g".into() });
+                }
+                "shutdown" => {
+                    r.shutdown();
+                }
+                _ => {
+                    r.on_eof();
+                }
+            }
+            let gaps = of_cause(&ev, "input-gap");
+            assert_eq!(gaps.len(), 1, "{end}");
+            assert_eq!(gaps[0]["id"], "g");
+            assert_eq!(gaps[0]["sampleIndex"], 48);
+            assert_eq!(gaps[0]["droppedSamples"], 48);
+        }
+    }
+
     // Property 12 with several marks queued ahead of the input they refer to (control and IQ arrive
     // on different pipes, A1/A2): each one lands at its own byte, in order, with a monotonic index.
     #[test]
@@ -4190,6 +4245,213 @@ mod tests {
         .unwrap()
     }
 
+    fn iq_engine<'a>(r: &'a Runtime, id: &str) -> &'a ChannelDsp {
+        let Engine::Iq(dsp) = &r.channels[id].dsp else {
+            unreachable!()
+        };
+        dsp
+    }
+
+    #[test]
+    fn late_join_never_borrows_across_a_gap_or_capture_marker() {
+        // At both rates the two segment floors sum to one less than
+        // the floor of their combined duration.
+        const OPEN: u64 = 4148;
+        for fs in [1_024_000, 2_400_000] {
+            for seam in [OPEN - 1, OPEN, OPEN + 1, 0, 1, 2] {
+                let (a, b) = (TempDir::new(), TempDir::new());
+                let (mut r, ev) = rt_with_helpers(&a.0, 2);
+                let (mut alone, _) = rt_with_helpers(&b.0, 0);
+                r.args.input_rate = fs;
+                alone.args.input_rate = fs;
+                for id in ["one", "two", "old"] {
+                    r.request_and_wait(open(id, 162e6, 1 << 20));
+                }
+                r.on_input(&[255, 128].repeat(OPEN as usize));
+                let count = |n: u64| n * 48_000 / fs;
+                assert_eq!(take_queue(&r, "old").len() as u64, 8 * count(OPEN));
+                // Already reached same-centre marker, or a marker delivered
+                // immediately after the open. Neither reports an input gap.
+                if seam == 0 {
+                    r.on_request(recenter_at(162e6, OPEN * 2));
+                }
+                r.request_and_wait(open("new", 162e6, 1 << 20));
+                let shared = iq_engine(&r, "old").shares_with(iq_engine(&r, "new"));
+                assert!(!shared);
+                if seam == 1 || seam == 2 {
+                    let center = if seam == 1 { 162e6 } else { 162e6 + 3750.0 };
+                    r.on_request(recenter_at(center, OPEN * 2));
+                } else if seam > 2 {
+                    r.on_request(Request::MarkGap {
+                        at_input_byte: Some(seam * 2),
+                        dropped_input_bytes: Some(8199),
+                    });
+                }
+                let pre = seam.saturating_sub(OPEN);
+                r.on_input(&[255, 128][..2 * pre as usize]);
+                let gaps = of_cause(&ev, "input-gap");
+                let check = |id: &str, expected: Option<u64>| {
+                    let got: Vec<_> = gaps.iter().filter(|e| e["id"] == id)
+                        .map(|e| (e["sampleIndex"].as_u64(), e["droppedSamples"].as_u64()))
+                        .collect();
+                    assert_eq!(got, expected.map(|n| (Some(n), Some(count(4099))))
+                        .into_iter().collect::<Vec<_>>());
+                };
+                check("old", (seam > 2).then_some(count(OPEN + pre)));
+                check("new", (pre == 1).then_some(0));
+
+                // CU8 cannot represent zero. Feed float silence directly after
+                // the seam so even the first mixed window must match a lone open.
+                alone.request_and_wait(open("new", 162e6, 1 << 20));
+                let silence = [0.0; 8209];
+                for rt in [&mut r, &mut alone] {
+                    rt.feed(&silence, &silence);
+                }
+                let got = take_queue(&r, "new");
+                assert_eq!(got.len() as u64, count(8209) * 8);
+                assert_eq!(got, take_queue(&alone, "new"), "rate {fs}, seam {seam}");
+                if seam > 2 {
+                    assert_eq!(r.channels["old"].out_samples, count(OPEN + pre) + count(8209));
+                }
+                r.shutdown();
+                alone.shutdown();
+            }
+        }
+    }
+
+    #[test]
+    fn opening_history_is_private_even_if_control_follows_the_first_sample() {
+        for fs in [1_024_000, 2_400_000] {
+            for op in ["gap", "marker", "move", "retune", "retune after close"] {
+                let run = |prefix| {
+                    let dir = TempDir::new();
+                    let (mut r, _) = rt_with_helpers(&dir.0, 2);
+                    r.args.input_rate = fs;
+                    for id in ["first", "old"] {
+                        r.request_and_wait(open(id, 162e6, 1 << 20));
+                    }
+                    r.on_input(&[prefix, 128].repeat(4148));
+                    r.request_and_wait(open("new", 162e6, 1 << 20));
+                    if op.starts_with("retune") {
+                        if op == "retune after close" {
+                            r.request_and_wait(Request::Close { id: "old".into() });
+                        }
+                        r.request_and_wait(Request::RetuneIq {
+                            channel_id: "new".into(),
+                            center_hz: 162.15e6,
+                        });
+                        let zeros = [0.0; 6400];
+                        r.feed(&zeros, &zeros);
+                    } else {
+                        r.on_input(&[128, 128]);
+                        for _ in 0..2 {
+                            r.on_request(match op {
+                                "gap" => Request::MarkGap {
+                                    at_input_byte: Some(8296),
+                                    dropped_input_bytes: Some(8192),
+                                },
+                                "move" => recenter_at(162.01e6, 8296),
+                                _ => recenter_at(162e6, 8296),
+                            });
+                        }
+                        r.on_input(&[128; 6399 * 2]);
+                    }
+                    let out = take_queue(&r, "new");
+                    // Losing even the first pair changes this floor at both rates.
+                    assert_eq!(out.len() as u64, 6400 * 48_000 / fs * 8);
+                    r.shutdown();
+                    out
+                };
+                assert_eq!(run(255), run(0), "{op} at {fs}");
+            }
+        }
+    }
+
+    #[test]
+    fn receiving_channel_is_byte_stable_through_peer_churn() {
+        let mut seed = 0x7d35_1093u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for fs in [1_024_000, 2_400_000] {
+            for helpers in 0..=crate::dsp_pool::MAX_DSP_HELPERS {
+                let (a, b) = (TempDir::new(), TempDir::new());
+                let (mut reference, _) = rt_with_helpers(&a.0, 0);
+                let (mut busy, _) = rt_with_helpers(&b.0, helpers);
+                reference.private_fronts = true;
+                let center = 162e6 + fs as f64 * 0.15;
+                for r in [&mut reference, &mut busy] {
+                    r.args.input_rate = fs;
+                    r.request_and_wait(open("first", 162e6, 1 << 20));
+                    r.request_and_wait(open("live", center, 1 << 20));
+                    r.request_and_wait(open("peer", center + 12_500.0, 1 << 20));
+                    assert!(!iq_engine(r, "first").shares_with(iq_engine(r, "first")));
+                }
+                for step in 0..48 {
+                    let id = format!("p{}", next() % 5);
+                    let freq = center + (next() % 101) as f64 * 1000.0 - 50_000.0;
+                    let req = match step {
+                        4 => Request::RetuneIq {
+                            channel_id: "peer".into(),
+                            center_hz: 162e6 - 150_000.0,
+                        },
+                        8 => Request::Close { id: "peer".into() },
+                        21 | 35 => Request::RetuneIq {
+                            channel_id: "live".into(),
+                            center_hz: freq,
+                        },
+                        _ if !busy.channels.contains_key(&id) => {
+                            let format = if next() % 2 == 0 { "cu8" } else { "cf32" };
+                            iq_open_as(&id, freq - 162e6, 48_000, format, 1 << 20)
+                        }
+                        _ if next() % 2 == 0 => Request::Close { id },
+                        _ => Request::RetuneIq { channel_id: id, center_hz: freq },
+                    };
+                    let at = busy.received_bytes();
+                    let late = at.saturating_sub((next() % 301) as u64);
+                    for r in [&mut reference, &mut busy] {
+                        r.request_and_wait(req.clone());
+                        if step % 7 == 5 {
+                            r.on_request(Request::MarkGap {
+                                at_input_byte: Some(if step % 2 == 0 { late } else { at + 173 }),
+                                dropped_input_bytes: Some(4096),
+                            });
+                        }
+                        if step % 11 == 9 {
+                            r.on_request(recenter_at(r.args.input_center, late));
+                        }
+                        if step == 29 {
+                            r.on_request(recenter_at(162e6 + 3750.0, at + 57));
+                        }
+                    }
+                    let n = 6000 + next() as usize % 8192;
+                    let bytes: Vec<_> = (0..n).map(|_| next() as u8).collect();
+                    reference.on_input(&bytes);
+                    let cut = next() as usize % n;
+                    busy.on_input(&bytes[..cut]);
+                    busy.on_input(&bytes[cut..]);
+                    if step == 2 || step == 4 {
+                        let shared = |r: &Runtime| iq_engine(r, "peer").shares_with(iq_engine(r, "live"));
+                        assert!(!shared(&reference));
+                        assert_eq!(shared(&busy), step == 2);
+                    }
+                    assert_eq!(busy.channels.len(), reference.channels.len());
+                    for (id, ch) in &reference.channels {
+                        let want = take_queue(&reference, id);
+                        assert!(!want.is_empty());
+                        assert_eq!(want, take_queue(&busy, id), "{fs} {helpers} {step} {id}");
+                        assert_eq!(ch.out_samples, busy.channels[id].out_samples);
+                    }
+                }
+                reference.shutdown();
+                busy.shutdown();
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
         // Feature: core-channelizer, Property 4: Chunk-split independence (DSP pool)
@@ -4255,6 +4517,75 @@ mod tests {
             let pe = pev.lock().unwrap()[p0..].to_vec();
             let se = sev.lock().unwrap()[s0..].to_vec();
             prop_assert_eq!(pe, se);
+        }
+    }
+
+    #[test]
+    fn short_halves_preserve_runtime_output_and_events() {
+        use crate::stages::PORTABLE_HALVES;
+
+        let mut phase = 0.0f64;
+        let mut bytes = Vec::new();
+        for n in 0..330_000 {
+            let t = std::f64::consts::TAU * n as f64 / 1_024_000.0;
+            phase += std::f64::consts::TAU * (700.0 + 1944.0 * (1200.0 * t).sin()) / 1_024_000.0;
+            let (q, i) = phase.sin_cos();
+            bytes.extend([i, q].map(|x| (127.5 + 80.0 * x).round() as u8));
+        }
+        for helpers in 0..=crate::dsp_pool::MAX_DSP_HELPERS {
+            let (a, b) = (TempDir::new(), TempDir::new());
+            let (mut old, oe) = rt_with_helpers(&a.0, 0);
+            let (mut new, ne) = rt_with_helpers(&b.0, helpers);
+            for r in [&mut old, &mut new] {
+                r.args.input_rate = 1_024_000;
+                for id in ["direct", "split", "overflow"] {
+                    let queue = if id == "overflow" { 512 } else { 1 << 20 };
+                    let Request::Open(mut req) = open(id, 162e6, queue) else { unreachable!() };
+                    req.bandwidth_hz = 12_500.0;
+                    req.transition_hz = 6_250.0;
+                    req.afc_max_hz = Some(2_000.0);
+                    r.request_and_wait(Request::Open(req));
+                }
+            }
+            // Socket paths in opened differ between the two temporary directories.
+            oe.lock().unwrap().clear();
+            ne.lock().unwrap().clear();
+            for (step, chunk) in bytes.chunks(16_383).enumerate() {
+                for r in [&mut old, &mut new] {
+                    let at = r.received_bytes() + 257;
+                    let req = match step {
+                        15 => {
+                            assert!(iq_engine(r, "split").afc_correction_hz().unwrap() > 600.0);
+                            recenter_at(162e6 + 3750.0, at)
+                        }
+                        18 => Request::RetuneIq {
+                            channel_id: "split".into(),
+                            center_hz: 162e6 + 25_000.0,
+                        },
+                        23 => Request::MarkGap {
+                            at_input_byte: Some(at),
+                            dropped_input_bytes: Some(4097),
+                        },
+                        _ => continue,
+                    };
+                    r.on_request(req);
+                }
+                PORTABLE_HALVES.set(true);
+                old.on_input(chunk);
+                PORTABLE_HALVES.set(false);
+                new.on_input(chunk);
+                for (id, ch) in &old.channels {
+                    assert_eq!(take_queue(&old, id), take_queue(&new, id));
+                    let got = &new.channels[id];
+                    assert_eq!((ch.out_samples, ch.dropped, ch.saturated),
+                        (got.out_samples, got.dropped, got.saturated));
+                    iq_engine(&old, id).assert_same_output_state(iq_engine(&new, id));
+                }
+            }
+            assert!(new.channels["overflow"].dropped > 0);
+            old.shutdown();
+            new.shutdown();
+            assert_eq!(*oe.lock().unwrap(), *ne.lock().unwrap());
         }
     }
 

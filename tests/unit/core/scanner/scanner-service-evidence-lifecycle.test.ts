@@ -5,9 +5,10 @@ import { describe, expect, it, vi } from "vitest"
 import type { LiveObservation } from "../../../../src/core/scanner/job-runner.js"
 import type { DecodeEvidence } from "../../../../src/core/scanner/types.js"
 import type { EvidenceStore } from "../../../../src/core/scanner/store/evidence-store.js"
-import type {
-	ProbePool,
-	ProbePoolDeps,
+import {
+	probeModesFor,
+	type ProbePool,
+	type ProbePoolDeps,
 } from "../../../../src/core/scanner/probes/probe-pool.js"
 import { probeRequest } from "../../../mocks/scanner/probe-fakes.js"
 import type { DiscoveryStore } from "../../../../src/core/scanner/store/discovery-store.js"
@@ -15,9 +16,11 @@ import { classifySpectral } from "../../../../src/core/scanner/classify/classifi
 import { trackOf } from "../../../mocks/scanner/identify-fakes.js"
 import { CENTRE, serviceHarness } from "../../../mocks/scanner/service-fakes.js"
 import { createRecordingInventory } from "../../../../src/core/recordings/inventory.js"
+import { DsdFmeDecoder } from "../../../../src/decoders/builtin/dsd-fme.js"
 import { createLogger } from "../../../../src/utils/logger.js"
 
 type Internals = {
+	probes: ProbePool
 	store: DiscoveryStore
 	evidence: EvidenceStore
 	live: Map<string, LiveObservation>
@@ -300,7 +303,7 @@ describe("NC2 original probe cleanup before service artifact publication", () =>
 		"%s cleanup controls the actual publication boundary",
 		async failure => {
 			const h = await harness()
-			const pool = (h.service as unknown as { probes: ProbePool }).probes
+			const pool = h.internals.probes
 			const deps = (pool as unknown as { deps: ProbePoolDeps }).deps
 			const removedDv = vi.fn(async () => {
 				if (failure === "dv") throw new TypeError("original DV cleanup unknown")
@@ -322,6 +325,7 @@ describe("NC2 original probe cleanup before service artifact publication", () =>
 					sourceId: live.sourceId,
 					epoch: h.epoch.epoch,
 					targetHz: live.lastTrack!.centreHz,
+					protocols: ["nxdn96"],
 					record: true,
 					holdMs: 60_000,
 				}),
@@ -400,6 +404,73 @@ describe("probe call recordings never reach the recordings list", () => {
 		b.writeUInt32LE(data, 40)
 		return b
 	}
+
+	it.each([
+		["auto", "none"],
+		["dmr", "none"],
+		["p25", "encrypted-dropped"],
+		["ysf", "cut"],
+	])(
+		"requests WAVs only for explicit non-DMR probes (%s)",
+		async (mode, mark) => {
+			const h = await harness()
+			try {
+				const live = h.observe()
+				const { probes, store, evidence } = h.internals
+				const link = vi.spyOn(evidence, "linkProbeRecordings")
+				const step = probeModesFor("tdma-ms", [])[0]!
+				const req = probeRequest({
+					jobId: live.jobIds[0]!,
+					trackId: live.trackId,
+					observationId: live.observationId,
+					discoveryId: live.discoveryId,
+					epoch: h.epoch.epoch,
+					targetHz: live.lastTrack!.centreHz,
+					record: true,
+					modes: [{ ...step, options: { mode } }],
+				})
+				const result = probes.request(req)
+				if (!("started" in result)) throw new TypeError("probe not admitted")
+				const id = result.started
+				await vi.waitFor(() => expect(h.decoders.created.has(id)).toBe(true))
+				const config = h.decoders.created.get(id)!.config
+				const logger = createLogger({ level: "fatal" })
+				const args = new DsdFmeDecoder(config, logger)["getDecoderArgs"]()
+				const records = mark !== "none"
+				expect(args.includes("-7")).toBe(records)
+				expect(args.includes("-P")).toBe(records)
+				live.encrypted = mode !== "ysf"
+				if (records) {
+					const at = stamp(live.startedAt)
+					const name =
+						mode === "ysf"
+							? `TEMP_${at}_1A2B.wav`
+							: `${at}_00001_P25_1A3_GROUP_TGT_9_SRC_21.wav`
+					const dir = String(config.options["perCallRecordingDir"])
+					await writeFile(join(dir, name), wav(1))
+				} else {
+					const startedAt = new Date(live.startedAt).toISOString()
+					for (const protocol of mode === "auto" ? ["dmr", "p25p1"] : ["dmr"]) {
+						const encrypted = protocol === "dmr"
+						h.decoders.emitOutput(id, {
+							type: "call_end",
+							timestamp: new Date(),
+							data: { protocol, callId: protocol, startedAt, encrypted },
+						})
+					}
+				}
+				await probes.release(id)
+				expect(link).toHaveBeenCalledTimes(records ? 1 : 0)
+				await vi.waitFor(() => {
+					const row = store.observations(live.discoveryId!, null, 100).items[0]!
+					expect(row.recordingIds).toEqual([])
+					expect(row.recording ?? "none").toBe(mark)
+				})
+			} finally {
+				await h.service.stop()
+			}
+		},
+	)
 
 	it("parks every over of a conversation, even of clear-flagged calls, and lists none", async () => {
 		const h = await harness()

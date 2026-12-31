@@ -213,13 +213,19 @@ describe("wire decode and problems (review fixes)", () => {
 		const ev: PipelineEvent = {
 			kind: "block-summary",
 			summary: summary([-1, 0.5, 2]),
+			blockStart: 0,
+			analysedFrom: 17,
 		}
 		const events = [ev]
 		encodeEventsForWire(events, [])
 		decodeEventsFromWire(events)
 		expect(events[0]).toBe(ev)
-		expect(Object.keys(ev).sort()).toEqual(["kind", "summary"])
-		expect(ev.kind === "block-summary" && ev.summary.bins).toEqual([-1, 0.5, 2])
+		expect(ev).toStrictEqual({
+			kind: "block-summary",
+			summary: summary([-1, 0.5, 2]),
+			blockStart: 0,
+			analysedFrom: 17,
+		})
 	})
 
 	it("problem messages never echo a hostile encoding or count", () => {
@@ -311,9 +317,20 @@ describe("inline host", () => {
 		host.send({ kind: "bytes", startSample: 0, bytes: packCu8(iq.re, iq.im) })
 		const summaries = events.filter(e => e.kind === "block-summary")
 		expect(summaries.length).toBeGreaterThan(0)
+		let start = 0
 		for (const ev of summaries) {
-			expect(Object.keys(ev).sort()).toEqual(["kind", "summary"])
-			if (ev.kind !== "block-summary") continue
+			// These aligned, complete blocks carry recorder bounds on the event.
+			// The bounds survive worker transport and stay out of public summaries.
+			expect(ev).toStrictEqual({
+				kind: "block-summary",
+				summary: ev.summary,
+				blockStart: start,
+				analysedFrom: start,
+			})
+			expect(ev.summary).not.toHaveProperty("analysedFrom")
+			expect(ev.summary).not.toHaveProperty("blockStart")
+			expect(roundTrip([structuredClone(ev)])).toStrictEqual([ev])
+			start = ev.summary.endSample
 			expect(Array.isArray(ev.summary.bins)).toBe(true)
 			expect(ev.summary.bins.length).toBeGreaterThan(0)
 		}

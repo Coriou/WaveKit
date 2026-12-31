@@ -335,6 +335,10 @@ export function startActivityLifecycle(
 		},
 		recordingEventId: id =>
 			current?.recordingLinks?.()?.recordingEventId(id) ?? null,
+		recordingLinkRefused: id =>
+			current?.recordingLinks?.()?.recordingLinkRefused?.(id) === true,
+		recordingMeasurements: id =>
+			current?.recordingLinks?.()?.recordingMeasurements?.(id),
 		linkedRecordings: () =>
 			current?.recordingLinks?.()?.linkedRecordings() ?? [],
 		onLinks: listener => {

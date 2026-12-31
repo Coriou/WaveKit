@@ -73,6 +73,7 @@ import {
 	type ReceiverIdentity,
 } from "./receiver-identity.js"
 
+const FILE_VERSION = 1
 export const RECEIVER_NAMESPACES_FILE_NAME = "receiver-namespaces.json"
 /** One core runs far fewer sources; past this the oldest records are not persisted. */
 export const RECEIVER_NAMESPACES_MAX_SOURCES = 16
@@ -100,7 +101,7 @@ export const HELD_EXPORTS_MAX = 4
 const KeyText = z.string().max(RECEIVER_KEY_MAX_LENGTH)
 const FileSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(FILE_VERSION),
 		sources: z
 			.array(
 				z
@@ -187,6 +188,7 @@ export interface ReceiverBinding {
 }
 
 export interface ReceiverLearnedStateOptions {
+	readOnly?: boolean
 	stateDir: string
 	logger: Logger
 	/** Sources whose learned state is namespaced (the tracker follows them). */
@@ -390,8 +392,11 @@ export class ReceiverLearnedState {
 				if (!this.options.tracked(sourceId))
 					return legacy.writeOccupancy(sourceId, s)
 				const key = this.writableKey(sourceId, generation)
-				if (key === null) return
+				if (key === null) return false as const
 				return store.writeOccupancyIn(sourceId, key, s)
+			},
+			retryPending: sourceId => {
+				if (this.options.tracked(sourceId)) this.writableKey(sourceId)
 			},
 			loadOccupancy: async sourceId => {
 				if (!this.options.tracked(sourceId))
@@ -1064,6 +1069,7 @@ export class ReceiverLearnedState {
 
 	/** True when the record file was written. */
 	private saveRecords(): Promise<boolean> {
+		if (this.options.readOnly) return Promise.resolve(false)
 		const sources = [...this.records]
 			.filter(([id]) => id.length <= SOURCE_ID_MAX_LENGTH)
 			.slice(-RECEIVER_NAMESPACES_MAX_SOURCES)
@@ -1080,7 +1086,7 @@ export class ReceiverLearnedState {
 						}
 					: {}),
 			}))
-		const text = JSON.stringify({ version: 1, sources }, null, "\t")
+		const text = JSON.stringify({ version: FILE_VERSION, sources }, null, "\t")
 		const run = this.fileChain.then(() =>
 			this.fs.atomicWrite(this.file, text).then(
 				() => true,

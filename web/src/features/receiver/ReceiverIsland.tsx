@@ -372,7 +372,8 @@ function TuningUnprovenNote() {
 }
 
 function ReceiverHead({ open, trigger }: Parameters<IslandSlot["head"]>[0]) {
-	const { tuner, sourceId, source, feed, paused } = useReceiver()
+	const { data, tuner, sourceId, source, feed, paused } = useReceiver()
+	const listed = useStore(data.sources, s => s.loaded)
 	const connected = (source?.connected ?? false) && !paused
 	const state = feedLabel(feed)
 	return (
@@ -388,7 +389,7 @@ function ReceiverHead({ open, trigger }: Parameters<IslandSlot["head"]>[0]) {
 			/>
 			<b>{sourceTitle(source, tuner)}</b>
 			<span className="wk-shell-sub" data-paused={paused || undefined}>
-				{state ?? receiverSummary(tuner, source)}
+				{state ?? receiverSummary(tuner, source, listed)}
 			</span>
 			<LinkLossMarker sourceId={sourceId} />
 			<span className="wk-sr">

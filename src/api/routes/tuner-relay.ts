@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyPluginAsync } from "fastify"
 import type { TunerRelay } from "../../core/tuner-relay.js"
 import type { TunerRelayStatus } from "@wavekit/api-types"
 
-const tunerRelayStatusSchema = {
+export const tunerRelayStatusSchema = {
 	type: "object",
 	properties: {
 		enabled: { type: "boolean" },

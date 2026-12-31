@@ -418,6 +418,85 @@ it.each(Object.entries(AMBIENT_CHANNEL_WIDTH_HZ))(
 	},
 )
 
+it.each(["ais", "ism"] as const)(
+	"%s pairs and places only on the current receiver epoch during a retune",
+	protocol => {
+		const h = serviceHarness()
+		const track = {
+			sourceId: "rtl",
+			observationId: "current",
+			discoveryId: "current",
+			startedAt: 99_500,
+			epoch: 2,
+			lastTrack: { centreHz: HZ, obwHz: 2_000 },
+			jobIds: [],
+		}
+		const applyEvidence = vi.fn(() => false)
+		const internal = h.service as unknown as {
+			now: () => number
+			ambientObservations: AmbientObservationIndex<
+				typeof track & { endedAt?: number }
+			>
+			ambientConfirmScope(ctx: unknown): string | null
+			onAmbientEvidence(e: AmbientEvidenceEvent): void
+			applyEvidence: typeof applyEvidence
+		}
+		internal.now = () => 100_000
+		internal.applyEvidence = applyEvidence
+		try {
+			const ctx = {
+				sourceId: "rtl",
+				hz: HZ,
+				at: 100_000,
+				epoch: 2,
+				protocol,
+				...(protocol === "ism"
+					? { passband: { centreHz: HZ, halfHz: 50_000 } }
+					: {}),
+			}
+			const receive = () =>
+				internal.onAmbientEvidence({
+					...ctx,
+					decoderId: "synthetic",
+					ev: {
+						epoch: ctx.epoch,
+						at: ctx.at,
+						protocol,
+						origin: "ambient",
+						crcClean: true,
+						metadata: {},
+					},
+				})
+			const index = internal.ambientObservations
+			index.upsert({
+				...track,
+				observationId: "other",
+				discoveryId: "other",
+				sourceId: "other",
+			})
+			index.upsert({
+				...track,
+				observationId: "prior",
+				discoveryId: "prior",
+				epoch: 1,
+				endedAt: 99_800,
+			})
+			expect(internal.ambientConfirmScope(ctx)).toBeNull()
+			receive()
+			expect(internal.applyEvidence).not.toHaveBeenCalled()
+			index.upsert(track)
+			expect(internal.ambientConfirmScope(ctx)).toBe("d:current")
+			receive()
+			expect(internal.applyEvidence).toHaveBeenCalledExactlyOnceWith(
+				track,
+				expect.anything(),
+			)
+		} finally {
+			rmSync(h.dir, { recursive: true, force: true })
+		}
+	},
+)
+
 it("logs ambiguous placement once per decode, with silent shared-scope lookups", () => {
 	const h = serviceHarness()
 	const debug = vi.fn()
@@ -552,8 +631,12 @@ it("updates the frequency index on centre movement and expiry", () => {
 })
 
 for (const sample of fixtures) {
-	for (const edge of [false, true])
-		it(`${sample.decoder}/${sample.protocol} promotes a carrier discovery with protocol and decoded proof, edge=${edge}`, async () => {
+	for (const [edge, pinned] of [
+		[false, true],
+		[true, true],
+		[false, false],
+	] as const)
+		it(`${sample.decoder}/${sample.protocol} promotes a carrier discovery with protocol and decoded proof, edge=${edge}, pinned=${pinned}`, async () => {
 			const clock = { at: 100_000 }
 			const trust = {
 				value: "commanded" as "commanded" | "unverified" | undefined,
@@ -568,7 +651,7 @@ for (const sample of fixtures) {
 						id: "synthetic",
 						type: sample.decoder,
 						enabled: true,
-						sourceId: "rtl",
+						...(pinned ? { sourceId: "rtl" } : {}),
 						frequencies: [sample.hz],
 						options: sample.protocol === "nxdn48" ? { mode: "nxdn48" } : {},
 					} as DecoderConfig,
@@ -594,6 +677,7 @@ for (const sample of fixtures) {
 			})
 			const internal = h.service as unknown as {
 				now: () => number
+				deps: { routing: { getDefaultSourceId(): string } }
 				store: DiscoveryStore
 				knownProtocols: {
 					recordMiss(id: string, protocol: ScannerProtocol): void
@@ -604,6 +688,8 @@ for (const sample of fixtures) {
 					event: { kind: "track-open" | "track-update"; track: TrackSnapshot },
 				): void
 			}
+			// A planner placement can be on a different receiver from the routing default.
+			internal.deps.routing.getDefaultSourceId = () => "other"
 			internal.now = () => clock.at
 			await h.service.start()
 			try {

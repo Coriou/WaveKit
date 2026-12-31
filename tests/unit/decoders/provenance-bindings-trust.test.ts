@@ -5,7 +5,10 @@
  */
 
 import { AisCatcherDecoder } from "../../../src/decoders/builtin/ais-catcher.js"
-import type { DecoderConfig } from "../../../src/decoders/types.js"
+import type {
+	DecoderConfig,
+	DecoderStatus,
+} from "../../../src/decoders/types.js"
 import { createActivityIngress } from "../../../src/core/activity/ingress.js"
 import type {
 	ActivityProvenanceLookup,
@@ -32,6 +35,8 @@ class ArgsRtl433Decoder extends Rtl433Decoder {
 }
 
 interface FakeDecoder {
+	placements?: DecoderStatus["placements"]
+	type?: string
 	sourceId?: string
 	targets?: number[]
 	external?: boolean
@@ -57,6 +62,8 @@ class FakeDecoders extends EventEmitter implements ProvenanceDecoderSource {
 		const decoder = this.items.get(id)
 		if (!decoder) return undefined
 		return {
+			...(decoder.placements && { placements: decoder.placements }),
+			...(decoder.type === undefined ? {} : { type: decoder.type }),
 			...(decoder.sourceId === undefined ? {} : { sourceId: decoder.sourceId }),
 			...(decoder.targets === undefined
 				? {}
@@ -458,6 +465,44 @@ describe("verified tuning trust (WG5 req 6)", () => {
 		// An unusable snapshot (direct sampling) gives no rate.
 		tuner.set(MAIN, { ...tuned(131_000_000), directSampling: "q" } as never)
 		expect(index.lookup("a")?.inputSampleRateHz).toBeUndefined()
+	})
+
+	it("refreshes raw pager targets without treating a retune as a new start", () => {
+		const { decoders, tuner, index } = setup(tuned(150_000_000))
+		decoders.getDecoder = () => ({
+			caps: { input: "iq" },
+			config: { options: { offsetHz: 25_000 } },
+		})
+		const pager: FakeDecoder = {
+			type: "multimon-ng",
+			targets: [150_025_000],
+			placements: [
+				{
+					sourceId: MAIN,
+					reach: "raw",
+					primary: true,
+					origin: "configured",
+					running: true,
+					costCores: 0.05,
+				},
+			],
+		}
+		decoders.add("unplaced", { type: "multimon-ng", targets: [150_025_000] })
+		decoders.add("pager", pager)
+		const raw = { sourceId: MAIN, channelHz: null }
+		const before = index.lookup("pager")
+		for (const centre of [150_050_000, 150_100_000]) {
+			pager.targets = [centre + 25_000]
+			tuner.set(MAIN, tuned(centre))
+			expect(index.lookup("pager", raw)).toMatchObject({
+				targetFrequenciesHz: [centre + 25_000],
+				tuningTrust: "unverified",
+			})
+			expect(index.lookup("pager")?.targetFrequenciesHz).toEqual(pager.targets)
+		}
+		expect(before?.targetFrequenciesHz).toEqual([150_025_000])
+		expect(index.lookup("unplaced")?.targetFrequenciesHz).toEqual([150_025_000])
+		index.dispose()
 	})
 
 	it("drops to unverified after a retune until the decoder starts again (req 6.3)", () => {

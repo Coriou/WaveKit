@@ -61,7 +61,7 @@ const REPLY_SEEN = REPLY_FROM + 350
 /** The reply's own voice, judged 1 s late in a 500 ms window. */
 const REPLY_VOICED = REPLY_FROM + 1_500
 const REPLY_END = 30_000
-/** L on 3 hops of 1150 ms (docs/SCANNER.md, Fair holds): 28 000 − 4600 − 5000. */
+/** L on 3 hops of 1150 ms (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 4600 − 5000. */
 const L3 = 18_400
 
 /**

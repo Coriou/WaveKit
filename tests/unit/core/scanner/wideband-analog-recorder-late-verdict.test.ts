@@ -33,6 +33,7 @@ import {
 	LOW_OFFSET,
 	harness,
 	input,
+	shortRoll,
 	snapshot,
 } from "./wideband-recorder-harness.js"
 import { FskSource } from "./wideband-nfm-fixtures.js"
@@ -759,7 +760,7 @@ describe("late verdict within the grace", () => {
 /**
  * Two transmissions on one channel: `a` for `aSeconds`, closed at its end, `gap` s of quiet,
  * `beforeB` (a decode landing, the prior changing), then `b` for `bSeconds` (joining `a`'s session
- * within its 2 s hang), closed 600 ms late, then 3.5 s of quiet.
+ * only inside its 2 s hang), closed 600 ms late, then 3.5 s of quiet.
  */
 async function twoOvers(
 	h: Harness,
@@ -810,6 +811,9 @@ describe("joined transmissions and late verdicts", () => {
 		const kept = h.ops.filter(o => o.outcome === "finalized")
 		// The reply's whole 4 s is in a kept file.
 		expect(kept.length).toBeGreaterThanOrEqual(1)
+		expect(kept[0]).toMatchObject({ content: "unknown", possibleSpeech: true })
+		// The vetoed owner is audible in the WAV. Only the reply dates the signal.
+		expect(kept[0]?.signal?.durationMs).toBe(4000)
 		expect(Math.max(...kept.map(o => o.frames)) / 8000).toBeGreaterThanOrEqual(
 			4,
 		)
@@ -834,7 +838,9 @@ describe("joined transmissions and late verdicts", () => {
 		const { box, voicePrior } = priorBox(null)
 		const h = low(voicePrior)
 		await h.feed(1, false)
-		await twoOvers(h, "p0", 4, 2.1, "p1", 4, () => {
+		await twoOvers(h, "p0", 4, 1.9, "p1", 4, () => {
+			// Roll at 6.9 s (0.7 + 6.2), so the joined reply still has its own file.
+			shortRoll(h, 6.2)
 			box.value = pocsagDecoded
 		})
 		await h.fire()
@@ -847,7 +853,27 @@ describe("joined transmissions and late verdicts", () => {
 		expect(codes(h).filter(c => c === "started")).toHaveLength(1)
 	}, 120_000)
 
-	it("FROZEN: speech over a CTCSS tone keying up in the hang of a pager-decoded channel's session is kept", async () => {
+	it("after the hang a pager burst starts its own shadow and never opens a writer", async () => {
+		const { box, voicePrior } = priorBox(null)
+		const h = low(voicePrior)
+		await h.feed(1, false)
+		await twoOvers(h, "p0", 4, 2.1, "p1", 4, () => {
+			box.value = pocsagDecoded
+		})
+		await h.fire()
+		await h.rec.idle()
+		expect(h.ops.map(o => [o.input.observationId, o.outcome])).toEqual([
+			["p0", "finalized"],
+		])
+		const second = h.rec
+			.diagnostics()
+			.recent.filter(d => d.observationId === "p1")
+		expect(second.map(d => d.code)).toContain("shadow")
+		expect(second.map(d => d.code)).toContain("discarded:known-non-voice")
+		expect(codes(h).filter(c => c === "started")).toHaveLength(1)
+	}, 120_000)
+
+	it("FROZEN: speech over a CTCSS tone keying up just after a pager-decoded channel's hang is kept", async () => {
 		const { box, voicePrior } = priorBox(null)
 		const h = low(voicePrior, 88.5, { syllables: true })
 		await h.feed(1, false)
@@ -859,7 +885,7 @@ describe("joined transmissions and late verdicts", () => {
 		expect(h.ops.map(o => o.outcome)).toEqual(["finalized", "finalized"])
 	}, 120_000)
 
-	it("a joined transmission's files are judged on the prior when it keyed up: a lapsed co-channel pager decode (past OWNER_DEDICATED_PRIOR_TTL_MS) only holds them, then keeps them", async () => {
+	it("a new transmission's files are judged on the prior when it keyed up: a lapsed co-channel pager decode (past OWNER_DEDICATED_PRIOR_TTL_MS) only holds them, then keeps them", async () => {
 		const lapsed = prior({
 			labels: [
 				label(
@@ -1102,7 +1128,7 @@ describe("the content check: a file on a digital-looking channel whose audio is 
 })
 
 describe("a capcode twin admitted before its discovery is known", () => {
-	// Feature: recording-verdict, the per-channel pager prior (docs/SCANNER.md, "Known digital or paging channels").
+	// Feature: recording-verdict, the per-channel pager prior (docs/engineering/scanner-rules.md#known-digital-or-paging-channels).
 	/** The prior only a known discovery reads: a pager channel (the channel memo). */
 	const channelPager = (id: string): VoicePrior | null =>
 		id === "d_1" ? pocsagDecoded : null
@@ -1134,7 +1160,7 @@ describe("a capcode twin admitted before its discovery is known", () => {
 })
 
 describe("a no-voice channel: 52 analog trials, none heard, no analog proof", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	const noVoice = (heardN = 0, analogVoice = false): VoicePrior => ({
 		...prior({ class: "analog-fm", analogVoice }),
 		analogTrials: () => ({ attempts: 52, decoded: heardN }),

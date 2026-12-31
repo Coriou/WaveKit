@@ -164,7 +164,7 @@ describe("a stored call row's recording on the Activity detail and Transmission 
 			expect(tx.statusCode).toBe(200)
 			const dto = tx.json<TransmissionDto>()
 			const raw = dto.raw.activity as ActivityRecord | null
-			expect(raw?.eventId).toBe(row.eventId)
+			expect(raw).toMatchObject({ eventId: row.eventId })
 			const detailData = (
 				detail.json<ActivityRecord>().payload as { decodedData: object }
 			).decodedData
@@ -185,6 +185,34 @@ describe("a stored call row's recording on the Activity detail and Transmission 
 			expect(detailData).toEqual(rawData)
 		},
 	)
+
+	it("a stale summary cannot authorize a DMR raw record with a YSF name", async () => {
+		const row = callRow("clear", 4)
+		if (row.record.kind !== "decoder-reception") throw new TypeError("fixture")
+		row.record = {
+			...row.record,
+			payload: {
+				...row.record.payload,
+				decodedData: {
+					protocol: "dmr",
+					encryptionKnown: true,
+					encrypted: false,
+					wavFile: row.name,
+				},
+			},
+		}
+		ROWS.push(row)
+		try {
+			const a = await server()
+			const tx = await a.inject(`/api/transmissions/${row.txId}`)
+			expect(tx.statusCode).toBe(200)
+			const raw = tx.json<TransmissionDto>().raw.activity
+			expect(raw).toMatchObject({ eventId: row.eventId })
+			expect(JSON.stringify(raw)).not.toContain(row.name)
+		} finally {
+			ROWS.pop()
+		}
+	})
 
 	it("other record kinds and non-call rows pass the detail unchanged", () => {
 		const base = ROWS[1]!.record

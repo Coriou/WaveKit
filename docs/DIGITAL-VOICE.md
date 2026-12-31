@@ -9,7 +9,7 @@ works ([ROADMAP §5b](ROADMAP.md#5b-digital-voice-audio)).
 | DMR (MS/direct and BS/repeater)     | `auto`, `dmr`                      | Target protocol. Call metadata verified over the air on 2026-10-09; voice audio over the air still to verify |
 | YSF                                 | `auto`, `ysf`                      | Voice datagrams verified on the SDRangel fixture (format spike below)                                        |
 | P25 phase 1, D-STAR, NXDN, ProVoice | `p25`, `dstar`, `nxdn`, `provoice` | Unverified until fixture or over-the-air proof                                                               |
-| dPMR                                | (not mapped; dsd-fme `-fm`)        | Not supported                                                                                                |
+| dPMR                                | `dpmr` (dsd-fme `-fm`)              | Call metadata only. The decoder cannot confirm clear voice for playback or recording.                         |
 
 Encrypted calls are never decrypted: WaveKit passes no key options (`-1`, `-2`,
 `-H`, `-S`, and so on). They give silence plus `encrypted: true`.
@@ -27,6 +27,8 @@ curl -s http://localhost:8082/stream | ffplay -f s16le -ar 8000 -ch_layout mono 
 # Lowest latency (verified 2026-10-09: near-instant vs ~5 s with ffplay)
 curl -sN http://localhost:8082/stream | play -q --buffer 512 -t raw -r 8000 -e signed -b 16 -c 1 -
 ```
+
+The [API Host and Origin checks](API.md#cors) also apply to these streams. Players such as ffplay can omit the Origin header in legacy mode.
 
 | Endpoint (port `digitalVoice.httpPort`, default 8082) | Serves                                              |
 | ----------------------------------------------------- | --------------------------------------------------- |
@@ -58,10 +60,10 @@ digitalVoice:
   voiceSlot: "both" # 1 | 2 | "both" -> dsd-fme -V 1|2|3
   jitterBufferMs: 400 # voice buffered (or waited for) before a burst plays
   maxBufferMs: 1000 # bound per stream; the oldest voice is dropped beyond it
-  recordCalls: # call recordings, see "Call recordings" below
+  recordCalls: # see "Call recordings" below
     enabled: true
     # dir: /data/dv-calls # default <stateDir>/recordings/dv-calls
-    minVoiceMs: 1000
+    minVoiceMs: 200
     maxCallMs: 300000
     retentionBytes: 2147483648 # 2 GiB
     retentionDays: 7
@@ -78,19 +80,26 @@ Per-decoder dsd-fme options:
 | `output` unset                                                          | Stream to the digital voice stream (dsd-fme `-o udp:127.0.0.1:<ephemeral port>`)                                                                                        |
 | `output: "null"`                                                        | Call metadata only (opt out)                                                                                                                                            |
 | `output: "udp"` + `udpHost` + `udpPort`                                 | Send voice to your own listener (not the stream)                                                                                                                        |
-| `output: "wav"` + `wavDir`                                              | Per-call WAV files, no live audio (now `-7 <dir> -P`; it used to pass the single-file `-w`)                                                                             |
+| `output: "wav"` + `wavDir`                                              | Native WAV files in explicit non-DMR modes only, no live audio                                                                             |
 | `voiceSlot`                                                             | Overrides `digitalVoice.voiceSlot` for this decoder                                                                                                                     |
-| `enablePerCallRecording`, `perCallRecordingDir`                         | Per-call WAVs alongside the stream (`-7 <dir> -P`), default off                                                                                                         |
+| `enablePerCallRecording`, `perCallRecordingDir`                         | Native WAVs alongside the stream in explicit non-DMR modes only, default off                                                                                                         |
 | `perCallRecordingMaxTotalMb` (512), `perCallRecordingMaxAgeHours` (168) | Retention: expired files are deleted, then the oldest until the total fits; files written in the last 10 s are kept. Runs at start and 2 s after each call              |
 | `receiveFilter` (true)                                                  | Filter the discriminator output before dsd-fme, per mode ([DECODER-GUIDE](DECODER-GUIDE.md#dsd-fme-receive-filter)); `false` feeds it unfiltered                        |
 | `carrierCorrection` (true)                                              | Correct a carrier frequency error of up to 2 kHz in the channelizer while a carrier is present ([DECODER-GUIDE](DECODER-GUIDE.md#dsd-fme-carrier-frequency-correction)) |
-| `extraArgs`                                                             | Passed through, except `-f*` (mode), `-o` (output) and `-y` (float audio), which are dropped with a warning: they would desync the stream format                        |
+| `extraArgs`                                                             | WaveKit reserves `-f`, `-o`, `-y`, `-7` and `-P`, including in short option groups. Values such as `-g7` and `-GParis.csv` pass through.                                |
 
-Relative recording directories are resolved to absolute paths. Retention only
-deletes files dsd-fme named (`dsd_file.c` in the pinned build):
-`<YYYYMMDD>_<HHMMSS>_<5 digits>_<sysid>_<GROUP|PRIVATE>_TGT_<tgt>_SRC_<src>.wav`
-and the in-progress `TEMP_<YYYYMMDD>_<HHMMSS>_<4 hex>.wav` that a crash leaves
-behind. Other WAV files in the directory are never touched.
+**Upgrading with `auto` or `dmr`** stops new native per-call WAVs.
+In either mode, `enablePerCallRecording` writes no files and `output: wav`
+gives metadata only. This also applies to [scanner probes](engineering/scanner-rules.md#digital-voice-recordings).
+Leave output unset to record clear calls from the [voice stream](#call-recordings).
+Back up wanted audio before starting the new version. Native retention still
+runs on configured folders, even when the decoder writes no new WAVs.
+
+Relative recording directories are resolved to absolute paths. Native retention matches
+`<YYYYMMDD>_<HHMMSS>_<5 digits>_<fields>_TGT_<tgt>_SRC_<src>.wav`
+(including padded names without a call type) and the in-progress
+`TEMP_<YYYYMMDD>_<HHMMSS>_<4 hex>.wav` that a crash leaves behind.
+Other WAV files in the directory are never touched.
 
 Only decoders configured at startup are routed (the API cannot create decoders).
 `digitalVoice.enabled: false` keeps dsd-fme on `-o null`, and `POST
@@ -98,96 +107,106 @@ Only decoders configured at startup are routed (the API cannot create decoders).
 
 ## Call recordings
 
-WaveKit keeps one WAV file per clear digital voice call, from every dsd-fme
-decoder the digital voice stream follows (configured decoders and scanner
-probes). It records whether or not anyone is listening.
+WaveKit records clear digital calls by default, even with no listener. Leave
+the decoder output unset to use it in `auto` or a single protocol mode.
+Each activity placement has a separate audio socket and stream. Its calls
+use the parent decoder in Activity. An in-place retune keeps the decoder
+running. The recorder discards the unfinished call and counts it under
+`lost.noEnd` before recording calls on the new frequency.
+Open **Recordings** or play the recording from the call end in **Activity**.
+Stopping the HTTP stream leaves recording on. The
+[status route](API.md#get-apidigital-voicestatus) reports saved and lost
+calls. Set `digitalVoice.recordCalls.enabled: false` to turn off app recordings.
+A decoder with a custom UDP destination sends no samples to the app.
+Turn off **Record calls** to keep a scanner job's probes live without saving
+their calls. Identify probes also respect their recording setting. Skipped
+calls appear under `recordings.lost.off` without a warning.
 
-- **Only clear audio.** A call is recorded only while the voice service knows
-  it is clear. Audio of an encrypted call, or of a call whose encryption is not
-  known yet, is never written. A call that turns encrypted partway through
-  loses its whole file, and so does a call that ends before it is known to be
-  clear. Audio that arrives too late to be checked against the call's events
-  may still slip through (a known limit).
-- **Clear means proven clear, per call.** A P25 phase 1 call is clear only
-  once its own LDU2 printed `ALG ID: 0x80 KEY ID: 0x0000`, an NXDN call once
-  its own checked VCALL came with no cipher print. P25 phase 2, dPMR and
-  ProVoice print nothing that proves a call clear, so their calls are never
-  recorded, linked or played live: they stay silent. A P25 phase 1 or NXDN call
-  plays and records only from its own clear print, about 0.3 to 0.5 s into the
-  call, and stays silent and unrecorded if that print never decodes. D-STAR and
-  YSF have no privacy field and are recorded as clear. The per-protocol table is
-  in [DECODER-GUIDE.md](DECODER-GUIDE.md) (call lifecycle).
-- **Calls always publish.** Encryption or missing evidence never hides a call:
-  every P25, NXDN, dPMR and ProVoice call still publishes its `call_start` and
-  `call_end` (talkgroup, source, times) and its Activity row. Only its audio,
-  its recording and its `encrypted` / `encryptionKnown` fields follow the
-  evidence. In scanner evidence such a call reads as encrypted.
-- **dsd-fme's own files of these protocols are not served.** A dsd-fme per-call
-  file (`enablePerCallRecording`, or a scanner probe's `dv` folder) of P25,
-  NXDN, dPMR, ProVoice (`EDACS_`) or M17 is never listed in Recordings, served or
-  linked, whatever the call was: its name does not carry the call's clear
-  print. Those calls' recordings are to come from this recorder, which keeps
-  only known clear audio (not served yet: see "In Recordings and Activity"). D-STAR and YSF dsd-fme files are unchanged.
-- **Old links re-checked.** An Activity row shows a recording only while its
-  own `call_end` admits it (known clear, not encrypted), checked again on every
-  read: a link stored earlier for a call that was not known clear has no play
-  control. A P25 phase 1 or NXDN `call_end` proves its clear print with
-  `clearEvidence: true` next to `encryptionKnown: true`; a row with
-  `encryptionKnown: true` alone (written by an older build) is not proof and
-  shows no play control. P25 phase 2, dPMR, ProVoice, EDACS and M17 rows never
-  do.
-- **No DMR yet.** DMR per-call recordings are not listed, served, linked or
-  recorded yet. The recorder writes no DMR call (nor one whose protocol is not
-  known). A dsd-fme per-call file whose name says DMR (its system field starts
-  `DMR_`), or no known protocol, is not listed in Recordings, cannot be
-  downloaded and is never linked to its Activity row; a dsd-fme decoder in
-  `mode: dmr` is not asked for per-call files at all. An Activity row linked to
-  one earlier shows no play control, and its link is removed by the next
-  link sweeps (about 2 min), even while another recordings folder is missing.
-  That removal is permanent: once DMR recordings are listed again, rows
-  unlinked this way (DMR files, and files whose name says no known protocol)
-  do not get their link back. Files dsd-fme already wrote stay on disk under
-  the usual retention.
-- **About 2 s behind the air.** Each sample is held for 2 s before it is
-  written, so a late encryption notice can still withhold it. The call's end
-  also reaches the recorder up to 10 s after the decoder reported it.
-- **At least 1 s of voice.** A call with less than `minVoiceMs` (1 000 ms) of
-  voice, silence excluded, leaves no file. A call that runs past `maxCallMs`
-  (300 000 ms, 4.8 MB) is cut there.
-- **Where the files live.** One flat folder, `digitalVoice.recordCalls.dir`,
-  by default `<stateDir>/recordings/dv-calls`. A file is named like a dsd-fme
-  call file, with the decoder id in place of the system id:
-  `<YYYYMMDD>_<HHMMSS>_<5 digits>_<decoder>_GROUP_TGT_<talkgroup>_SRC_<radio>.wav`
-  (8 kHz, 16-bit mono). A D-STAR call puts UR in `TGT` and MY in `SRC` when its
-  header was checked, else `TGT_0_SRC_0`. Unfinished
-  `TEMP_dv_<YYYYMMDD>_<HHMMSS>_<4 hex>.wav` files left by a crash are removed
-  at start. The folder must be a real directory, not a symlink, or recording
-  stays off.
-- **Retention.** Files older than `retentionDays` (7) are deleted, then the
-  oldest until the folder fits `retentionBytes` (2 GiB, about 37 hours of
-  voice). Kept recordings are never deleted. No call starts while the disk has
-  less than 512 MiB free.
-- **In Recordings and Activity.** Not yet: no decoder feeds the recorder its
-  calls in this build, so the Recordings list shows no `dv-call` file, none can
-  be downloaded, no Activity row links to one, and a link stored earlier loses
-  its play control and is removed by the next link sweeps. Files in the folder
-  stay on disk under the retention above. Once a decoder feeds it, the list
-  shows the files with kind `dv-call` (search "calls" or "recorder"), under
-  the call's decoder.
-  Once a file is in place, the call's Activity row (its `call_end`) links to
-  it, so its play button appears. That happens after the row was first shown:
-  a page that is already open shows the button on its next refresh. Deleting
-  the recording removes the link within about three minutes (the link sweep
-  waits until the catalogue has missed the file twice, 90 s apart).
+- WaveKit writes one 8 kHz mono PCM file per decoded call and slot. It waits for
+  both the voice end and the decoder's final clear verdict before writing
+  any samples. DMR requires a checked link control for that call, settled
+  by a clean sync. P25 phase 1 and NXDN require their own positive clear
+  print. D-STAR and YSF have no privacy field and require an explicit
+  unencrypted verdict. Other protocols stay unrecorded.
+- Recordings and Activity show the channel when WaveKit parsed the first
+  line of the call. A later tune cannot change it. If the decoder held that
+  first line across a retune, the new channel can appear for earlier audio.
+  A move that interrupts capture can still prevent the call from being saved.
+  The start time is the decoder's
+  first call event, which can precede the first saved packet. Playback length
+  counts the samples actually saved.
+  Older recordings use their exact Activity link when available. Missing
+  frequencies stay blank. WaveKit never infers a channel from the filename,
+  a nearby call or the receiver's current tuning.
+- Encrypted calls, missing final verdicts and restarts leave no file. Audio before
+  the call announcement and copies on both stereo channels with two
+  possible owners are skipped. The socket identifies the decoder. UDP
+  carries no call id or timestamp, so WaveKit cannot detect every delayed
+  packet. It rejects a call if the last audio arrives more than 2 seconds
+  after the reported end, the first packet predates the reported start by
+  more than 2 seconds, or the two end events are over 2 seconds apart
+  after excluding time the decoder spent checking the trailer.
+  Within that limit, it still removes every packet received after the
+  reported end. For explicit DMR ends it excludes the final 360 ms
+  because a terminator can arrive one superframe late. It never gives
+  the uncertain tail to the next caller.
+- When a DMR, P25 phase 1 or NXDN call ends with a release message,
+  WaveKit checks the lines that follow it before saving or linking the
+  recording. A protection indication or a decoder interruption during
+  this check prevents replay. The check leaves the live stream and the
+  original end time unchanged.
+- The default minimum is 200 ms of nonzero samples (`minVoiceMs`).
+  The default cap is 5 minutes (`maxCallMs`). WaveKit holds up to 64 MiB
+  across calls. A file cut by either limit has `_C.` in its name instead
+  of `_V.` and still requires final clearance. If no space is available
+  for a block, a call without enough samples cannot be saved.
+- Files live in `<stateDir>/recordings/dv-calls` unless you set `dir`.
+  The directory must be separate from every decoder's native WAV folder.
+  WaveKit rejects identical or nested paths at startup.
+  Retention defaults to 2 GiB and 7 days. WaveKit checks age hourly, even
+  with no calls. Kept recordings count toward the
+  limit and stay protected. New calls require 512 MiB of free disk space.
+  WaveKit checks again before writing if the last reading is a minute old.
+  Playback requires a matching clear Activity row or a Keep made while
+  that link was valid. A replacement WAV with different audio fails the
+  file check.
+- Native D-STAR and YSF playback requires a clear Activity link or a
+  Keep with a saved clearance proof. A version 1 Keep alone still protects
+  the file from pruning but cannot authorize playback.
+  WaveKit no longer attaches new native files by their names and times.
+  With `output: wav` in those two modes, a private socket supplies the app
+  recorder without adding a live stream. Native WAVs remain separate.
+  Older app files without a call binding stay hidden.
 
-| Key (`digitalVoice.recordCalls.*`) | Default                          | Effect                                  |
-| ---------------------------------- | -------------------------------- | --------------------------------------- |
-| `enabled`                          | `true`                           | Record clear calls                      |
-| `dir`                              | `<stateDir>/recordings/dv-calls` | The recordings folder                   |
-| `minVoiceMs`                       | `1000`                           | Shortest call kept (voice, not silence) |
-| `maxCallMs`                        | `300000`                         | A longer call's file is cut there       |
-| `retentionBytes`                   | `2147483648` (2 GiB)             | Folder size kept                        |
-| `retentionDays`                    | `7`                              | Age kept                                |
+Before upgrading, stop the core and copy the full state and all recording
+directories, even if the state format is unchanged. An older core can
+remove Activity links for new calls during its regular catalogue sweeps.
+Without a Keep, those calls can stay unplayable even after upgrading again.
+For rollback, use the pre-upgrade copy and preserve the newer state separately.
+
+### Known recording limits
+
+- If the decoder misses a DMR terminator, the end time it infers can
+  include the next caller on the same slot. In one synthetic trace this
+  amounts to 60 ms. WaveKit keeps the last 360 ms on timeout because
+  cutting every timeout would also remove speech from ordinary calls.
+  YSF can include the start of the next caller when both the previous
+  terminator and the new header are missing.
+- If another service occupies the digital voice HTTP port, a new scanner
+  probe can fail before decoding begins. Its calls never reach the counters.
+  Existing voice sockets can keep recording with the HTTP stream stopped.
+- Auto listening can play the primary frequency while a secondary one is
+  selected because coverage is shared under the parent decoder.
+- A 128-character decoder ID can produce a call ID longer than the 128-character
+  limit. The recorder drops that call before counting it. Use a shorter ID.
+- Keep WAV directories separate even when recording is disabled. Startup
+  checks configured `wavDir` paths even if the decoder will not use them.
+- Leave Activity enabled for replay. With Activity off, files can count as
+  saved without a playable link.
+- Legacy native links cannot distinguish two files with the same name in
+  different folders or detect a file replaced in place. If you run an older
+  version, restore your pre-downgrade state backup when upgrading again to
+  recover Activity links to surviving WAVs.
 
 ## How it works
 
@@ -201,7 +220,7 @@ dsd-fme stderr --> call_start / call_end + "voice-call" event --> call state
 - **Pacing**: a 20 ms timer emits exactly `8000 * elapsed` samples, tracked
   against its start time so it never drifts. After an event-loop stall of more
   than 1 s it resynchronises instead of bursting. The timer runs only while the
-  stream has a client; with no client, datagrams are counted and discarded.
+  stream has a client; with no client, the recorder still receives datagrams.
 - **Jitter buffer**: after silence, a burst plays once `jitterBufferMs` of voice
   is queued or the first datagram has waited that long. Beyond `maxBufferMs` the
   oldest voice is dropped (`droppedSamples`). `underruns` counts the times the

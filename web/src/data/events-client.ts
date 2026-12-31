@@ -123,6 +123,7 @@ export interface EventMap {
 	"mesh:lost": unknown
 	/** The recordings catalogue changed (counts only, never an id): RecordingsStore refetches its head. */
 	"recordings:changed": RecordingsChangedEventData
+	"activity:renamed": readonly string[]
 	"activity:subscribed": { id: string }
 	"activity:unsubscribed": { id: string }
 	"activity:records": ActivityRecordsMessage["data"]

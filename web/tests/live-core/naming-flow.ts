@@ -4,7 +4,8 @@
  *
  * Steps: the old Messages link lands on the Activity drawer in the Cards layout (no error, the address bar says
  * `layout=cards`, no Messages button in the dock); in List under Voice, a seeded scanner recording row reads "FM voice" and no
- * row title reads "Recording …"; in Recordings, the first part of a three-part transmission reads
+ * row title reads "Recording …", a seeded pager or data burst reads "Digital signal" and an unrecognised one "FM transmission", and
+ * at phone width (390 px) those names are whole, not cut; in Recordings, the first part of a three-part transmission reads
  * "Part 1 of 3 · continues"; on the spectrum, the tag of the seeded discovery at a saved frequency carries the
  * saved name. Every step also checks that no visible text says "Show in".
  */
@@ -57,7 +58,47 @@ async function step(
 	})
 }
 
-export async function namingFlow(page: Page): Promise<NamingReport> {
+/** The names a scanner recording's row can take in the mock, each expected as a row title. */
+const HELD_NAMES = ["FM voice", "Digital signal", "FM transmission"]
+
+/**
+ * The Activity rows' titles, read down the whole list (it draws only the rows in view, and live calls keep pushing
+ * the recordings down): each of HELD_NAMES is there, none is cut and none reads "Recording". It ends with the
+ * unrecognised recording in view, for the picture.
+ */
+const heldNames = (page: Page): Promise<{ ok: boolean; detail: string }> =>
+	page.evaluate(async names => {
+		const list = document.querySelector<HTMLElement>(
+			".wk-shell-drawer .wka-list",
+		)
+		if (list === null) return { ok: false, detail: "no list" }
+		const said = new Set<string>()
+		const cut = new Set<string>()
+		let inView: number | null = null
+		for (let top = 0; top < list.scrollHeight; top += list.clientHeight / 2) {
+			list.scrollTop = top
+			await new Promise(done => setTimeout(done, 80))
+			for (const t of list.querySelectorAll<HTMLElement>(".wka-title")) {
+				const text = t.textContent?.trim() ?? ""
+				said.add(text)
+				if (names.includes(text) && t.scrollWidth > t.clientWidth) cut.add(text)
+				if (text === "FM transmission" && inView === null) inView = top
+			}
+			if (names.every(n => said.has(n))) break
+		}
+		if (inView !== null) list.scrollTop = inView
+		const missing = names.filter(n => !said.has(n))
+		const recording = [...said].filter(t => /^Recording\b/.test(t))
+		return {
+			ok: missing.length === 0 && cut.size === 0 && recording.length === 0,
+			detail: `missing ${missing.join(", ") || "none"}, cut ${[...cut].join(", ") || "none"}, ${recording.length} titled "Recording" of ${said.size} titles`,
+		}
+	}, HELD_NAMES)
+
+export async function namingFlow(
+	page: Page,
+	shoot: (name: string) => Promise<void> = async () => {},
+): Promise<NamingReport> {
 	const steps: NamingStep[] = []
 
 	await step(steps, page, "messages link opens Activity as cards", () =>
@@ -92,22 +133,15 @@ export async function namingFlow(page: Page): Promise<NamingReport> {
 	await page.evaluate(() => {
 		location.hash = "#/activity?cat=voice"
 	})
-	await step(steps, page, "scanner row reads FM voice", () =>
-		page.evaluate(() => {
-			const rows = [
-				...document.querySelectorAll(".wk-shell-drawer .wka-item"),
-			].map(r => (r as HTMLElement).innerText.replace(/\s+/g, " ").trim())
-			const titles = [
-				...document.querySelectorAll(".wk-shell-drawer .wka-title"),
-			].map(t => t.textContent?.trim() ?? "")
-			const voice = rows.filter(r => r.includes("FM voice")).length
-			const recording = titles.filter(t => /^Recording\b/.test(t))
-			return {
-				ok: voice > 0 && recording.length === 0,
-				detail: `${voice} row(s) with "FM voice", ${recording.length} titled "Recording" of ${titles.length}`,
-			}
-		}),
+	await step(steps, page, "scanner rows read what they hold", () =>
+		heldNames(page),
 	)
+	await shoot("2-naming-activity")
+	const wide = page.viewportSize()
+	await page.setViewportSize({ width: 390, height: 844 })
+	await step(steps, page, "the names fit at phone width", () => heldNames(page))
+	await shoot("2-naming-activity-phone")
+	if (wide !== null) await page.setViewportSize(wide)
 
 	await page.evaluate(() => {
 		location.hash = "#/recordings"

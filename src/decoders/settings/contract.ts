@@ -47,6 +47,8 @@ export interface DecoderSettingsFile {
  */
 export interface DecoderSettingsManagerPort {
 	getStatus(id: string): DecoderStatus | undefined
+	/** Same placement check as PATCH, once the manager is connected. */
+	channelListRefusal?(id: string): string | null
 	/** Stages patchable option values and returns `pendingRestart`. Unknown id: false. */
 	stageDecoderOptions(
 		id: string,

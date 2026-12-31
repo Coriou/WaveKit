@@ -17,6 +17,7 @@ import type {
 } from "./activity-contract.js"
 import { REASONS } from "./activity-contract.js"
 import type { DecoderReach } from "./contract.js"
+import type { DigitalProof } from "./dsd-memory.js"
 import type { DsdTierView, DsdTrialGate, DsdTrialLane } from "./dsd-activity.js"
 import { channelizerBaseCores } from "./contract.js"
 
@@ -111,6 +112,8 @@ export interface PlannerActivity {
 	 * carried by the manager on the same clock.
 	 */
 	tiers?: readonly DsdTierView[]
+	/** Checked tunings from the previous process, including unlisted channels. */
+	recalled?: readonly DigitalProof[]
 	/** Per dsd-fme slot group (dsdGroupKey), its last analog-to-analog try move. */
 	analogRetries?: readonly { groupKey: string; atMonoMs: number }[]
 	/**

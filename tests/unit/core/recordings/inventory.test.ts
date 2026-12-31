@@ -30,7 +30,10 @@ import {
 	RECORDINGS_SCAN_CONCURRENCY,
 	RECORDINGS_SCAN_MAX_FILES,
 } from "@wavekit/api-types"
-import type { RecordingsChangedEventData } from "@wavekit/api-types"
+import type {
+	RecordingsChangedEventData,
+	ResolvedBandPlanView,
+} from "@wavekit/api-types"
 import {
 	RECORDINGS_ID_MAX_LENGTH,
 	RecordingInventoryError,
@@ -1583,6 +1586,10 @@ describe("recordings catalogue", () => {
 			`dsd:0~${DSD("120001", "YSF_1_GROUP_TGT_9_SRC_446")}`,
 		])
 		expect(await ids({ q: "466.0125" })).toHaveLength(2)
+		expect(await ids({ q: "SCANNER-DV  466.0125" })).toEqual([
+			"scan:d_B~call.wav",
+		])
+		expect(await ids({ q: "446 2001 A" })).toHaveLength(1)
 		expect(await ids({ talkgroup: "446" })).toHaveLength(1)
 		expect(await ids({ source: "446" })).toHaveLength(1)
 		expect(await ids({ kept: "true" })).toHaveLength(1)
@@ -1900,4 +1907,298 @@ describe("recordings catalogue view and writers", () => {
 		unwire()
 		inv.close?.()
 	})
+})
+
+describe("frequency groups and recording orders", () => {
+	const hz = 446_006_250
+	const groupBy = "frequency"
+	const a = "scan:d_A~a.wav"
+	const b = "scan:d_B~b.wav"
+	const c = "scan:d_B~c.wav"
+	const d = "scan:d_D~d.wav"
+	const unknown = `dsd:0~${DSD("120000")}`
+	function catalogue() {
+		const fs = new FakeFs()
+			.file("/r/scan/analog/d_A/a.wav", OLD)
+			.file("/r/scan/analog/d_B/b.wav", OLD + 1, wav(32_000))
+			.file("/r/scan/dv/d_B/c.wav", OLD + 1)
+			.file("/r/scan/dv/d_D/d.wav", OLD + 2, wav(8_000))
+			.file(`/r/dsd/${DSD("120000")}`, OLD + 3, Buffer.alloc(20))
+		const kept = new Set([a])
+		const inv = fakeInventory(fs, {
+			discoveryCentreHz: id =>
+				hz + (id === "d_A" ? 0 : id === "d_B" ? 330 : 6250),
+			recordingMeasurements: key =>
+				key === b ? { content: "pager-burst" } : undefined,
+			protection: {
+				isProtected: key => kept.has(key),
+				isDsdFmeFileProtected: () => false,
+				isScannerFileProtected: () => false,
+				discoveryHoldsKept: () => false,
+			},
+		})
+		return { inv, fs, kept }
+	}
+
+	it("counts only matches in groups, independently of page and order, without reading files", async () => {
+		const { inv, fs } = catalogue()
+		await inv.start?.()
+		const calls = fs.calls
+		const base = await inv.list({})
+		expect(base.groups).toBeUndefined()
+		expect(base.items.map(i => i.id)).toEqual([unknown, d, b, c, a])
+		const summary = await inv.list({ groupBy })
+		expect(summary.items).toEqual([])
+		expect(summary.matched).toBe(5)
+		expect(summary.matchedGroups).toBe(3)
+		expect(summary.groups?.map(g => g.frequencyHz)).toEqual([
+			null,
+			hz + 6250,
+			hz,
+		])
+		expect(summary.groups?.[0]).toMatchObject({
+			name: null,
+			count: 1,
+			digital: 1,
+			durationMs: 0,
+			unknownDurations: 1,
+		})
+		expect(summary.groups?.[2]).toEqual({
+			frequencyHz: hz,
+			name: null,
+			count: 3,
+			analog: 1,
+			digital: 1,
+			data: 1,
+			kept: 1,
+			durationMs: 4000,
+			unknownDurations: 0,
+			latest: new Date(OLD + 1).toISOString(),
+		})
+		for (const filters of [
+			{},
+			{ q: "SCANNER" },
+			{ q: "446.00658" },
+			{ kept: true },
+			{ kind: "scanner-dv" },
+			{ nearHz: hz },
+		]) {
+			const groups = await inv.list({ groupBy, ...filters })
+			expect(groups.matched).toBe((await inv.list(filters)).matched)
+			for (const g of groups.groups ?? []) {
+				const query = { groupHz: g.frequencyHz ?? "unknown", ...filters }
+				const page = await inv.list(query)
+				expect(page.matched).toBe(g.count)
+				expect(page.counts).toEqual(base.counts)
+				expect(await allPages(inv, { ...query, limit: 1 })).toHaveLength(
+					g.count,
+				)
+			}
+		}
+		expect((await inv.list({ groupBy, q: "446.00658" })).groups).toMatchObject([
+			{ frequencyHz: hz, count: 2 },
+		])
+		expect(
+			(await inv.list({ groupHz: "unknown" })).items.map(i => i.id),
+		).toEqual([unknown])
+		expect((await inv.list({ channelHz: hz })).matched).toBe(1)
+		expect(fs.calls).toBe(calls)
+		inv.close?.()
+	})
+
+	it("pages through ties, unknowns and alternate orders, and rejects a cursor from another order", async () => {
+		const { inv } = catalogue()
+		for (const [sort, expected] of [
+			["date", [unknown, d, b, c, a]],
+			["frequency", [a, b, c, d, unknown]],
+			["duration", [b, c, a, d, unknown]],
+		] as const) {
+			expect(await allPages(inv, { limit: 1, sort })).toEqual(expected)
+			expect(await allPages(inv, { groupHz: hz, limit: 1, sort })).toEqual(
+				expected.filter(id => id !== unknown && id !== d),
+			)
+		}
+		for (const sort of ["count", "frequency", "latest"]) {
+			const first = await inv.list({ groupBy, sort, limit: 1 })
+			const second = await inv.list({
+				groupBy,
+				sort,
+				limit: 2,
+				cursor: first.nextCursor,
+			})
+			expect(second.nextCursor).toBeNull()
+			expect(second.matchedGroups).toBe(3)
+			expect(
+				[...(first.groups ?? []), ...(second.groups ?? [])].map(
+					g => g.frequencyHz,
+				),
+			).toEqual(
+				sort === "latest" ? [null, hz + 6250, hz] : [hz, hz + 6250, null],
+			)
+			await expect(
+				inv.list({ sort: "frequency", cursor: first.nextCursor }),
+			).rejects.toThrow(RecordingInventoryError)
+		}
+		const first = await inv.list({ sort: "duration", limit: 1 })
+		await expect(
+			inv.list({ sort: "frequency", cursor: first.nextCursor }),
+		).rejects.toThrow(RecordingInventoryError)
+		inv.close?.()
+	})
+
+	it("reflects add, Keep and deletion through the list revision", async () => {
+		const { inv, fs, kept } = catalogue()
+		const before = await inv.list({ groupBy })
+		fs.file("/r/scan/analog/d_A/more.wav", OLD + 5)
+		await inv.touchDiscoveries?.(["d_A"])
+		const added = await inv.list({ groupBy })
+		expect(added.groups?.[0]?.count).toBe(4)
+		expect(added.revision).toBeGreaterThan(before.revision!)
+		kept.add(b)
+		inv.invalidate?.(b)
+		const afterKeep = await inv.list({ groupBy })
+		expect(afterKeep.groups?.[0]?.kept).toBe(2)
+		expect(afterKeep.revision).toBeGreaterThan(added.revision!)
+		inv.discoveriesRemoved?.(["d_D"])
+		const removed = await inv.list({ groupBy })
+		expect(removed.matchedGroups).toBe(2)
+		expect(removed.revision).toBeGreaterThan(afterKeep.revision!)
+		inv.close?.()
+	})
+
+	it("keeps the same 2 m centre for every subset and arrival order", async () => {
+		const plan = {
+			bands: [
+				{
+					segments: [{ startHz: 144000000, endHz: 146000000 }],
+					band: {
+						startHz: 144000000,
+						endHz: 146000000,
+						stepHz: null,
+						scan: {
+							ranges: [
+								{
+									startHz: 144000000,
+									endHz: 146000000,
+									rasters: [{ spacingHz: 12500, firstChannelHz: 144000000 }],
+								},
+							],
+						},
+					},
+				},
+			],
+		} as unknown as ResolvedBandPlanView
+		const centres = [145611000, 145612400, 145612600]
+		for (const order of [
+			[0, 1, 2],
+			[0, 2, 1],
+			[1, 0, 2],
+			[1, 2, 0],
+			[2, 0, 1],
+			[2, 1, 0],
+		]) {
+			const fs = new FakeFs().dir("/r/scan/analog")
+			const inv = fakeInventory(fs, {
+				discoveryCentreHz: id => centres[Number(id.slice(2))] ?? null,
+			})
+			await inv.start?.()
+			let count = 0
+			const check = async () => {
+				const summary = await inv.list({ groupBy }, plan)
+				expect(summary.groups).toMatchObject(
+					count ? [{ frequencyHz: 145612500, count }] : [],
+				)
+				expect((await inv.list({ groupHz: 145612500 }, plan)).matched).toBe(
+					count,
+				)
+			}
+			for (const n of order) {
+				fs.file(`/r/scan/analog/d_${n}/a.wav`, OLD)
+				inv.invalidate?.(`scan:d_${n}~a.wav`)
+				count++
+				await check()
+			}
+			for (const n of order) {
+				inv.discoveriesRemoved?.([`d_${n}`])
+				count--
+				await check()
+			}
+			inv.close?.()
+		}
+	})
+
+	it("counts the same channels for every order, independent of page size", async () => {
+		const { inv } = catalogue()
+		const near = { nearHz: hz, limit: 1 }
+		const expected = (await inv.list(near)).matchedByChannel
+		expect(expected).toHaveLength(3)
+		for (const sort of ["date", "duration", "frequency"]) {
+			expect((await inv.list({ ...near, sort })).matchedByChannel).toEqual(
+				expected,
+			)
+		}
+		for (const sort of ["count", "latest", "frequency"]) {
+			expect(
+				(await inv.list({ ...near, groupBy, sort })).matchedByChannel,
+			).toEqual(expected)
+		}
+		inv.close?.()
+	})
+
+	it.each([
+		{},
+		{ groupBy },
+		{ groupHz: hz },
+		{ sort: "duration" },
+		{ sort: "frequency" },
+	])(
+		"reads %j in the same turn after settling, ahead of pending catalogue changes",
+		async query => {
+			const { inv } = catalogue()
+			const before = await inv.list(query)
+			let removed = false
+			setImmediate(() => {
+				inv.discoveriesRemoved?.(["d_D"])
+				removed = true
+			})
+			expect(await inv.list(query)).toEqual(before)
+			expect(removed).toBe(false)
+			await new Promise<void>(resolve => setImmediate(resolve))
+			const after = await inv.list(query)
+			expect(after.counts?.total).toBe(4)
+			expect(after.items.map(x => x.id)).not.toContain(d)
+			expect(after.groups?.some(g => g.frequencyHz === hz + 6250)).toBeFalsy()
+			inv.close?.()
+		},
+	)
+
+	it.each([{ groupBy }, { groupHz: "unknown" }, { sort: "duration" }])(
+		"omits a withheld call from %j even when kept",
+		async query => {
+			const name = DSD("120000")
+			let refused = false
+			const inv = fakeInventory(new FakeFs().file(`/r/dsd/${name}`, OLD), {
+				callFileLinked: () => false,
+				recordingLinkRefused: () => refused,
+				protection: {
+					isProtected: () => true,
+					isCallClearKept: () => true,
+					isDsdFmeFileProtected: () => true,
+					isScannerFileProtected: () => true,
+					discoveryHoldsKept: () => true,
+				},
+			})
+			expect((await inv.list({ groupBy })).matched).toBe(1)
+			refused = true
+			inv.linksChanged?.([`dsd~${name}`])
+			expect(await inv.list(query)).toMatchObject({
+				matched: 0,
+				items: [],
+				...("groupBy" in query ? { matchedGroups: 0, groups: [] } : {}),
+				scannedFiles: 0,
+				counts: { total: 0, kept: 0, bytes: 0 },
+			})
+			inv.close?.()
+		},
+	)
 })

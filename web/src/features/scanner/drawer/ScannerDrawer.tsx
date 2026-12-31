@@ -59,9 +59,11 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 		onClose()
 	}
 
+	const issue = useStore(scanner, s => s.status?.stateIssue)
+	const paused = useStore(scanner, s => s.status?.retentionPaused)
 	const missing = statusCode === "NOT_FOUND"
 	const disabled = statusCode === "SCANNER_DISABLED" || enabled === false
-	const usable = !missing && !disabled
+	const usable = !issue && !missing && !disabled
 
 	return (
 		<Drawer
@@ -72,7 +74,22 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 			closeLabel="Close scanner"
 			actions={<HeaderActions usable={usable && !readOnly} />}
 		>
-			{missing ? (
+			{issue === "state-unreadable" ? (
+				<Unavailable
+					title="WaveKit could not read scanner history"
+					text="Check access to the snapshot and journal, then restart. You can still listen and use Activity."
+				/>
+			) : issue === "state-marker-unavailable" ? (
+				<Unavailable
+					title="WaveKit could not save the state format"
+					text="Check storage and restart to resume scanning and saving. You can still listen."
+				/>
+			) : issue ? (
+				<Unavailable
+					title="A newer WaveKit saved this state"
+					text="Nothing was deleted. Install the newer version again to resume scanning and saving. You can still listen."
+				/>
+			) : missing ? (
 				<Unavailable
 					title="No scanner on this WaveKit"
 					text="This core has no scanner routes. Update WaveKit to find signals."
@@ -91,6 +108,12 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 			) : (
 				<>
 					<div className="wks-top">
+						{paused && (
+							<p className="wks-banner" role="status">
+								Automatic cleanup paused. Check access to settings.json and
+								restart.
+							</p>
+						)}
 						{readOnly && (
 							<p className="wks-banner" role="status">
 								<ScanIcon name="lock" size={15} />
@@ -314,7 +337,7 @@ function Discoveries() {
 				count={searching && loaded ? `${count}${more ? "+" : ""}` : null}
 			/>
 			{error && (
-				<p className="wks-note" data-tone="warn">
+				<p className="wks-note" data-tone="warn" data-wk-load-failed="">
 					Could not load discoveries: {error}{" "}
 					<button
 						type="button"
@@ -436,7 +459,8 @@ function Unavailable({
 	retry?: () => void
 }) {
 	return (
-		<div className="wks-empty">
+		// a scanner that is off or missing is a normal state; one that can be retried failed to load
+		<div className="wks-empty" data-wk-load-failed={retry ? "" : undefined}>
 			<span className="wks-empty-icon">
 				<ScanIcon name="scanner" size={22} />
 			</span>

@@ -338,7 +338,7 @@ describe("readJournalFiles", () => {
 
 	it("reads the same entries whatever the chunk size cuts through lines and multi-byte characters", async () => {
 		// Feature: scanner-store-persistence, Property 1: chunking never changes the journal read
-		// Validates: docs/SCANNER.md storage (journal read at load)
+		// Validates: docs/engineering/scanner-rules.md#storage (journal read at load)
 		const dir = await tmp()
 		const tags = ["", "-東京", "-π🎙", "-ünïcødé", "-𝄞𝄞"]
 		await fc.assert(

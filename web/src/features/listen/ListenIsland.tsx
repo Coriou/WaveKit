@@ -253,6 +253,7 @@ function ListenHead({ ctx }: { ctx: IslandContext }) {
 	// Play anyway turns Voice only off: only where the switch exists and this browser may write; never
 	// while a held DMR call keys the carrier (it would play its buzz, not the call)
 	const canPlayAnyway =
+		state.phase === "playing" &&
 		headline.kind === "waiting" &&
 		heldVoice === null &&
 		!readOnly &&
@@ -326,16 +327,28 @@ function ListenHead({ ctx }: { ctx: IslandContext }) {
 					className="wk-shell-listen-title"
 					data-wk-listen-head={headline.kind}
 				>
-					<b>{title}</b>
+					<b>
+						{canPlayAnyway && title.includes(" ") ? (
+							<>
+								{title.slice(0, title.indexOf(" "))}
+								{/* left out where the line is too short for both (a phone): "Waiting" */}
+								<span className="wkf-title-rest">
+									{title.slice(title.indexOf(" "))}
+								</span>
+							</>
+						) : (
+							title
+						)}
+					</b>
 					{/* the disabled button's reason comes first: its aria-describedby points at this line */}
 					{why ? (
 						<span className="wk-shell-sub" id={subId}>
 							{why}
 						</span>
-					) : state.phase === "playing" && canPlayAnyway ? (
+					) : canPlayAnyway ? (
 						<>
 							<Button
-								variant="tonal"
+								variant="ghost"
 								size="sm"
 								className="wkf-play-anyway"
 								aria-describedby={playId}

@@ -35,7 +35,7 @@ describe("activity routes: recording links", () => {
 				category: "voice",
 				outputType: "call_end",
 				protocol: "ysf",
-				decodedData: { protocol: "ysf" },
+				decodedData: { protocol: "ysf", encrypted: false },
 			}),
 			undefined,
 			{ id: KEY, durationMs: 4200 },

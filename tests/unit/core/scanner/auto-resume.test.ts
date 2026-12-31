@@ -16,6 +16,17 @@ describe("auto resume activity", () => {
 		expect(gate.status(quiet, 0, 1000, 5100).resumeAt).toBe(first)
 		expect(gate.status(quiet, 0, 1000, 9000).resumeAt).toBe(first)
 	})
+	it("changes the displayed time across a deadline and different jobs on one source", () => {
+		const gate = new ResumeActivity()
+		const at = (delay: number, now: number) =>
+			gate.status(quiet, 100, delay, now).resumeAt
+		expect(at(1000, 1000)).toBe(new Date(1100).toISOString())
+		expect(at(1000, 1120)).toBe(new Date(1120).toISOString())
+		expect(at(1000, 1150)).toBe(new Date(1120).toISOString())
+		expect(at(2000, 1200)).toBe(new Date(2100).toISOString())
+		expect(at(1000, 1300)).toBe(new Date(1300).toISOString())
+	})
+
 	it("uses the existing idle clock when no activity occurs", () => {
 		const gate = new ResumeActivity()
 		expect(gate.status(quiet, 100, 1000, 500).resumeAt).toBe(

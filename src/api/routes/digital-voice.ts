@@ -124,12 +124,38 @@ const digitalVoiceDecoderSchema = {
 	],
 } as const
 
+const count = { type: "integer" } as const
+const recordings = {
+	type: "object",
+	properties: {
+		seen: count,
+		clear: count,
+		saved: count,
+		lost: {
+			type: "object",
+			properties: {
+				noSamples: count,
+				skew: count,
+				noEnd: count,
+				tooShort: count,
+				noClearance: count,
+				quota: count,
+				disk: count,
+				memory: count,
+				off: count,
+				portNotListening: count,
+			},
+		},
+	},
+} as const
+
 export const digitalVoiceStatusSchema = {
 	type: "object",
 	properties: {
 		enabled: { type: "boolean" },
 		running: { type: "boolean" },
 		config: digitalVoiceConfigSchema,
+		recordings,
 		sampleRate: { type: "number" },
 		audioFormat: { type: "string", enum: ["s16le"] },
 		channels: { type: "number", enum: [1] },

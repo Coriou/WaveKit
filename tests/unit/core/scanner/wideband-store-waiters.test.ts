@@ -399,6 +399,7 @@ describe("store waiters: a voiced file waits for a free store operation", () => 
 		await voiced("w", false)
 		expect(h.ops).toHaveLength(0)
 		state.all = MAX_ACTIVE_ANALOG_OPERATIONS - 1
+		h.rec.reportsThrough("rtl", h.engine.epoch, Infinity)
 		await h.rec.stop()
 		await h.fire()
 		await h.rec.idle()

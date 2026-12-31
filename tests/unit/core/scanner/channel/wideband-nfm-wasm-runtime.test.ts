@@ -3,9 +3,10 @@
  * trap and a kernel error code), the per-process fault bound, the fixed memory per chain and that
  * nothing retains a chain after its session drops it.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import process from "node:process"
 import v8 from "node:v8"
 import vm from "node:vm"
 import { afterAll, describe, expect, it } from "vitest"
@@ -30,6 +31,8 @@ import { FmAudioDemod } from "../../../../../src/core/scanner/channel/fm-audio.j
 import { NfmSource } from "../wideband-nfm-fixtures.js"
 import {
 	WASM_LABEL,
+	NFM_SOURCE_DIGEST_NOW,
+	NFM_WASM_PATH,
 	lsbDiff,
 	nfmWasmAvailable,
 	runChain,
@@ -151,6 +154,37 @@ describe("wideband NFM chain selection", () => {
 describe.skipIf(!nfmWasmAvailable)(
 	`wideband NFM wasm runtime (${WASM_LABEL})`,
 	() => {
+		it.skipIf(
+			process.env["WAVEKIT_REQUIRE_NFM_WASM"] !== "1" ||
+				process.env["GITHUB_ACTIONS"] !== "true",
+		)(
+			"dist has one NFM entry point and the same source digest as the bundle",
+			() => {
+				const dist = path.resolve(import.meta.dirname, "../../../../../dist")
+				const file = path.join(dist, "wideband-nfm.wasm")
+				expect(readFileSync(file).equals(readFileSync(NFM_WASM_PATH))).toBe(true)
+				const bundle = readFileSync(path.join(dist, "index.js"), "utf8")
+				expect(bundle.match(/NFM_SOURCE_DIGEST\d* = "([0-9a-f]{64})"/)?.[1]).toBe(
+					NFM_SOURCE_DIGEST_NOW,
+				)
+				const { runtime } = testRuntime("wasm", file)
+				const k = kernel(wasmChain(runtime, OPTS))
+				const raw = k as unknown as {
+					exports: { nfm_ctl_bytes(): number }
+					liveCtl: Uint8Array
+				}
+				expect(raw.exports.nfm_ctl_bytes()).toBe(raw.liveCtl.length)
+				const names = Object.keys(raw.exports).filter(x => x.startsWith("nfm_"))
+				expect(names.sort()).toEqual([
+					"nfm_abi",
+					"nfm_check",
+					"nfm_ctl_bytes",
+					"nfm_run",
+					"nfm_trap",
+				])
+			},
+		)
+
 		it("auto with the artefact: a wasm chain, logged once", () => {
 			const { runtime, log } = testRuntime()
 			const chain = runtime.chain(OPTS)

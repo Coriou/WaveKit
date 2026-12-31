@@ -598,6 +598,12 @@ export function redactConfig(
 			: CONFIG_EXPORT_REDACTED
 	const reduced: Record<string, unknown> = { ...source }
 	if ("access" in source) reduced["access"] = { mode }
+	// The protected export has no legacy trust list, even when YAML defines one.
+	if (isPlainObject(source["api"])) {
+		const api = { ...source["api"] }
+		delete api["cors"]
+		reduced["api"] = api
+	}
 	const result = walk(
 		reduced,
 		ConfigSchema,

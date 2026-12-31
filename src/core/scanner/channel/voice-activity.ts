@@ -21,8 +21,8 @@
  *
  * Cost per frame: four biquads (one 4th-order high-pass, one low and one high band) and three
  * squares, about 30 floating-point operations: 240 000 per second of audio per recording;
- * measured 0.34 to 0.53 ms of a core per second of audio (docs/SCANNER.md, Analog voice
- * recordings).
+ * measured 0.34 to 0.53 ms of a core per second of audio
+ * (docs/engineering/scanner-rules.md#limits).
  */
 import { ANALOG_AUDIO_RATE_HZ } from "./fm-audio.js"
 import { BUTTERWORTH4_Q, Biquad } from "./wideband-nfm.js"

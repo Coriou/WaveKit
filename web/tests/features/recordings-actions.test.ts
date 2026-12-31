@@ -38,6 +38,18 @@ describe("Recordings row actions", () => {
 			{ kind: "dsd-fme-call", frequencyHz: null, talkgroup: "2081" },
 			"History of TG 2081",
 		],
+		...(["private", "unit"] as const).map(
+			(callType): [string, Partial<RecordingInventoryItem>, string | null] => [
+				`a ${callType} call: its id is a radio, never a talkgroup`,
+				{ kind: "dv-call", frequencyHz: null, callType, talkgroup: "2081" },
+				null,
+			],
+		),
+		[
+			"a group call whose talkgroup was not read",
+			{ kind: "dv-call", frequencyHz: null, talkgroup: "0" },
+			null,
+		],
 		// the transmission itself is the Details door, never a channel link
 		[
 			"only its transmission known",

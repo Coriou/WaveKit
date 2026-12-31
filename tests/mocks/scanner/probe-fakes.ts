@@ -1,7 +1,9 @@
 import { makeTmpDir } from "../../helpers/tmp-dir.js"
-import { EventEmitter } from "node:events"
-import type { Readable } from "node:stream"
+import { ok } from "node:assert/strict"
+import { EventEmitter, once } from "node:events"
+import type { PassThrough, Readable } from "node:stream"
 import pino from "pino"
+import { DirewolfDecoder } from "../../../src/decoders/builtin/direwolf.js"
 import type { DecoderConfig } from "../../../src/decoders/types.js"
 import type { DsdFmeLinkLine } from "../../../src/decoders/builtin/dsd-fme-link.js"
 import type { DecoderOutputLike } from "../../../src/core/scanner/probes/confirm/double-match.js"
@@ -88,6 +90,31 @@ export class FakeDecoderManager extends EventEmitter {
 	emitLink(id: string, line: DsdFmeLinkLine): void {
 		;(this.created.get(id) ?? this.retired.get(id))?.emit("link", line)
 	}
+}
+
+/** Hold the fake live decoder's KISS handshake until the test opens it. */
+export function gateDirewolf(manager: FakeDecoderManager) {
+	let decoder: FakeProbeDecoder
+	const gate = {
+		ready: undefined as (() => void) | undefined,
+		feed: () => (decoder.input as PassThrough).write(Buffer.from([128, 128])),
+		received: () => decoder.bytesIn,
+	}
+	manager.on("decoder:created", (id: string) => {
+		const created = manager.created.get(id)!
+		if (created.config.type !== "direwolf") return
+		decoder = created
+		Object.setPrototypeOf(decoder, DirewolfDecoder.prototype)
+		Object.assign(decoder, {
+			connectProbeOutput: (ready: () => void) => {
+				gate.ready = ready
+				return () => {
+					gate.ready = undefined
+				}
+			},
+		})
+	})
+	return gate
 }
 
 export class FakeEngineView extends EventEmitter implements ProbeEngineView {
@@ -274,6 +301,21 @@ export function linkLine(
 	crcErr = false,
 ): DsdFmeLinkLine {
 	return { protocol: "dmr", cc, tg: "9", src: "2060945", slot: 1, crcErr, at }
+}
+
+/** A recording launch awaits mkdir. The mode timer alone cannot settle it. */
+export async function confirmingDecoder(
+	pool: ProbePool,
+	probeId: string,
+	previous?: string,
+): Promise<string> {
+	for (;;) {
+		const probe = pool.status().find(p => p.probeId === probeId)
+		ok(probe, "probe stopped before confirming")
+		if (probe.state === "confirming" && probe.decoderId !== previous)
+			return probe.decoderId
+		await once(pool, "probe-state")
+	}
 }
 
 export const flushAsync = (): Promise<void> =>

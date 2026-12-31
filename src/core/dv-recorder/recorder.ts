@@ -8,17 +8,17 @@
  * - CLOSED: finalized (renamed, or dropped as too short) and waiting for the tap's `end`, after
  *   the max-call cap cut it;
  * - ABANDONED: encrypted, ended while not clear, or a write failed: the TEMP is unlinked.
- * A DMR call (or one of unknown protocol) is never admitted while DMR_RECORDING_LINK_ENABLED
- * is off: no record, so no DMR audio is written, kept or linked.
+ * Only completed calls with a binding can produce a playable file. An incremental
+ * source cannot authorize DMR. The native DMR gate stays closed.
  * IDLE is the absence of a record. The tap sends exactly one `end` per call, so the recorder adds
- * no timer. Nothing on a tap event is awaited or sync: file work runs on each writer's chain.
+ * no per-call timer. One hourly timer enforces age retention even on an idle receiver.
  *
  * Bounds (the arithmetic of each):
  * - 8 000 samples/s × 2 B = 16 000 B/s of PCM.
- * - minVoiceMs (1 000 ms default) of non-zero samples: 8 000 voiced samples = 16 000 B. Every
+ * - minVoiceMs (200 ms default) of non-zero samples: 1 600 voiced samples = 3 200 B. Every
  *   sample is scanned; a block of zeros is silence.
  * - maxCallMs (300 000 ms default): 2 400 000 samples = 4 800 000 B per file (+ 44 B header).
- * - Free disk: a call starts only while the free figure (statfs at the last prune pass, less
+ * - Free disk: a call starts only while the free figure (statfs at most a minute old, less
  *   what was written since) is at least DV_RECORDER_FREE_FLOOR_BYTES (512 MiB).
  * - The directory total: a call starts only while the in-memory byte total is below
  *   retentionBytes (2 GiB default ≈ 37.3 h of voice: 2 147 483 648 / 16 000 / 3 600). Calls in
@@ -33,6 +33,7 @@
 
 import { promises as nodeFs } from "node:fs"
 import * as path from "node:path"
+import { setImmediate } from "node:timers/promises"
 import {
 	DSD_FME_CALL_WAV,
 	DSD_FME_TEMP_WAV,
@@ -58,7 +59,11 @@ import type {
 	DvTapEndReason,
 	DvTapPcm,
 } from "../dv-tap/types.js"
-import { DV_TAP_SAMPLE_RATE_HZ } from "../dv-tap/types.js"
+import {
+	DV_TAP_SAMPLE_RATE_HZ,
+	type RecordingOutcome,
+} from "../dv-tap/types.js"
+import { audioDigest } from "./binding.js"
 import { DV_TEMP_WAV, dvCallFileName, dvTempFileName } from "./names.js"
 import type { DvCallNameInfo } from "./names.js"
 import { DvWavWriter, WAV_HEADER_BYTES } from "./wav-writer.js"
@@ -176,12 +181,17 @@ export interface DvRecorderCounters {
 }
 
 export interface DvCallRecorderOptions {
+	count?: (result: RecordingOutcome) => void
 	settings: DvRecorderSettings
 	source: DvCallTapSource
 	logger: Logger
 	/** The call's name fields (talkgroup, source, type), read when the file is named. */
 	callInfo?: (ref: DvTapCallRef) => DvCallNameInfo | null
 	onFinalized?: (r: DvRecordingFinalized) => void
+	/** Capture the end while a short-lived decoder is still present. */
+	reserveLink?: (
+		ref: DvTapCallRef,
+	) => ((r: DvRecordingFinalized) => void) | undefined
 	/**
 	 * Whether the recording protection port is installed (setCallRecordingProtection). Retention
 	 * deletes only while this returns true. Absent: never true (fail closed: no deletion until the
@@ -212,6 +222,10 @@ export interface DvCallRecorder {
 type Phase = "pending" | "writing" | "closed" | "abandoned"
 
 interface Rec {
+	blocks: DvTapPcm[] | null
+	onFinalized: DvCallRecorderOptions["onFinalized"]
+	binding: DvTapCallStart["binding"]
+	hash: ReturnType<typeof audioDigest> | null
 	ref: DvTapCallRef
 	startedAtMs: number
 	phase: Phase
@@ -277,6 +291,9 @@ export function createDvCallRecorder(
 	let total = 0
 	let addedSincePrune = 0
 	let free = 0
+	let checkedAt = Number.NEGATIVE_INFINITY
+	let checking: Promise<void> | null = null
+	let maintenance: ReturnType<typeof setInterval> | undefined
 	let pruning: Promise<void> | null = null
 	let pruneAgain = false
 	let lastPruneAt = Number.NEGATIVE_INFINITY
@@ -349,6 +366,17 @@ export function createDvCallRecorder(
 			counts.pruneErrors++
 			log.warn({ err: safeErrorFields(err) }, "Call recording retention failed")
 		}
+		await refreshFree()
+	}
+
+	function refreshFree(): Promise<void> {
+		checking ??= readFree().finally(() => {
+			checking = null
+		})
+		return checking
+	}
+
+	async function readFree(): Promise<void> {
 		try {
 			free = bytesOfStatfs(await fs.statfs(dir))
 		} catch (err) {
@@ -356,6 +384,7 @@ export function createDvCallRecorder(
 			free = 0
 			log.warn({ err: safeErrorFields(err) }, "Free space unknown")
 		}
+		checkedAt = now()
 	}
 
 	/** One pass in flight; a request during a pass runs one more pass after it. */
@@ -378,17 +407,27 @@ export function createDvCallRecorder(
 
 	function accept(e: DvTapCallStart): boolean {
 		if (e.state === "encrypted") return false
-		if (!protocolRecordable(e.protocol)) {
+		if (
+			!protocolRecordable(e.protocol) &&
+			!(e.binding && e.state === "clear" && e.protocol?.toLowerCase() === "dmr")
+		) {
 			counts.refusedProtocol++
 			return false
 		}
+		return e.binding !== undefined || hasRoom()
+	}
+
+	function hasRoom(): boolean {
 		if (free < DV_RECORDER_FREE_FLOOR_BYTES) {
 			counts.refusedFloor++
+			options.count?.("disk")
 			if (now() - lastPruneAt >= DV_RECORDER_PRUNE_RETRY_MS) requestPrune()
 			return false
 		}
 		if (total >= settings.retentionBytes) {
 			counts.refusedCap++
+			options.count?.("quota")
+			if (now() - lastPruneAt >= DV_RECORDER_PRUNE_RETRY_MS) requestPrune()
 			return false
 		}
 		return true
@@ -405,6 +444,12 @@ export function createDvCallRecorder(
 		}
 		if (!accept(e)) return
 		recs.set(key, {
+			blocks: e.binding ? [] : null,
+			onFinalized:
+				(e.binding ? options.reserveLink?.(e) : undefined) ??
+				options.onFinalized,
+			binding: e.binding,
+			hash: e.binding ? audioDigest() : null,
 			ref: { decoderId: e.decoderId, callId: e.callId, slot: e.slot },
 			startedAtMs: e.startedAtMs,
 			phase: "pending",
@@ -447,6 +492,7 @@ export function createDvCallRecorder(
 	function writeError(rec: Rec, err: unknown): void {
 		if (rec.phase === "abandoned") return
 		counts.writeErrors++
+		options.count?.("disk")
 		// The disk may be full: no call starts until a prune pass reads the free space again.
 		free = 0
 		if (!warnedWrite) {
@@ -471,6 +517,11 @@ export function createDvCallRecorder(
 	function onPcm(e: DvTapPcm): void {
 		const rec = recs.get(recKey(e))
 		if (rec === undefined) return
+		if (rec.blocks) rec.blocks.push(e)
+		else writePcm(rec, e)
+	}
+
+	function writePcm(rec: Rec, e: DvTapPcm): void {
 		if (rec.phase !== "pending" && rec.phase !== "writing") return
 		if (rec.state !== "clear") return
 		const n = e.pcm.length
@@ -492,12 +543,16 @@ export function createDvCallRecorder(
 		const room = maxSamples - rec.written
 		const take = Math.min(n, room)
 		if (take > 0) {
-			rec.voiced += rec.writer.append(e.pcm, 0, take)
+			if (rec.hash) {
+				if (e.voiced === undefined || take !== n) return abandon(rec)
+				rec.voiced += e.voiced
+				rec.writer.appendOwned(e.pcm, rec.hash.update)
+			} else rec.voiced += rec.writer.append(e.pcm, 0, take)
 			rec.written += take
 			free -= 2 * take
 			if (e.held) rec.held = true
 		}
-		if (take < n || rec.written >= maxSamples) {
+		if (!rec.binding && (take < n || rec.written >= maxSamples)) {
 			counts.truncated++
 			finalize(rec, null, null, true)
 		}
@@ -521,7 +576,38 @@ export function createDvCallRecorder(
 			abandon(rec)
 			return
 		}
+		if (rec.binding?.cut) counts.truncated++
+		if (rec.blocks) {
+			const writing = track(writeCompleted(rec, e, e.blocks ?? rec.blocks))
+			e.retainUntil?.(writing)
+			return
+		}
 		finalize(rec, e, e.reason)
+		if (rec.work) e.retainUntil?.(rec.work)
+	}
+
+	async function writeCompleted(
+		rec: Rec,
+		end: DvTapCallEnd,
+		blocks: Iterable<DvTapPcm>,
+	): Promise<void> {
+		// Defer even the first batch off the decoder callback. A batch schedules
+		// at most 64 writes (12.8 s of audio), independent of the call length.
+		await setImmediate()
+		if (now() - checkedAt >= DV_RECORDER_PRUNE_RETRY_MS) await refreshFree()
+		if (!hasRoom()) return
+		let queued = 0
+		for (const block of blocks) {
+			if (queued === 64) {
+				await setImmediate()
+				queued = 0
+			}
+			if (rec.phase === "abandoned") break
+			writePcm(rec, block)
+			queued++
+		}
+		finalize(rec, end, end.reason, rec.binding?.cut)
+		await rec.work
 	}
 
 	/** A9: flush, patch, close, then rename (or unlink a call under minVoiceMs). */
@@ -532,6 +618,7 @@ export function createDvCallRecorder(
 		truncated = false,
 	): void {
 		if (rec.phase === "closed" || rec.phase === "abandoned") return
+		if (rec.binding && end === null) return abandon(rec)
 		if (end === null && !truncated) {
 			// A stale record replaced by a new start, or stop(): keep it only while known clear.
 			if (rec.state !== "clear") {
@@ -545,6 +632,7 @@ export function createDvCallRecorder(
 		if (w === null) return
 		if (rec.voiced < minVoicedSamples) {
 			counts.tooShort++
+			options.count?.("tooShort")
 			w.onError = null
 			rec.work = track(w.abort())
 			return
@@ -590,8 +678,9 @@ export function createDvCallRecorder(
 		total += bytes
 		addedSincePrune += bytes
 		counts.recorded++
+		options.count?.("saved")
 		warnedWrite = false
-		const cb = options.onFinalized
+		const cb = rec.onFinalized
 		if (cb !== undefined) {
 			try {
 				cb({ ...info, fileName: name, bytes })
@@ -612,12 +701,17 @@ export function createDvCallRecorder(
 		temp: string,
 		lookup: DvCallNameInfo | null,
 	): Promise<string | null> {
+		const binding =
+			rec.binding && rec.hash
+				? { ...rec.binding, audio: rec.hash.finish() }
+				: undefined
 		for (let i = 0; i < DV_RECORDER_NAME_ATTEMPTS; i++) {
 			const name = dvCallFileName(
 				rec.startedAtMs,
 				Math.floor(random() * 100_000),
 				rec.ref.decoderId,
 				lookup,
+				binding,
 			)
 			try {
 				await fs.link(temp, path.join(dir, name))
@@ -625,11 +719,13 @@ export function createDvCallRecorder(
 			} catch (err) {
 				if (errCode(err) === "EEXIST") continue
 				counts.writeErrors++
+				options.count?.("disk")
 				log.warn({ err: safeErrorFields(err) }, "Call recording rename failed")
 				return null
 			}
 		}
 		counts.nameExhausted++
+		options.count?.("disk")
 		log.warn(
 			{ attempts: DV_RECORDER_NAME_ATTEMPTS },
 			"Call recording names all taken; the call is not kept",
@@ -662,6 +758,7 @@ export function createDvCallRecorder(
 	}
 
 	const tap: DvCallTap = {
+		acceptsBlocks: true,
 		start: e => {
 			if (running) onStart(e)
 		},
@@ -710,10 +807,14 @@ export function createDvCallRecorder(
 		await prunePass()
 		running = true
 		removeTap = options.source.addCallTap(tap)
+		maintenance = setInterval(requestPrune, 3_600_000)
+		maintenance.unref()
 	}
 
 	async function doStop(): Promise<void> {
 		running = false
+		clearInterval(maintenance)
+		maintenance = undefined
 		const remove = removeTap
 		removeTap = null
 		try {

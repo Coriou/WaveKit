@@ -25,6 +25,7 @@ export {
 	encodeSnapshot,
 	parseMutation,
 } from "./schema.js"
+const OPERATOR_DATA_VERSION = 1
 export const PREFERENCE_DEFAULTS: Readonly<Preferences> = Object.freeze({
 	units: "nautical",
 	timeFormat: "local-24h",
@@ -43,7 +44,7 @@ export function effectivePreferences(snapshot: OperatorDataSnapshot): {
 }
 export function createEmptySnapshot(storeId: string): OperatorDataSnapshot {
 	return validateSnapshot({
-		version: 1,
+		version: OPERATOR_DATA_VERSION,
 		storeId,
 		revision: 0,
 		savedFrequencies: [],

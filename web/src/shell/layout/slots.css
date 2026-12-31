@@ -7,11 +7,8 @@
 	.wk-shell .wk-shell-island[data-island] {
 		transition: none;
 	}
-	/* a drawer's foot eases (on and off the bottom rail); its width and shape follow the layout at once */
+	/* a drawer's rectangle follows the layout at once: easing one side while the other jumps would cross the dock */
 	.wk-shell .wk-shell-drawer {
-		transition: height var(--wk-dur-4) var(--wk-ease-inout);
-	}
-	.wk-shell[data-resizing] .wk-shell-drawer {
 		transition: none;
 	}
 
@@ -142,8 +139,7 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.wk-shell .wk-shell-cardslot,
-		.wk-shell .wk-shell-drawer {
+		.wk-shell .wk-shell-cardslot {
 			transition: none;
 		}
 	}

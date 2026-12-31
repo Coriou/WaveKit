@@ -39,6 +39,44 @@ describe("Configuration Loader", () => {
 	})
 
 	describe("loadConfig", () => {
+		it("defaults to no extra origins and accepts whole-list and indexed environment overrides", () => {
+			const file = path.join(tempDir, "cors.yaml")
+			fs.writeFileSync(file, "sources: []\n")
+			expect(loadConfig(file).api.cors.origins).toEqual([])
+			const origins = ["https://station.example", "http://[::1]:3456"]
+			process.env["WAVEKIT_API__CORS__ORIGINS"] = JSON.stringify(origins)
+			expect(loadConfig(file).api.cors.origins).toEqual(origins)
+			process.env["WAVEKIT_API__CORS__ORIGINS"] = "*"
+			expect(() => loadConfig(file)).toThrow(ConfigValidationError)
+			delete process.env["WAVEKIT_API__CORS__ORIGINS"]
+			fs.writeFileSync(file, JSON.stringify({ api: { cors: { origins } } }))
+			process.env["WAVEKIT_API__CORS__ORIGINS"] =
+				'{"0":"https://other.example"}'
+			expect(() => loadConfig(file)).toThrow(ConfigValidationError)
+			delete process.env["WAVEKIT_API__CORS__ORIGINS"]
+			process.env["WAVEKIT_API__CORS__ORIGINS__1"] = "https://other.example"
+			expect(loadConfig(file).api.cors.origins).toEqual([
+				origins[0],
+				"https://other.example",
+			])
+		})
+
+		it.each([
+			"*",
+			"null",
+			"https://*.example",
+			"https://radio.example/",
+			"http://user@host",
+			"ftp://host",
+			"http://host:99999",
+			"http://0x7f000001",
+		])("refuses invalid configured origin %s", origin => {
+			expect(
+				ConfigSchema.safeParse({ api: { cors: { origins: [origin] } } })
+					.success,
+			).toBe(false)
+		})
+
 		it("leaves audio.host unset by default and takes WAVEKIT_AUDIO_HOST", () => {
 			const configPath = path.join(tempDir, "audio-host.yaml")
 			fs.writeFileSync(configPath, "sources: []\n")

@@ -139,15 +139,22 @@ export function tracePoints(
 	spans: ViewSpans,
 	params: DrawParams,
 	binCount: number,
+	points: [number, number][] = [],
 ): [number, number][] {
-	const points: [number, number][] = []
+	let n = 0
 	const width = spans.first.length
 	for (let x = 0; x < width; x++) {
 		const value = columnValue(row, spans, x, 0, binCount)
 		if (value < 0) continue
 		const t = (value / 255) * params.level.scale + params.level.offset
-		points.push([x + 0.5, params.tracePx * (1 - (t < 0 ? 0 : t > 1 ? 1 : t))])
+		const y = params.tracePx * (1 - (t < 0 ? 0 : t > 1 ? 1 : t))
+		const point = points[n++]
+		if (point) {
+			point[0] = x + 0.5
+			point[1] = y
+		} else points.push([x + 0.5, y])
 	}
+	points.length = n
 	return points
 }
 
@@ -160,7 +167,9 @@ export class Canvas2dRenderer implements SceneRenderer {
 	private readonly rows: Uint8Array
 	private readonly trace: Uint8Array
 	private readonly peak: Uint8Array
-	private offsets: Float32Array
+	/** The two lines consume their coordinates synchronously and can share one scratch list. */
+	private readonly points: [number, number][] = []
+	private readonly offsets: Float32Array
 	private ramp: Uint8Array = new Uint8Array(1024)
 	private widthPx = 1
 	private heightPx = 1
@@ -234,8 +243,8 @@ export class Canvas2dRenderer implements SceneRenderer {
 		this.trace.set(row.subarray(0, Math.min(count, this.texWidth)))
 	}
 
-	uploadRowOffsets(offsets: Float32Array): void {
-		this.offsets = Float32Array.from(offsets)
+	uploadRowOffsets(offsets: Float32Array, first = 0): void {
+		this.offsets.set(offsets, first)
 		this.stale = true
 	}
 
@@ -328,7 +337,7 @@ export class Canvas2dRenderer implements SceneRenderer {
 	): void {
 		const spans = this.traceSpans
 		if (!spans) return
-		const points = tracePoints(row, spans, params, binCount)
+		const points = tracePoints(row, spans, params, binCount, this.points)
 		if (points.length < 2) return
 		const ctx = this.ctx
 		const c = rampIndex * 4

@@ -484,6 +484,21 @@ describe("the audit reads operations concurrently, bounded by recording activity
 })
 
 describe("the other recordings' bytes are walked, not per admission", () => {
+	it("never walks evidence to count recordings at admission", async () => {
+		const root = await newRoot()
+		const s = newStore()
+		const folder = join(root, "evidence", s.discoveryId)
+		await mkdir(folder, { recursive: true })
+		await chmod(folder, 0o000)
+		try {
+			const life = await start(root, s)
+			expect((await life.record()).outcome).toBe("finalized")
+			await life.evidence.stopAnalog()
+		} finally {
+			await chmod(folder, 0o755)
+		}
+	})
+
 	it("counts them at the first admission, then from the cache until retention walks again", async () => {
 		const root = await newRoot()
 		const s = newStore()

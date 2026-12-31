@@ -18,6 +18,7 @@ import { observeStartupLocks } from "./utils/lock-owner.js"
 import { OperatorDataError } from "./operator-data/schema.js"
 import { formatStartupFailure } from "./utils/startup-failure.js"
 
+import { LegacyBrowserPolicy } from "./access/legacy-browser.js"
 import { openAccessRuntime } from "./access/runtime-context.js"
 import { createAnalogLiveRunner } from "./core/iq-capture/analog-live.js"
 import type { NamedAccessRuntimeContext } from "./access/runtime-context.js"
@@ -130,6 +131,11 @@ import type {
 	ProviderLifetime,
 } from "./core/channelizer/settlement-observer.js"
 import { ScannerLifecycleOwner } from "./core/scanner/channel/consumer-lifecycle.js"
+import {
+	ScannerPersistence,
+	startupStateIssue,
+} from "./core/scanner/store/persistence.js"
+import * as backup from "./core/state-backup.js"
 import { ScannerService } from "./core/scanner/scanner-service.js"
 import { settleLinkOf } from "./core/spectrum/network-settle.js"
 import {
@@ -151,6 +157,7 @@ import { createBandPlanUrlFetcher } from "./core/bandplan-url/fetch.js"
 import {
 	BANDPLAN_URL_IMPORT_HOSTS,
 	RECORDINGS_REQUIRES_ACCESS,
+	RECORDING_KEEPS_FILE_NAME,
 } from "@wavekit/api-types"
 import { APP_VERSION } from "./api/routes/health.js"
 import { DecoderRegistry } from "./decoders/registry.js"
@@ -714,7 +721,10 @@ export function decoderPolicyTimer(
 export function decoderSettingsPort(
 	decoderManager: Pick<
 		DecoderManager,
-		"getStatus" | "stageDecoderOptions" | "isRestartPending"
+		| "getStatus"
+		| "stageDecoderOptions"
+		| "isRestartPending"
+		| "channelListRefusal"
 	>,
 ): DecoderSettingsManagerPort {
 	return {
@@ -722,6 +732,7 @@ export function decoderSettingsPort(
 			const status = decoderManager.getStatus(id)
 			return status === undefined ? undefined : toApiDecoderStatus(status)
 		},
+		channelListRefusal: id => decoderManager.channelListRefusal(id),
 		stageDecoderOptions: (id, options) =>
 			decoderManager.stageDecoderOptions(id, options),
 		isRestartPending: id => decoderManager.isRestartPending(id),
@@ -1059,12 +1070,15 @@ export function createScannerRuntimePhases(
 async function main(): Promise<void> {
 	// Step 1: Load configuration (Requirement 12.1)
 	const config = loadConfig()
+	const scannerDir =
+		config.scanner.storage.dir || join(config.stateDir, "scanner")
+	let stateIssue = await startupStateIssue(scannerDir)
 
 	// Step 2: Create logger
 	const loggerConfig: { level: typeof config.logging.level; dir?: string } = {
 		level: config.logging.level,
 	}
-	if (config.logging.dir !== undefined) {
+	if (!stateIssue && config.logging.dir !== undefined) {
 		loggerConfig.dir = config.logging.dir
 	}
 	const logger = createLogger(loggerConfig)
@@ -1359,8 +1373,46 @@ async function main(): Promise<void> {
 			process.on("SIGINT", signal)
 		}
 
+		// A previous owner may have upgraded while we waited for the private lock.
+		if (protectedMode) stateIssue ??= await backup.readMarkerIssue(scannerDir)
+		const persistence = new ScannerPersistence({
+			dir: scannerDir,
+			logger,
+			now: Date.now,
+			canPrune: () => !lostOwnership(),
+		})
+		const reading = new AbortController()
+		admissionGates.push(() => reading.abort())
+		stateIssue ??= await persistence.checkHistory(reading.signal)
+		checkpoint()
+		let startupBackup: backup.StateBackupOutcome | undefined
+		if (!stateIssue) {
+			try {
+				startupBackup = await backup.prepareStateForStartup({
+					dir: scannerDir,
+					logger,
+					now: Date.now,
+					requireMarker: true,
+					protectedMode,
+					keepsFile: join(config.stateDir, RECORDING_KEEPS_FILE_NAME),
+				})
+				if (
+					startupBackup.kind === "skipped" ||
+					startupBackup.kind === "pending"
+				)
+					stateIssue = "state-marker-unavailable"
+			} catch {
+				stateIssue = "state-marker-unavailable"
+			}
+		}
+		if (stateIssue)
+			log.warn({ code: stateIssue }, backup.STATE_ISSUES[stateIssue])
+		const readOnly = stateIssue !== undefined
+		checkpoint()
+
 		// Step 4: Initialize core components
 		const sourceManager = new SourceManager(logger, {
+			readOnly,
 			signalFlatThresholdDbfs: config.health?.signalFlatThresholdDbfs,
 			signalFlatHoldMs: config.health?.signalFlatHoldMs,
 			// Paused feeds persist in <stateDir>/source-feed.json across restarts.
@@ -1384,6 +1436,7 @@ async function main(): Promise<void> {
 		}
 		let identityPoller: SdrHostPoller | undefined
 		const receiverState = new ReceiverLearnedState({
+			readOnly,
 			stateDir: config.stateDir,
 			logger,
 			tracked: receiverTracked,
@@ -1480,6 +1533,7 @@ async function main(): Promise<void> {
 		wireReceiverStatus(sourceManager, receiverState, tunerController)
 		// Per-band gain: tuner.bandGain, replaced by <stateDir>/tuner-band-gain.json once PUT.
 		const bandGain = new BandGainSettingsService({
+			readOnly,
 			stateDir: config.stateDir,
 			config: config.tuner.bandGain,
 			logger,
@@ -1498,6 +1552,9 @@ async function main(): Promise<void> {
 			config.access,
 			legacyAudioOrigin,
 		)
+		const legacyOptions = access
+			? {}
+			: { legacyPolicy: new LegacyBrowserPolicy(config.api.cors.origins) }
 		const liveDemod = new LiveDemodulator(
 			logger,
 			sourceManager,
@@ -1509,7 +1566,7 @@ async function main(): Promise<void> {
 							httpAccess: access.analogAudio,
 							httpHost: config.access.audio.analog.bindHost,
 						}
-					: {}),
+					: legacyOptions),
 				...(liveDemodOrigin !== undefined
 					? { publicOrigin: liveDemodOrigin }
 					: {}),
@@ -1535,7 +1592,7 @@ async function main(): Promise<void> {
 						publicOrigin: config.access.publicOrigins.digitalAudio,
 						httpHost: config.access.audio.digital.bindHost,
 					}
-				: {},
+				: legacyOptions,
 		)
 		admissionGates.push(() => digitalVoice.shutdownAdmission())
 		own(50, () => digitalVoice.destroy())
@@ -1589,11 +1646,12 @@ async function main(): Promise<void> {
 			_location: { lat: number; lon: number } | null,
 		): { cleared: boolean } => ({ cleared: false })
 		const stationService = await openStationService({
+			readOnly,
 			config,
 			region: bandRegion.code,
 			stateDir: config.stateDir,
 			logger,
-			writable: protectedMode || !STATION_WRITE_REQUIRES_ACCESS,
+			writable: !readOnly && (protectedMode || !STATION_WRITE_REQUIRES_ACCESS),
 			onLocationChange: location => applyStationLocation(location),
 		})
 		own(12, () => stationService.close())
@@ -1752,6 +1810,7 @@ async function main(): Promise<void> {
 		)
 		const resolvedModes = modeBinding.resolvedModes
 		const decoderSettings = await openDecoderSettingsService({
+			readOnly,
 			configs: catalogue,
 			stateDir: config.stateDir,
 			logger,
@@ -1799,9 +1858,14 @@ async function main(): Promise<void> {
 			},
 			bandOverrides,
 		)
+		decoderManager.setPlacementVoice(digitalVoice)
 		decoderManager.setEfficiencyBudgetService(budget)
 
 		runtimeDecoders = decoderManager
+		await decoderManager.loadDigitalMemory(
+			config.stateDir,
+			() => readOnly || lostOwnership(),
+		)
 		// WG8 req 2.4: PATCH stages effective option values on the manager (next start)
 		decoderSettings.setManager(decoderSettingsPort(decoderManager))
 
@@ -1987,11 +2051,15 @@ async function main(): Promise<void> {
 			logger,
 			protection: lateBoundRecordingProtection(() => recordingKeeps),
 			activityEventId: key => recordingLinks?.activityEventId(key) ?? null,
+			recordingLinkRefused: key =>
+				recordingLinks?.recordingLinkRefused(key) === true,
+			recordingMeasurements: key => recordingLinks?.recordingMeasurements(key),
 		})
 		// WG9 req 2.3-2.5: the keep store (<stateDir>/recording-keeps.json), loaded in both modes
 		// before any decoder exists, so no pruner runs while it loads; a bad file leaves it failed
 		// (everything protected). Keep, unkeep and delete routes are mounted in protected mode only.
 		const keeps = await openRecordingKeepService({
+			readOnly,
 			stateDir: config.stateDir,
 			inventory: recordingInventory,
 			logger,
@@ -2014,6 +2082,20 @@ async function main(): Promise<void> {
 			decoderSettings,
 			catalogue,
 		)
+		if (readOnly) {
+			for (const [i, decoder] of effectiveDecoders.entries()) {
+				if (decoder.type !== "dsd-fme") continue
+				const options = decoder.options
+				effectiveDecoders[i] = {
+					...decoder,
+					options: {
+						...options,
+						enablePerCallRecording: false,
+						...(options["output"] === "wav" ? { output: "null" } : {}),
+					},
+				}
+			}
+		}
 		let decoderConfigs: DecoderConfig[] = effectiveDecoders
 		try {
 			decoderConfigs = await prepareDecoderVoice(
@@ -2022,6 +2104,8 @@ async function main(): Promise<void> {
 				catalogueIds,
 				unavailable,
 			)
+			decoderConfigs =
+				await digitalVoice.prepareRecordingOutputs(decoderConfigs)
 			checkpoint()
 		} catch (err) {
 			if (stopping) throw err
@@ -2060,7 +2144,7 @@ async function main(): Promise<void> {
 		// WG10 req 1.9: interrupted recording deletes, swept after the keep service resolved and
 		// the decoders exist, before any decoder or the scanner starts. Protected mode only (the
 		// delete routes exist only there); the keep service's state() is the readiness proof.
-		if (protectedMode) {
+		if (protectedMode && !readOnly) {
 			await sweepRecordingDeleteLeftovers({
 				dsdFmeDirs: recordingDsdFmeDirs(decoderManager, dvCallsDir).map(
 					d => d.dir,
@@ -2106,6 +2190,9 @@ async function main(): Promise<void> {
 		const dataGate = createDataDecodeGate()
 		const activity = startActivityLifecycle({
 			...activityConfigOptions(config.activity),
+			enabled:
+				config.activity.enabled &&
+				(!readOnly || stateIssue === "state-unreadable"),
 			stateDir: config.stateDir,
 			logger,
 			setPublisher: publish => {
@@ -2117,12 +2204,9 @@ async function main(): Promise<void> {
 			onEnvelope: env => {
 				dataGate.noteEnvelope(env)
 			},
-			// A call links to its file only where the catalogue lists it (configured dsd-fme
-			// decoders, never scanner probes).
-			callRecordings: decoderId =>
-				recordingDsdFmeDirs(decoderManager).some(
-					d => d.decoderId === decoderId,
-				),
+			// Native lookup has no call identity. Only the completed-call linker
+			// below may attach a new file. Existing links still load from Activity.
+			callRecordings: null,
 			// A scanner probe's reception carries its discovery's channel (memory only; the
 			// scanner is constructed after Activity starts, so early receptions carry none).
 			channel: activityProbeChannel(() => scanner),
@@ -2144,7 +2228,7 @@ async function main(): Promise<void> {
 		const dvCallRecorder = dvCalls.createDvCallRecorderWiring({
 			config: digitalVoiceConfig.recordCalls,
 			stateDir: config.stateDir,
-			tapSource: dvCalls.dvCallTapSourceOf(digitalVoice),
+			tapSource: readOnly ? null : dvCalls.dvCallTapSourceOf(digitalVoice),
 			inventory: recordingInventory,
 			ingress: createCallRecordingLinker({
 				callRecordings: id =>
@@ -2181,13 +2265,11 @@ async function main(): Promise<void> {
 		let iqCapture: IqCaptureService | null = null
 		// Shared by replay admission and identify; created with the capture service.
 		let analogTrial: AnalogTrialRunner | undefined
-		{
+		if (!readOnly) {
 			const service = createIqCaptureService({
 				config: config.scanner.iqCapture,
 				trialOnly: !config.scanner.iqCapture?.enabled,
-				storageRoot: resolve(
-					config.scanner.storage.dir || join(config.stateDir, "scanner"),
-				),
+				storageRoot: resolve(scannerDir),
 				protectedMode,
 				logger,
 			})
@@ -2206,6 +2288,9 @@ async function main(): Promise<void> {
 		try {
 			scannerConstructionStarted = true
 			scanner = new ScannerService({
+				stateIssue,
+				persistence,
+				startupBackup,
 				settings: scannerSettings,
 				...txComposition.scanner,
 				learnedState: (store, gated, writable) =>
@@ -2630,7 +2715,7 @@ async function main(): Promise<void> {
 				stateDir: config.stateDir,
 				localDb: config.aircraftInfo.localDb,
 				rateLimitMs: 1000, // 1 request per second
-				enabled: true,
+				enabled: !readOnly,
 			},
 			logger,
 		)
@@ -2761,6 +2846,7 @@ async function main(): Promise<void> {
 		)
 		own(8, () => decoderProvenance.dispose())
 		ambientProvenance = decoderProvenance.lookup
+		decoderManager.callProvenance = decoderProvenance.lookup
 
 		// Activity (started before the scanner, above) resolves provenance through this lookup.
 		checkpoint()
@@ -2809,7 +2895,7 @@ async function main(): Promise<void> {
 				region: bandRegion.code,
 				effectiveCountry: stationService.identity().effectiveCountry,
 			},
-			writable: protectedMode,
+			writable: protectedMode && !readOnly,
 			// WG6 req 5: URL import and update checks; the service turns them off unless writable
 			// (protected mode), so the legacy service advertises `urlImportHosts: []`.
 			urlFetcher: createBandPlanUrlFetcher({
@@ -2839,6 +2925,7 @@ async function main(): Promise<void> {
 				...txComposition.api,
 				...(access ? { access } : {}),
 				activity: activity.api,
+				stateIssue,
 				station: stationService.identity(),
 				stationService,
 				// WG8 req 2: mounted by the server only in protected mode (the access controller)
@@ -2890,7 +2977,7 @@ async function main(): Promise<void> {
 				...(accessBootstrap ? { accessBootstrap } : {}),
 				...(config.access.mode === "protected"
 					? { publicOrigins: config.access.publicOrigins }
-					: {}),
+					: legacyOptions),
 			},
 		)
 
@@ -2901,7 +2988,7 @@ async function main(): Promise<void> {
 		admissionGates.push(() => apiServer.stopAdmission())
 		own(10, () => apiServer.stop())
 
-		if (protectedMode) {
+		if (protectedMode && !readOnly) {
 			let acquisition: "pending" | "acquired" | "rejected" = "pending"
 			let operatorData: OperatorDataService | undefined
 			let mounted = false

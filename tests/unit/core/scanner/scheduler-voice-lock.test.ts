@@ -192,8 +192,12 @@ describe("a plan change while a voice hold is owed its sweep", () => {
 		const after = d.visits.slice(leftAt)
 		const secondHold = after.findIndex(held)
 		expect(after[secondHold]!.centreHz).toBe(wide[1])
-		const before = new Set(after.slice(0, secondHold).map(v => v.centreHz))
-		expect(before).toEqual(new Set([wide[0], wide[2]]))
+		// New ranges restart the pass at the first hop, so the locked hop may be passed over
+		// once, without a hold. Every other hop is still seen before it holds again.
+		expect(after.slice(0, secondHold).map(v => v.centreHz)).toEqual([
+			...wide,
+			wide[0],
+		])
 	})
 
 	it("splitting the held hop: both parts owe each other and the rest, and neither is revisited or held first", () => {
@@ -315,7 +319,7 @@ describe("a plan change while a voice hold is owed its sweep", () => {
 describe("a recording that voices after the keep, with a known carrier in its window", () => {
 	const HZ_TRACK = 149.9 * MHZ
 	const HZ_OTHER = 150.1 * MHZ
-	/** L on 3 hops (docs/SCANNER.md): 28 000 − 4600 − 5000. */
+	/** L on 3 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 4600 − 5000. */
 	const L3 = 18_400
 	const sighting = (id: string, hz: number): TrackSnapshot => ({
 		...makeTrack({ id, centreHz: hz, startedAt: 0 }),

@@ -21,6 +21,7 @@
  * - 16.3: Return compatibility error if decoder input type doesn't match source kind
  */
 
+import { decoderInputMismatch } from "./decoder-input.js"
 import { EventEmitter } from "node:events"
 import { AsyncLocalStorage } from "node:async_hooks"
 import * as net from "node:net"
@@ -246,6 +247,7 @@ export interface SourceFeedResult {
 }
 
 export interface SourceManagerOptions {
+	readOnly?: boolean
 	/** Signal-flat threshold in dBFS (default SIGNAL_FLAT_THRESHOLD_DBFS). */
 	signalFlatThresholdDbfs?: number | undefined
 	/** Signal-flat hold time in ms (default SIGNAL_FLAT_HOLD_MS). */
@@ -624,6 +626,7 @@ export class SourceManager extends EventEmitter {
 	 * A repeated pause or resume writes again even when the in-memory set did not change.
 	 */
 	private feedsUnsaved = false
+	private readonly readOnly: boolean
 	/** Generation of the latest write; only its outcome sets `feedsUnsaved`. */
 	private feedSaveGeneration = 0
 	/** The receiver status per source (setReceiverStatusSource). */
@@ -651,6 +654,7 @@ export class SourceManager extends EventEmitter {
 		this.intake.attach?.({
 			onIntakeGap: (socket, gap) => this.onIntakeGap(socket, gap),
 		})
+		this.readOnly = options.readOnly === true
 		this.feedPersistence =
 			options.feedPersistence ??
 			(options.stateDir !== undefined
@@ -2807,6 +2811,7 @@ export class SourceManager extends EventEmitter {
 	 * store serialises writes in call order, so the latest generation settles last.
 	 */
 	private async persistFeeds(): Promise<boolean> {
+		if (this.readOnly) return false
 		if (this.feedPersistence === null) return true
 		await this.loadFeeds()
 		const generation = ++this.feedSaveGeneration
@@ -3921,7 +3926,7 @@ export class SourceManager extends EventEmitter {
 	 *
 	 * Compatibility rules:
 	 * - audio_pcm decoder input matches audio_pcm source kind
-	 * - iq decoder input matches iq source kind
+	 * - iq decoder input requires an iq source delivering U8_IQ
 	 * - external decoder input is always compatible (decoder manages its own source)
 	 *
 	 * @param sourceId - Source ID to check
@@ -3930,15 +3935,10 @@ export class SourceManager extends EventEmitter {
 	 */
 	isCompatible(sourceId: string, decoderCaps: DecoderCaps): boolean {
 		const sourceCaps = this.getCaps(sourceId)
-		if (!sourceCaps) return false
-
-		// External decoders manage their own sources, always compatible
-		if (decoderCaps.input === "external") {
-			return true
-		}
-
-		// Check input type matches source kind
-		return decoderCaps.input === sourceCaps.kind
+		return (
+			!!sourceCaps &&
+			decoderInputMismatch(decoderCaps.input, sourceCaps) === null
+		)
 	}
 
 	/**
@@ -3986,7 +3986,9 @@ export class SourceManager extends EventEmitter {
 			throw new SourceCompatibilityError(
 				sourceId,
 				decoderId,
-				`Decoder input type '${decoderCaps.input}' does not match source kind '${state.config.caps.kind}'`,
+				decoderCaps.input === "iq" && state.config.caps.kind === "iq"
+					? `IQ decoder requires U8_IQ, source provides ${state.config.caps.format}`
+					: `Decoder input type '${decoderCaps.input}' does not match source kind '${state.config.caps.kind}'`,
 			)
 		}
 

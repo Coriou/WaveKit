@@ -35,6 +35,7 @@ import type {
 	PagedFeedState,
 } from "./paged-feed.ts"
 import { PagedFeed } from "./paged-feed.ts"
+import { noteRecordingItems } from "./recording-names.ts"
 import type { RecordingReadiness } from "./recording-readiness.ts"
 import { recordingReadiness } from "./recording-readiness.ts"
 import { Store } from "./store.ts"
@@ -107,6 +108,14 @@ const itemSchema = z
 		decoderId: nullableString,
 		discoveryId: nullableString,
 		startedAtLocal: nullableString,
+		content: z.string().min(1).optional().catch(undefined),
+		signal: z
+			.object({
+				startedAt: z.string().datetime(),
+				durationMs: z.number().int().nonnegative(),
+			})
+			.optional()
+			.catch(undefined),
 		durationMs: z.number().nullable().catch(null),
 		callType: z.enum(["group", "private", "unit"]).nullable().catch(null),
 		talkgroup: nullableString,
@@ -404,6 +413,7 @@ export class RecordingsStore extends PagedFeed<
 				this.readiness.listed(
 					items.flatMap(i => (i.key ? [i.id, i.key] : [i.id])),
 				)
+				noteRecordingItems(items)
 				const d = page.data
 				const counts =
 					(d.counts as RecordingInventoryCounts | undefined) ?? null

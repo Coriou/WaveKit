@@ -223,9 +223,7 @@ describe("Details: identifiers", () => {
 	})
 
 	it("are collapsed by default, each with a fixed-width copy icon button", () => {
-		const html = renderToStaticMarkup(
-			createElement(Details, { t: dto({}), fileUrl: null }),
-		)
+		const html = renderToStaticMarkup(createElement(Details, { t: dto({}) }))
 		expect(html).toMatch(/<details class="wkt-idents">/)
 		expect(html).not.toMatch(/<details class="wkt-idents" open/)
 		expect(html).toContain("Identifiers · 7")
@@ -247,9 +245,7 @@ describe("Details: the stored JSON", () => {
 			getItem: () => "1",
 			setItem: () => undefined,
 		})
-		const html = renderToStaticMarkup(
-			createElement(Details, { t: dto({}), fileUrl: null }),
-		)
+		const html = renderToStaticMarkup(createElement(Details, { t: dto({}) }))
 		expect(html).toMatch(/<details class="wkt-details" open/)
 		expect(html).toMatch(
 			/<details class="wkt-idents wkt-raw"><summary>Stored JSON<\/summary><\/details>/,

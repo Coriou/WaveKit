@@ -61,18 +61,19 @@ function callEnd(
 		evidence?: boolean | null
 	} = {},
 ): DecodeEnvelope {
-	const protocol = patch.protocol === undefined ? "p25p1" : patch.protocol
+	const protocol = patch.protocol === undefined ? "ysf" : patch.protocol
 	const base = envelope({
 		decoderId: patch.decoderId ?? "dsd-a",
 		outputType: "call_end",
-		protocol: "p25",
+		protocol: protocol ?? "ysf",
 		category: "voice",
 		entityKey: "talkgroup:9",
-		title: "P25 TG 9 from 2001",
+		title: "TG 9 from 2001",
 		fields: [{ key: "talkgroup", label: "Talkgroup", value: 9 }],
 		decodedData: {
 			callId,
 			...(protocol !== null ? { protocol } : {}),
+			encrypted: false,
 			...(patch.known !== null ? { encryptionKnown: patch.known ?? true } : {}),
 			...(patch.evidence !== null
 				? { clearEvidence: patch.evidence ?? true }
@@ -152,6 +153,65 @@ describe("recording links in the store", () => {
 		expect(store.recordingEventId?.(KEY_A)).toBe(linked.eventId)
 		expect(events.map(e => [e.recordingId, e.linked])).toEqual([[KEY_A, true]])
 		await q.close()
+	})
+
+	it("a refused late ref survives for cleanup but cannot match a key search or replay", async () => {
+		const stateDir = await tempDir()
+		const store = await openStore({ stateDir })
+		const query = { refs: [{ type: "recordingId" as const, value: KEY_A }] }
+		const q = service(store)
+		const { replayCursor } = await q.search({ query })
+		const good = callEnd("good")
+		const refused = callEnd("refused", { known: false })
+		try {
+			store.admit(good, undefined, { id: KEY_A, durationMs: 2000 })
+			store.admit(refused)
+			store.link?.({
+				type: "link-call",
+				decoderId: "dsd-a",
+				callId: "refused",
+				recording: { id: KEY_A, durationMs: 1500 },
+			})
+			expect(store.recordingLinkRefused?.(KEY_A)).toBe(true)
+			expect((await rows(store.dbPath))[1]?.refs).toContain(
+				`recordingId:${KEY_A}`,
+			)
+			const page = await q.search({ query, limit: 1 })
+			expect(page.items.map(row => row.eventId)).toEqual([good.eventId])
+			expect(page.nextPageToken).toBeNull()
+			const scoped = { ...query, channelHz: 1090 }
+			const facets = await q.facets({ query: scoped, dimensions: ["category"] })
+			expect(facets.scanned).toBe(1)
+			const hidden = await q.search({ query: { ...query, hasRecording: false } })
+			expect(hidden.items).toEqual([])
+			const seen: string[] = []
+			let through = ""
+			const handle = q.replay(
+				{ query, cursor: replayCursor },
+				{
+					send(frame) {
+						if (frame.type === "records")
+							seen.push(...frame.items.map(row => row.eventId))
+						if (frame.type !== "reset") through = frame.scannedThrough
+						return true
+					},
+				},
+			)
+			await expect.poll(() => through).toBe(store.identity().committedMax)
+			handle.stop()
+			expect(seen).toEqual([good.eventId])
+		} finally {
+			await q.close()
+		}
+		await store.close()
+		const reopened = service(await openStore({ stateDir }))
+		try {
+			const result = await reopened.search({ query })
+			expect(result.items.map(row => row.eventId)).toEqual([good.eventId])
+			expect((await reopened.search({ query: {} })).items).toHaveLength(2)
+		} finally {
+			await reopened.close()
+		}
 	})
 
 	it("a late file links its call's row still queued in place: one row, stored with the link", async () => {
@@ -456,7 +516,7 @@ describe("recording links in the store", () => {
 			protocol: "dmr",
 		})
 		const dmrName = callEnd("call-21", { wavFile: `/c/${DMR_NAME}` })
-		const dmrRowP25Name = callEnd("call-22", {
+		const dmrRowYsfName = callEnd("call-22", {
 			wavFile: `/c/${NAME_A}`,
 			protocol: "dmr",
 		})
@@ -465,21 +525,25 @@ describe("recording links in the store", () => {
 			protocol: null,
 		})
 		const unnamed = callEnd("call-24", { wavFile: `/c/${UNNAMED}` })
-		// A late file of a DMR call, and a DMR call's late P25-named file.
+		// A late file of a DMR call, and a DMR call's late YSF-named file.
 		const dmrPending = callEnd("call-25", { protocol: "dmr" })
 		const dmrLate = callEnd("call-25", {
 			wavFile: `/c/${NAME_B}`,
 			late: true,
 		})
+		const mismatch = callEnd("call-27", { protocol: "dstar" })
+		const lateYsf = callEnd("call-27", { wavFile: `/c/${NAME_A}`, late: true })
 		const clear = callEnd("call-26", { wavFile: `/c/${NAME_B}` })
 		const all = [
 			dmrRow,
 			dmrName,
-			dmrRowP25Name,
+			dmrRowYsfName,
 			noProtocol,
 			unnamed,
 			dmrPending,
 			dmrLate,
+			mismatch,
+			lateYsf,
 			clear,
 		]
 		for (const e of all) {
@@ -508,23 +572,32 @@ describe("recording links in the store", () => {
 	it("the backfill links no P25 call whose row does not say it clear (a store written before the per-call rule)", async () => {
 		const stateDir = await tempDir()
 		const first = await openStore({ stateDir })
-		const unknown = callEnd("call-30", { wavFile: `/c/${NAME_A}`, known: null })
+		const unknown = callEnd("call-30", {
+			protocol: "p25p1",
+			wavFile: `/c/${NAME_A}`,
+			known: null,
+		})
 		const notKnown = callEnd("call-31", {
+			protocol: "p25p1",
 			wavFile: `/c/${NAME_A}`,
 			known: false,
 		})
 		// A late file whose call row never said it clear.
-		const pendingUnknown = callEnd("call-32", { known: null })
+		const pendingUnknown = callEnd("call-32", { protocol: "p25p1", known: null })
 		const lateOfUnknown = callEnd("call-32", {
 			wavFile: `/c/${NAME_A}`,
 			late: true,
 		})
 		// encryptionKnown true from an older rule, without the call's own clear print.
 		const unproven = callEnd("call-34", {
+			protocol: "p25p1",
 			wavFile: `/c/${NAME_A}`,
 			evidence: null,
 		})
-		const pendingUnproven = callEnd("call-35", { evidence: null })
+		const pendingUnproven = callEnd("call-35", {
+			protocol: "p25p1",
+			evidence: null,
+		})
 		const lateOfUnproven = callEnd("call-35", {
 			wavFile: `/c/${NAME_A}`,
 			late: true,

@@ -60,7 +60,7 @@ Condensed + Noto Sans, Tabler-based icons).
 
 | Board | What it is | State |
 | --- | --- | --- |
-| C · Immersive | **Chosen shell.** Full-bleed spectrum, floating glass islands. Tweaks `openDrawer`, `loading` (the drawer and pane skeleton, brief / hold) and `pairing` (the Pair this browser chip: whole in the Tuner–Receiver gap, title only when tight, under the top row beside a full-height drawer, above the bottom row when narrow; `sheet` / `sheet error` open the pairing sheet: code, optional name, Pair, a used-code error), `updateToast` ("WaveKit was updated · Reload", kept until used). The tuned card is 340 px, as wide as Listen; a recording Listen saves toasts its file name | Active |
+| C · Immersive | **Chosen shell.** Full-bleed spectrum, floating glass islands. Tweaks `openDrawer`, `loading` (the drawer and pane skeleton, brief / hold) and `pairing` (the Pair this browser chip: whole in the Tuner–Receiver gap, title only when tight, under the top row beside a full-height drawer, above the bottom row when narrow; `sheet` / `sheet error` open the pairing sheet: code, optional name, Pair, a used-code error; the app itself asks for the code on a page of its own, `connection/PairPage.tsx`), `updateToast` ("WaveKit was updated · Reload", kept until used). The tuned card is 340 px, as wide as Listen; a recording Listen saves toasts its file name | Active |
 | Spectrum + waterfall | Live mock with every decoded signal type at a realistic frequency: zoom, pan, retune past the capture edge, drag VFO / band edges, saved-frequency tags, squelch line. A click tunes where it lands at the zoom's precision (a signal within 4 px wins). Band ruler under the lanes (8 captures up to the whole tuner range: band plan, heard density, saved dots, the view window, the tuned tick; press or drag goes there) ending with the one zoom (− Fit +; past Fit, − widens the ruler). Dragging past the capture slides the view at once and the receiver follows one retune at a time (`retuneMs`); what no frame covers yet is hatched (`dragDemo`). Follows the ground; Match-accent waterfall plus Amber / Mono / Classic; `paperRamp` tweak to pick the Paper ramp | Active |
 | Tuned-signal card | What is on the tuned frequency: one anatomy for every signal type | Active, reworked |
 | Tuned card, every signal type | Gallery of the card for all 18 mocked signals (voice, fleets, messages, sensors, audio only, unknown) | Active |
@@ -571,7 +571,7 @@ Condensed + Noto Sans, Tabler-based icons).
   - *Drawers overlay, full height:* Activity, Scanner, Recordings and Settings float over
     the plot's right side from the top gutter to the bottom gutter. The plot stays
     full-bleed; only the Receiver island and the tuned card slide left to clear the drawer.
-    Width 420 px by default, resizable from the left edge (360–640 px), remembered. (A
+    One width for all of them, never resized by hand (owner, 2026-12-30; see "Layout: rails and stage"). (A
     "dock + reflow" version, where the plot shrank to the remaining width, was built and
     dropped by the owner the same day: pushing the whole tuner felt worse.)
   - *Dock:* Spectrum · Activity · Scanner · Recordings │ Map │ Search · Settings. Map is the
@@ -1115,9 +1115,16 @@ Condensed + Noto Sans, Tabler-based icons).
     room for the expanded card on its anchor it shows its minimised line there, instead of
     jumping to another anchor; it still hides at 1100 px and below and under covering surfaces.
   - The *stage* between the rails takes the drawers. From 1100 px a drawer is a column under the
-    Receiver (top 88 on the default rail), as wide as wanted up to 640 px and never into the player
-    storey; its foot reaches the window edge when it clears the dock by a gutter, else it stands on
-    the bottom rail. Expanded Activity, an attached pane, any drawer below 1100 px and the phone
+    Receiver (top 88 on the default rail). **One footprint for every drawer (owner, 2026-12-30):**
+    it takes the whole width from a gutter right of the dock to the window's margin and runs down to
+    the window's edge, whatever it holds, over the spectrum or the map, with its pane open or not.
+    Where the dock leaves less than 360 px there (windows under about 1290 px) it is 420 px wide and
+    stands on the bottom rail. The per-drawer widths and the resize grip are gone: *why:* four drawers
+    with their own widths and feet read as four designs, and a pane that moved its drawer felt broken.
+    The dock keeps one width for that: the active view's button is as wide for Map as for Spectrum.
+    The pane fills everything left of the column, joined to it: where the two share a top or a foot
+    the column's corner is square, and where the column runs on past the pane the inner corner is a
+    16 px curve. Expanded Activity, an attached pane, any drawer below 1100 px and the phone
     sheet are covering surfaces: from 16 px under the top rail to 16 px above the stack (182 px
     off the bottom with the player, 96 without). The pane attaches left of the column when it has
     the player storey's width (560 px), else a push-in pane becomes a screen in the drawer.
@@ -1201,19 +1208,20 @@ Condensed + Noto Sans, Tabler-based icons).
     else above the stack; a drawer column over it stands a gutter above the attribution line. The
     layer rail stands under the Receiver (under the strip when one shows), its side panel (the
     selection, the overlays menu) 10 px left of it and the station chip centred left of both, all
-    clamped above the corner and the stack. A drawer opening never moves any of it: the stage
-    chrome within a gutter of a drawer, pane or sheet waits out of sight, and the corner keeps its
-    rectangle (1280×800 with Activity open: the Live chip at 1200,740, clear of the dock). The
+    clamped above the corner and the stack. A drawer opening moves one part of it: the corner steps
+    left of a drawer column, a gutter above the stack, so the attribution stays readable and the
+    column is the same over either view (1280×800 with Activity open: the Live chip at 764,660). The
+    stage chrome within a gutter of a drawer, pane or sheet waits out of sight. The
     tuned card's anchors and the map's own label placement keep off all of it. The pointer's
     hover tip and the cluster chooser are popovers at the pointer, like island panels.
 
   Expected numbers: 1440×900 Receiver 1124,16; dock 474,820 492×64 (1280×800 452,720; 1100×800
   452,720 448×64); player 16,734 560×70; card
-  16,278 (expanded 440) or 16,666 (line); Activity column 1004,88 420×796; expanded Cards 16,88
+  16,278 (expanded 440) or 16,666 (line); every drawer column 982,88 442×796; expanded Cards 16,88
   1408×630. 390×844: Receiver 16,80; player 16,678 358×70; sheet 16,152 358×510. Deviations from
   the design sketch: a two-line status item is 52 px tall in the strip too (the sketch said 54);
-  the drawer column caps its width by the player storey whether or not a recording plays, so
-  playback never resizes a drawer; the pane starts under the top rail like the other covering
+  playback never resizes a drawer (its column keeps clear of the player storey whether or not a
+  recording plays); the pane starts under the top rail like the other covering
   surfaces (under the Tuner's hold row too). Frame elements carry no position transition. What
   does move, exactly: the card's home by the player's height and a gutter (stated above), a card on
   a centre or right anchor stepping left of a drawer column, the map's stage chrome under the strip
@@ -1246,6 +1254,14 @@ Condensed + Noto Sans, Tabler-based icons).
   calls behind one adapter; the core serves the same DTO at `GET /api/transmissions/:ref`, and the
   view reads only its `copy` links from it so far. *Why:* the user's question about one over ("which tone was it?") had
   no place to be answered, and every door led to a place instead of the thing.
+- **The Transmission view, simple first (2026-12-30).** Replaces the sections of 2026-11-23, one page
+  for an analog transmission and a digital call: what and when, small, over the frequency or the saved
+  name, large; the player; three equal actions (Keep, Download, Tune); the facts as tiles (Tone always
+  for analog FM, Signal with bars when measured, Talkgroup and Radio for a call); the Conversation;
+  This channel, two rows that say what they open (**Everything heard here**, **What the scanner
+  found**) instead of History and Open in Scanner; **Technical details**, collapsed, holds every other
+  fact (ended, why kept, ids, JSON). *Why:* the owner found the page crowded and two of its three
+  doors unclear; tone, strength and download are what a listener comes for.
 - **One player model (2026-11-23).** The dock is the one transport and never shrinks under an open
   row: an expanded Recordings row, an open Activity event and the Transmission view only drive it
   (their disc toggles it, their waveform seeks it; no surface holds row state in the player any
@@ -1297,7 +1313,7 @@ Condensed + Noto Sans, Tabler-based icons).
 - Scanner listen-scan (S3, "Scan a list"), right-click signal menu with Identify first,
   the `I` key in the keymap pass.
 - Scanner follow-ups (2026-10-12): confirm Follow hits (default on for voice incl. Airband AM?);
-  hop size copy: the canvas uses 1.5 MHz hops (19 for 146–174) while SCANNER.md says about 80 % of the
+  hop size copy: the canvas uses 1.5 MHz hops (19 for 146–174) while [sweep planning](../engineering/scanner-rules.md#sweep) uses up to 80 % of the
   sample rate (≈1.9 MHz at 2.4 MS/s): the real app shows `POST /api/scanner/plan` numbers; should the
   running pane title read "Watching PMR446"? Should the hold row also say "receiver at 446.100"?
 - Band plans follow-ups (2026-10-12): approve the `--wk-grp-*` hues; when the country has no pack
@@ -1320,8 +1336,7 @@ Condensed + Noto Sans, Tabler-based icons).
 - Theme follow-ups: the owner liked the themes (2026-10-11); confirm the Paper waterfall ramp (a / b / c on the Spectrum board) and
   delete the other two; more light grounds later (a cool "Mist"?) only if asked; whether the
   Ink tint should also follow the accent on the Pi image UI; the Map legend's "Aircraft"
-  swatch uses the accent while aircraft are coloured by altitude; the drawer resize grip is
-  faint until hovered; dark `--wk-text-5` hints stay under AA (decorative only). The ⌘K fuzzy
+  swatch uses the accent while aircraft are coloured by altitude; dark `--wk-text-5` hints stay under AA (decorative only). The ⌘K fuzzy
   matcher still lets a few weak rows through below the right hit (e.g. "ppm").
 
 ## Core gaps
@@ -1418,7 +1433,7 @@ canvas sticky, snapshot every board into `docs/web/canvas/`, commit only your pa
   changes to every board with one script, then give teammates distinct files and the shared
   brief. Shared files: one owner; the other teammate keeps small local hunks and the
   orchestrator merges with `git merge-file` against the common base.
-- Check core semantics before writing UI copy (docs/SCANNER.md "Lifecycle" changed the Pause
+- Check core semantics before writing UI copy ([Lifecycle](../engineering/scanner-rules.md#lifecycle) changed the Pause
   wording mid-pass).
 - Verify in the git-ignored `.agents/web-canvas-harness/` with a boards copy and port per
   teammate (`PORT=<n> node shot.js …`); always render with ALL current boards. Publish all

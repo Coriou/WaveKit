@@ -137,7 +137,10 @@ async function setup(
 		read,
 		readPage,
 		families,
-		headers: { host: "receiver.lan:9000", authorization: `Bearer ${token}` },
+		headers: {
+			host: protectedMode ? "receiver.lan:9000" : "receiver.local",
+			authorization: `Bearer ${token}`,
+		},
 	}
 }
 

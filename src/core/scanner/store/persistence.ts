@@ -15,15 +15,19 @@
  * one promise chain in call order; `append` assigns its seq synchronously. Every file read is
  * validated with Zod; a corrupt file never stops the core.
  */
+import { createReadStream } from "node:fs"
 import {
 	appendFile,
+	link,
 	mkdir,
+	open,
 	readdir,
 	readFile,
 	rename,
 	rm,
 	stat,
 	truncate,
+	unlink,
 } from "node:fs/promises"
 import { readJournalFiles } from "./journal-reader.js"
 import { readAliasHistory } from "./alias-history.js"
@@ -32,16 +36,15 @@ import { join, resolve } from "node:path"
 import { z } from "zod"
 import { WaveKitError } from "../../../utils/errors.js"
 import {
-	BACKUP_INLINE_LINKS,
-	completeDeferredLinks,
-	ensurePreMigrationBackup,
-	hasPendingBackup,
+	prepareStateForStartup,
+	readMarkerIssue,
 	noteCleanLoad,
 	SCANNER_STATE_FILE_VERSION,
 } from "../../state-backup.js"
 import type {
 	PreMigrationBackupOptions,
 	StateBackupOutcome,
+	StateIssue,
 } from "../../state-backup.js"
 import { createComponentLogger } from "../../../utils/logger.js"
 import type { Logger } from "../../../utils/logger.js"
@@ -61,6 +64,8 @@ import type {
 	SchemaMatches,
 } from "../../spectrum/types.js"
 import { EngineStateSchema } from "../../spectrum/engine-state.js"
+import { TRIAL_MEMORY_VERSION } from "../../state-versions.js"
+import { TRIAL_MEMORY_FILE } from "../trial-memory.js"
 import { DEFAULT_CAPTURE } from "../evidence/capture-spec.js"
 import {
 	PreparedRecordingOperationsSchema,
@@ -127,6 +132,99 @@ const OCCUPANCY_DIR = join(ENGINE_DIR, "occupancy")
 const RECEIVERS_DIR = join(ENGINE_DIR, "receivers")
 const NS_ENGINE_FILE = "engine.json"
 const NS_OCCUPANCY_FILE = "occupancy.json"
+/** Before opening any store, including on disabled starts and with only a marker.
+ * Also check the versioned state files in case publication of the marker was interrupted.
+ * Both snapshot writers put version first. Only parse a large file with an unfamiliar layout.
+ */
+export async function startupStateIssue(
+	dir: string,
+): Promise<StateIssue | undefined> {
+	const issue = await readMarkerIssue(dir)
+	if (issue) return issue
+	const snapshot = await boundedRead(progress =>
+		inspectVersions(dir, [SNAPSHOT_FILE], progress),
+	)
+	const rest = [
+		JOBS_FILE,
+		SETTINGS_FILE,
+		CONSOLIDATION_PLAN_FILE,
+		TRIAL_MEMORY_FILE,
+	]
+	return snapshot ?? inspectVersions(dir, rest)
+}
+
+// Bound stalled reads, not the total CPU time needed by a large healthy store.
+// The losing read can only fill memory. Repair and writer admission require success.
+async function boundedRead(
+	read: (progress: () => void) => Promise<StateIssue | undefined>,
+	signal?: AbortSignal,
+): Promise<StateIssue | undefined> {
+	const deadline = Promise.withResolvers<StateIssue>()
+	const stop = () => deadline.resolve("state-unreadable")
+	const timer = setTimeout(stop, 5000)
+	if (signal?.aborted) stop()
+	else signal?.addEventListener("abort", stop)
+	try {
+		return await Promise.race([read(() => timer.refresh()), deadline.promise])
+	} finally {
+		clearTimeout(timer)
+		signal?.removeEventListener("abort", stop)
+	}
+}
+
+async function readText(file: string, progress?: () => void): Promise<string> {
+	if (!progress) return readFile(file, "utf8")
+	const options = { encoding: "utf8" as const, highWaterMark: 512 * 1024 }
+	let text = ""
+	for await (const chunk of createReadStream(file, options)) {
+		text += chunk
+		progress()
+	}
+	return text
+}
+
+async function inspectVersions(
+	dir: string,
+	names: string[],
+	progress?: () => void,
+): Promise<StateIssue | undefined> {
+	const versionSchema = z.object({ version: z.number().int() })
+	for (const name of names) {
+		try {
+			const file = await open(join(dir, name), "r")
+			try {
+				const buffer = Buffer.alloc(4096)
+				const { bytesRead } = await file.read(buffer)
+				progress?.()
+				let text = buffer.toString("utf8", 0, bytesRead)
+				const prefix =
+					bytesRead === buffer.length &&
+					/^\s*\{\s*"version"\s*:\s*(\d+)\s*[,}]/.exec(text)?.[1]
+				if (!prefix && bytesRead === buffer.length)
+					text = await readText(join(dir, name), progress)
+				const version = prefix
+					? Number(prefix)
+					: versionSchema.parse(JSON.parse(text)).version
+				if (
+					version >
+					(name === TRIAL_MEMORY_FILE ? TRIAL_MEMORY_VERSION : FILE_VERSION)
+				)
+					return "state-too-new"
+			} finally {
+				await file.close()
+			}
+		} catch (err) {
+			if (
+				name === SNAPSHOT_FILE &&
+				errorCode(err) !== "ENOENT" &&
+				!(err instanceof SyntaxError || err instanceof z.ZodError)
+			)
+				return "state-unreadable"
+		}
+	}
+	return undefined
+}
+
 /** `observations-YYYYMMDD.jsonl` (part 0) or `observations-YYYYMMDD-N.jsonl` (part N >= 1, padded to 4). */
 const JOURNAL_NAME = /^observations-(\d{8})(?:-(\d{1,9}))?\.jsonl$/
 /**
@@ -583,22 +681,28 @@ export { atomicWrite }
 
 type JsonRead =
 	| { kind: "missing" }
-	| { kind: "invalid"; reason: unknown }
+	| { kind: "invalid"; reason: unknown; unreadable?: true }
 	| { kind: "ok"; value: unknown; bytes: number }
 
-async function readJson(file: string): Promise<JsonRead> {
+async function readJson(
+	file: string,
+	progress?: () => void,
+): Promise<JsonRead> {
 	let text: string
 	try {
-		text = await readFile(file, "utf8")
+		text = await readText(file, progress)
 	} catch (err) {
 		if (errorCode(err) === "ENOENT") return { kind: "missing" }
-		return { kind: "invalid", reason: err }
+		return { kind: "invalid", reason: err, unreadable: true }
 	}
+	const bytes = Buffer.byteLength(text)
+	if (progress && (await stat(file)).size !== bytes)
+		throw new WaveKitError("Short snapshot", "SCANNER_PERSIST_FAILED")
 	try {
 		return {
 			kind: "ok",
 			value: JSON.parse(text) as unknown,
-			bytes: Buffer.byteLength(text),
+			bytes,
 		}
 	} catch (err) {
 		return { kind: "invalid", reason: err }
@@ -752,7 +856,7 @@ export class ScannerPersistence {
 	private readonly buildClock: () => number
 	private loaded = false
 	private authorityHealth: "healthy" | "degraded" = "degraded"
-	/** The pre-migration backup check runs once per process, before the first load reads anything. */
+	/** The pre-migration backup check runs before the first repair or write. */
 	private backupOutcome: StateBackupOutcome | null = null
 	private readonly backupOptions: Pick<
 		PreMigrationBackupOptions,
@@ -760,35 +864,36 @@ export class ScannerPersistence {
 	>
 	/** A clean load is counted toward the backup's expiry once per process (noteCleanLoad). */
 	private cleanLoadNoted = false
-	/** The backup's second half (completeDeferredLinks), started by the first load; never rejects. */
 	private backupLinks: Promise<void> | null = null
-	private backupLinksDone = false
 
-	/**
-	 * Settles once the recordings of a pending backup are linked and it is in place (or it was
-	 * abandoned); at once when there was none. The load never waits on it.
-	 */
 	backupSettled(): Promise<void> {
 		return this.backupLinks ?? Promise.resolve()
 	}
-	/** The backup's second half while it runs; null before it starts and once it settled. */
 	backupPending(): Promise<void> | null {
-		if (this.backupLinksDone) return null
-		if (this.backupLinks) return this.backupLinks
-		// Known pending, the second half not started yet (the state is still loading).
-		return this.backupWaiting
-			? this.linksStarted.then(() => this.backupLinks ?? undefined)
-			: null
+		return this.backupLinks
 	}
-	/** A backup waits for its links (decided right after the first half): gates from then. */
-	private backupWaiting = false
-	/** BACKUP_INLINE_LINKS unless a test sets it (`backup.inlineLinks`). */
-	private readonly inlineLinks: number
-	private releaseLinksStarted: () => void = () => undefined
-	private readonly linksStarted = new Promise<void>(resolve => {
-		this.releaseLinksStarted = resolve
-	})
 
+	async prepareBackup(
+		prepared?: StateBackupOutcome,
+	): Promise<StateBackupOutcome> {
+		if (this.backupOutcome) return this.backupOutcome
+		const outcome =
+			prepared ??
+			(await prepareStateForStartup({
+				dir: this.root,
+				logger: this.log,
+				now: this.now,
+				...this.backupOptions,
+			}))
+		this.backupOutcome = outcome
+		if (outcome.kind === "pending" && outcome.completion) {
+			this.backupLinks = outcome.completion.then(done => {
+				this.backupOutcome = done
+				this.backupLinks = null
+			})
+		}
+		return outcome
+	}
 	/** Outcome of the pre-migration backup check (null before the first load). */
 	preMigrationBackup(): StateBackupOutcome | null {
 		return this.backupOutcome
@@ -829,18 +934,13 @@ export class ScannerPersistence {
 		 * The pre-migration backup (state-backup.ts): `keepsFile`, the recording keep store outside
 		 * this directory, is copied into the backup; `statfs` and `link` are test seams.
 		 */
-		backup?: Pick<
-			PreMigrationBackupOptions,
-			"statfs" | "link" | "keepsFile"
-		> & {
-			/** Recordings linked before the load at most (BACKUP_INLINE_LINKS by default). */
-			inlineLinks?: number
-		}
+		backup?: Pick<PreMigrationBackupOptions, "statfs" | "link" | "keepsFile">
 	}) {
-		const { inlineLinks, ...backup } = opts.backup ?? {}
-		this.backupOptions = backup
-		this.inlineLinks = inlineLinks ?? BACKUP_INLINE_LINKS
-		this.yieldTurn = opts.yieldTurn ?? yieldToEventLoop
+		this.backupOptions = opts.backup ?? {}
+		this.yieldTurn = () => {
+			this.progress()
+			return (opts.yieldTurn ?? yieldToEventLoop)()
+		}
 		this.loadSliceClock = opts.loadSliceClock ?? (() => deadlineSliceClock())
 		this.buildClock = opts.buildClock ?? (() => performance.now())
 		this.snapshotWorkerOptions = opts.snapshotWorker ?? {}
@@ -855,100 +955,88 @@ export class ScannerPersistence {
 		this.canPrune = opts.canPrune ?? (() => true)
 	}
 
-	async load(): Promise<LoadedState> {
-		// Before any read can set a file aside or a later write migrate it (never throws).
-		if (this.backupOutcome === null) {
-			this.backupOutcome = await ensurePreMigrationBackup({
+	private staged?: Awaited<ReturnType<ScannerPersistence["readHistory"]>>
+	private readonly repairs: (() => Promise<unknown>)[] = []
+	private progress: () => void = () => {}
+
+	/** Read once before any backup, sweep or repair, then hand the result to load. */
+	checkHistory(signal?: AbortSignal): Promise<StateIssue | undefined> {
+		return boundedRead(async progress => {
+			this.progress = progress
+			try {
+				this.staged = await this.readHistory()
+				return undefined
+			} catch (err) {
+				this.authorityHealth = "degraded"
+				this.log.warn({ err }, "Cannot read scanner history")
+				return "state-unreadable"
+			}
+		}, signal)
+	}
+
+	async load(prepared?: StateBackupOutcome): Promise<LoadedState> {
+		if (!this.staged && (await this.checkHistory()))
+			throw new WaveKitError("History unavailable", "SCANNER_PERSIST_FAILED")
+		const backup = await this.prepareBackup(prepared)
+		if (backup.kind === "pending" || backup.kind === "skipped")
+			throw new WaveKitError(
+				"Scanner state backup unavailable",
+				"SCANNER_PERSIST_FAILED",
+			)
+		let loaded: LoadedState
+		try {
+			loaded = await this.loadState()
+		} catch (err) {
+			this.authorityHealth = "degraded"
+			this.loaded = false
+			throw err
+		}
+		if (this.authorityHealth === "healthy" && !this.cleanLoadNoted) {
+			this.cleanLoadNoted = true
+			await noteCleanLoad({
 				dir: this.root,
 				logger: this.log,
 				now: this.now,
-				...this.backupOptions,
+				afterExpiry: remaining => {
+					if (backup.kind === "taken") this.backupOutcome = remaining
+					else if (remaining.unverified) backup.unverified = true
+					else delete backup.unverified
+				},
 			})
-			// A small backup is completed now, before the state is read; a larger one after the
-			// start (BACKUP_INLINE_LINKS).
-			if (
-				this.backupOutcome.kind === "pending" &&
-				this.backupOutcome.linkFiles <= this.inlineLinks
-			)
-				await this.completeBackupLinks()
-			// Deletions wait from here, the load included (backupPending).
-			this.backupWaiting =
-				this.backupOutcome.kind === "pending" ||
-				(await hasPendingBackup(this.root))
 		}
-		try {
-			let loaded: LoadedState
-			try {
-				loaded = await this.loadState()
-			} catch (err) {
-				this.authorityHealth = "degraded"
-				this.loaded = false
-				throw err
-			}
-			if (this.authorityHealth === "healthy" && !this.cleanLoadNoted) {
-				this.cleanLoadNoted = true
-				// Counts toward the backup's expiry; never throws. Both rewrite a pending backup's
-				// receipt: after an earlier failed load started the second half, it follows it.
-				const note = (): Promise<string[]> =>
-					noteCleanLoad({ dir: this.root, logger: this.log, now: this.now })
-				// Only a second half already running (started by an earlier, failed load).
-				const running = this.backupLinksDone ? null : this.backupLinks
-				if (running) this.backupLinks = running.then(note).then(() => undefined)
-				else await note()
-			}
-			return loaded
-		} finally {
-			// After the clean load is counted (both rewrite the receipt); the links never awaited.
-			await this.startBackupLinks()
+		return loaded
+	}
+
+	/** Independent reads without backup, repair, set-aside or admission to the writer. */
+	async readOnlyConfig() {
+		const jobs = await readJson(join(this.root, JOBS_FILE))
+		const settings = await readJson(join(this.root, SETTINGS_FILE))
+		return {
+			jobs:
+				jobs.kind === "missing"
+					? []
+					: jobs.kind === "ok"
+						? JobsFileSchema.safeParse(jobs.value).data?.jobs
+						: undefined,
+			settings:
+				settings.kind === "missing"
+					? {}
+					: settings.kind === "ok"
+						? SettingsFileSchema.safeParse(settings.value).data?.settings
+						: undefined,
 		}
 	}
 
-	/** The backup's second half; the outcome of this run's pending backup follows it. */
-	private async completeBackupLinks(): Promise<void> {
-		const outcomes = await completeDeferredLinks({
-			dir: this.root,
-			logger: this.log,
-			now: this.now,
-			...(this.backupOptions.statfs
-				? { statfs: this.backupOptions.statfs }
-				: {}),
-			...(this.backupOptions.link ? { link: this.backupOptions.link } : {}),
-		})
-		const own = this.backupOutcome
-		if (own?.kind !== "pending") return
-		const done = outcomes.find(
-			o => o.kind !== "none" && o.fromFormat === own.fromFormat,
-		)
-		this.backupOutcome = done ?? {
-			kind: "skipped",
-			reason: "copy-failed",
-			fromFormat: own.fromFormat,
-			toFormat: own.toFormat,
-		}
+	async readOnlyDiscoveries() {
+		const { snapshot, journal } = this.staged ?? (await this.readHistory(true))
+		delete this.staged
+		return this.recoveryHealth() === "healthy"
+			? { snapshot, entries: journal.entries }
+			: null
 	}
 
-	private async startBackupLinks(): Promise<void> {
-		if (this.backupLinks) return
-		// Only a backup waiting for its links starts the second half (and gates deletions).
-		if (!this.backupWaiting) {
-			this.backupLinks = Promise.resolve()
-			this.backupLinksDone = true
-			this.releaseLinksStarted()
-			return
-		}
-		// The recordings' links (one per recording) never hold up the start: this run's pending
-		// backup, or one an earlier start left pending, is completed in the background.
-		this.backupLinks = this.completeBackupLinks()
-			.catch((err: unknown) =>
-				this.log.warn({ err }, "Completing the scanner state backup failed"),
-			)
-			.finally(() => {
-				this.backupLinksDone = true
-			})
-		this.releaseLinksStarted()
-	}
-
-	private async loadState(): Promise<LoadedState> {
+	private async readHistory(readOnly = false) {
+		this.repairs.length = 0
 		this.authorityHealth = "healthy"
 		this.loaded = false
 		this.fileMaxSeq.clear()
@@ -959,8 +1047,16 @@ export class ScannerPersistence {
 		this.snapshotBytes = 0
 		this.journalBytes = 0
 		this.journalBytesCovered = 0
-		const snapshot = await this.readSnapshot()
-		const journal = await this.readJournal(snapshot.lastSeq)
+		const snapshot = await this.readSnapshot(readOnly)
+		const journal = await this.readJournal(snapshot.lastSeq, readOnly)
+		return { snapshot, journal }
+	}
+
+	private async loadState(): Promise<LoadedState> {
+		const { snapshot, journal } = this.staged!
+		delete this.staged
+		for (const repair of this.repairs) await repair()
+		this.repairs.length = 0
 		this.validateRecordingReplay(
 			snapshot.recordingOperations ?? [],
 			journal.entries,
@@ -1179,7 +1275,11 @@ export class ScannerPersistence {
 		const part = this.dayPart.get(day) ?? 0
 		const name = journalPartName(day, part)
 		const segment = journalSegmentBytes(this.journalCaps?.maxBytes ?? null)
-		if ((this.fileBytes.get(name) ?? 0) < segment || part >= JOURNAL_MAX_PART) {
+		if (
+			(!this.protectedParts?.has(name) &&
+				(this.fileBytes.get(name) ?? 0) < segment) ||
+			part >= JOURNAL_MAX_PART
+		) {
 			this.dayPart.set(day, part)
 			return name
 		}
@@ -1590,11 +1690,24 @@ export class ScannerPersistence {
 		}
 	}
 
+	private jobsBlocked = false
+
+	jobsWritable(): boolean {
+		return !this.jobsBlocked
+	}
+
 	/** `leases`: persisted leases whose job is gone (written only when there are some). */
 	writeJobs(
 		jobs: PersistedJob[],
 		leases: PersistedLease[] = [],
 	): Promise<void> {
+		if (this.jobsBlocked)
+			return Promise.reject(
+				new WaveKitError(
+					"Scanner jobs unavailable",
+					"SCANNER_STATE_UNAVAILABLE",
+				),
+			)
 		const text = JSON.stringify(
 			{ version: FILE_VERSION, jobs, ...(leases.length > 0 ? { leases } : {}) },
 			null,
@@ -1609,7 +1722,15 @@ export class ScannerPersistence {
 			null,
 			"\t",
 		)
-		return this.enqueue(() => atomicWrite(join(this.root, SETTINGS_FILE), text))
+		const file = join(this.root, SETTINGS_FILE)
+		return this.enqueue(async () => {
+			// Leave the original in place until the replacement succeeds.
+			if (this.retentionPaused)
+				await link(file, file + ".invalid-" + this.now())
+			await atomicWrite(file, text)
+			if (this.retentionPaused) this.journalCaps = null
+			delete this.protectedParts
+		})
 	}
 
 	/**
@@ -1842,10 +1963,12 @@ export class ScannerPersistence {
 		maxBytes: number
 		maxAgeDays: number
 	}): Promise<{ deleted: string[] }> {
+		const protectedParts = this.protectedParts
 		this.journalCaps = { maxBytes: caps.maxBytes, maxAgeDays: caps.maxAgeDays }
 		return this.enqueue(async () => {
 			this.capPruneQueued = false
-			if (!this.canPrune()) return { deleted: [] }
+			if (!this.canPrune() || protectedParts !== this.protectedParts)
+				return { deleted: [] }
 			const seq = this.durableLastSeq
 			try {
 				const result = await this.pruneCoveredJournal(caps)
@@ -1868,6 +1991,7 @@ export class ScannerPersistence {
 		const dir = join(this.root, JOURNAL_DIR)
 		const deleted: string[] = []
 		const deletable = (name: string): boolean =>
+			!this.protectedParts?.has(name) &&
 			(this.fileMaxSeq.get(name) ?? 0) <= this.durableLastSeq
 		const remove = async (name: string): Promise<void> => {
 			await rm(join(dir, name), { force: true })
@@ -1919,7 +2043,9 @@ export class ScannerPersistence {
 		return aside
 	}
 
-	private async readSnapshot(): Promise<StoreSnapshot & { lastSeq: number }> {
+	private async readSnapshot(
+		readOnly = false,
+	): Promise<StoreSnapshot & { lastSeq: number }> {
 		const file = join(this.root, SNAPSHOT_FILE)
 		const empty = {
 			discoveries: [],
@@ -1927,17 +2053,18 @@ export class ScannerPersistence {
 			corrections: [],
 			lastSeq: 0,
 		}
-		const read = await readJson(file)
+		const read = await readJson(file, this.progress)
+		if (read.kind === "invalid" && read.unreadable) throw read.reason
 		if (read.kind === "missing") return empty
 		const parsed =
 			read.kind === "ok" ? await this.parseSnapshot(read.value) : null
 		if (parsed === null || !parsed.success) {
 			this.authorityHealth = "degraded"
-			const aside = await this.moveAside(file)
+			if (readOnly) return empty
+			this.repairs.push(() => this.moveAside(file))
 			this.log.warn(
 				{
 					file,
-					movedTo: aside,
 					issues: parsed?.success === false ? parsed.issues : undefined,
 					err: read.kind === "invalid" ? read.reason : undefined,
 				},
@@ -1996,7 +2123,10 @@ export class ScannerPersistence {
 	 * withheld, so a snapshot after the replay covers exactly the lines that could be applied
 	 * (`maxSeq` counts valid lines only), and runtime holes keep their own rule (`refuse`).
 	 */
-	private async readJournal(lastSeq: number): Promise<{
+	private async readJournal(
+		lastSeq: number,
+		readOnly = false,
+	): Promise<{
 		entries: JournalEntry[]
 		maxSeq: number
 		dropped: number
@@ -2007,20 +2137,24 @@ export class ScannerPersistence {
 		try {
 			names = journalNamesInOrder(await readdir(dir))
 		} catch (err) {
-			if (errorCode(err) !== "ENOENT") {
-				this.authorityHealth = "degraded"
-				this.log.warn({ err, dir }, "Scanner journal directory unreadable")
-			}
+			if (errorCode(err) !== "ENOENT") throw err
 			return { entries: [], maxSeq: 0, dropped: 0, gap: null }
 		}
 		const read = await readJournalFiles({
 			dir,
 			names,
 			fromSeq: lastSeq,
+			readOnly,
+			progress: this.progress,
+			truncate: async (path, bytes) => {
+				this.repairs.push(() => truncate(path, bytes))
+			},
 			parseLine: parseJournalLine,
 			slice: this.loadSliceClock(),
 			log: this.log,
 		})
+		if (read.files.length !== names.length)
+			throw new WaveKitError("Missing journal part", "SCANNER_PERSIST_FAILED")
 		if (read.degraded) this.authorityHealth = "degraded"
 		for (const file of read.files) {
 			this.fileMaxSeq.set(file.name, file.maxSeq)
@@ -2108,27 +2242,45 @@ export class ScannerPersistence {
 		leases: PersistedLease[]
 	}> {
 		const file = join(this.root, JOBS_FILE)
+		this.jobsBlocked = true
 		const read = await readJson(file)
-		if (read.kind === "missing") return { jobs: [], leases: [] }
-		const parsed =
-			read.kind === "ok" ? JobsFileSchema.safeParse(read.value) : null
-		if (parsed === null || !parsed.success) {
-			const aside = await this.moveAside(file)
-			this.log.warn(
-				{
-					file,
-					movedTo: aside,
-					issues: parsed?.success === false ? parsed.error.issues : undefined,
-					err: read.kind === "invalid" ? read.reason : undefined,
-				},
-				"Scanner jobs file is invalid; starting with no jobs",
-			)
+		if (read.kind === "missing") {
+			this.jobsBlocked = false
 			return { jobs: [], leases: [] }
 		}
+		const parsed =
+			read.kind === "ok" ? JobsFileSchema.safeParse(read.value) : null
+		if (!parsed?.success) {
+			// A read error says nothing about validity. Only set aside known bad
+			// contents, and never replace a rescue copy after a clock rollback.
+			const aside = `${file}.invalid-${this.now()}`
+			try {
+				if (read.kind === "invalid" && read.unreadable) throw read.reason
+				await link(file, aside)
+				await unlink(file)
+				this.jobsBlocked = false
+				this.log.warn(
+					{ file, movedTo: aside },
+					"Set aside invalid scanner jobs",
+				)
+			} catch (err) {
+				this.log.warn({ file, err }, "Scanner jobs unavailable until restart")
+			}
+			return { jobs: [], leases: [] }
+		}
+		this.jobsBlocked = false
 		return {
 			jobs: parsed.data.jobs as PersistedJob[],
 			leases: (parsed.data.leases ?? []) as PersistedLease[],
 		}
+	}
+
+	// Existing journal parts are history. New parts can still rotate under the
+	// configured budget once a snapshot covers them, even during a long outage.
+	private protectedParts?: Set<string>
+
+	get retentionPaused(): boolean {
+		return this.protectedParts !== undefined
 	}
 
 	private async readSettings(): Promise<RuntimeSettingsOverrides> {
@@ -2138,15 +2290,10 @@ export class ScannerPersistence {
 		const parsed =
 			read.kind === "ok" ? SettingsFileSchema.safeParse(read.value) : null
 		if (parsed === null || !parsed.success) {
-			const aside = await this.moveAside(file)
+			this.protectedParts = new Set(this.fileBytes.keys())
 			this.log.warn(
-				{
-					file,
-					movedTo: aside,
-					issues: parsed?.success === false ? parsed.error.issues : undefined,
-					err: read.kind === "invalid" ? read.reason : undefined,
-				},
-				"Scanner settings file is invalid; using config values",
+				{ file },
+				"Cannot read scanner settings. Retention paused until recovery or a new storage save.",
 			)
 			return {}
 		}

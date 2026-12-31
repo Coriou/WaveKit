@@ -566,6 +566,28 @@ function decodedNear(store: DiscoveryStore, hz: number): string[] {
 }
 
 describe.each(CASES)("$decoder channel ownership at a placed discovery", c => {
+	it("keeps a confirmed live repeat on the channel when two observations overlap", async () => {
+		const r = await rig(c)
+		try {
+			const id = r.place("first", true)!
+			r.send(c.data(1))
+			expect(r.place("second", true)).toBe(id)
+			const at = r.clock.at
+			r.send(c.data(2))
+			const rows = r.internal.store.snapshot().observations
+			expect(
+				rows.flatMap(o => o.decode ?? []).filter(ev => ev.at === at),
+			).toEqual([])
+			expect(r.internal.store.get(id)?.proof).toMatchObject({
+				identity: c.identity,
+				observationId: `channel:${id}`,
+				at: new Date(at).toISOString(),
+			})
+		} finally {
+			await r.stop()
+		}
+	})
+
 	it("M1: another aircraft at a discovery-backed placement keeps one record, its proof citing the latest", async () => {
 		const r = await rig(c)
 		try {

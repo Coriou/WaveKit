@@ -111,7 +111,7 @@ function sameLocation(
 }
 
 export async function openStationService(
-	options: StationServiceOptions,
+	options: StationServiceOptions & { readOnly?: boolean },
 ): Promise<StationService> {
 	const log = createComponentLogger(options.logger, "StationService")
 	const now = options.now ?? Date.now
@@ -122,11 +122,13 @@ export async function openStationService(
 		if (value !== undefined) configured[field] = value
 	}
 
-	let store: StationStoreState = await loadStationStore(
+	const loaded = await loadStationStore(
 		options.stateDir,
 		log,
 		now,
+		options.readOnly,
 	)
+	let store: StationStoreState = loaded
 	const layersOf = (state: StationStoreState): StationLayers => ({
 		configured,
 		origins: { ...origins },
@@ -142,17 +144,19 @@ export async function openStationService(
 		toIdentity(effective, {
 			region: options.region,
 			revision: store.revision,
-			writable: options.writable,
+			writable: options.writable && !loaded.readOnly,
 		})
 
 	async function apply(
 		patch: StationUpdate,
 		ifMatch: number | undefined,
 	): Promise<StationUpdateResult> {
-		if (closed) {
+		if (closed || loaded.readOnly) {
 			throw new StationUpdateError(
 				"STATION_STORE_UNAVAILABLE",
-				"The station service is closed",
+				closed
+					? "The station service is closed"
+					: "Station storage is read-only. Check space and permissions, then restart",
 			)
 		}
 		const keys = patchKeys(patch)

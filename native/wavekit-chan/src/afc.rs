@@ -221,6 +221,8 @@ pub struct Afc {
     // slot per sample of a block, `pending_len` of them filled.
     pending: Vec<(u32, f64)>,
     pending_len: usize,
+    #[cfg(test)]
+    eager_bins: bool,
     // The transmission's frequency histogram (power-weighted) and its total weight; bin `half`
     // is centred on 0 Hz.
     bins: Vec<f64>,
@@ -281,6 +283,8 @@ impl Afc {
             r2: (0.0, 0.0),
             pending: vec![(0, 0.0); block as usize],
             pending_len: 0,
+            #[cfg(test)]
+            eager_bins: false,
             // ±rate / 2L in BIN_HZ bins: 48 kHz, lag 4: 2 × ⌈6 000 / 20⌉ + 1 = 601.
             bins: vec![0.0; 2 * half + 1],
             half,
@@ -366,6 +370,12 @@ impl Afc {
         // Sums run sample by sample into the block's state, so a split adds in the same order.
         let (mut p2, mut p4, mut r1, mut r2) = (self.p2, self.p4, self.r1, self.r2);
         let (lag, mut pos, span) = (self.lag, self.pos, 2 * self.lag);
+        // Only a second or later consecutive modulated block can call add_block.
+        // A restart resets the run before counting this block. A commit freezes
+        // the histogram. Neither state changes across cuts within a block.
+        let want_bins = self.run > 0 && !self.committed;
+        #[cfg(test)]
+        let want_bins = want_bins || self.eager_bins;
         // Hz per radian over the lag, and the histogram's bins either side of 0 Hz.
         let (hz_per_rad, half) = (self.rate / (TAU * lag as f64), self.half as f64);
         for (&x, &y) in i.iter().zip(q) {
@@ -384,14 +394,16 @@ impl Afc {
             let (bi, bq) = self.hist[pos];
             let (pr, pi) = (x * ai + y * aq, y * ai - x * aq);
             r1 = (r1.0 + pr, r1.1 + pi);
-            // Filtered samples are bounded, so the plain root cannot overflow (hypot is slower).
-            let w = (pr * pr + pi * pi).sqrt();
-            if w > 0.0 {
-                let f = pi.atan2(pr) * hz_per_rad;
-                let bin = ((f / BIN_HZ).round() + half).clamp(0.0, 2.0 * half) as u32;
-                if self.pending_len < self.pending.len() {
-                    self.pending[self.pending_len] = (bin, w);
-                    self.pending_len += 1;
+            if want_bins {
+                // Filtered samples are bounded, so the plain root cannot overflow (hypot is slower).
+                let w = (pr * pr + pi * pi).sqrt();
+                if w > 0.0 {
+                    let f = pi.atan2(pr) * hz_per_rad;
+                    let bin = ((f / BIN_HZ).round() + half).clamp(0.0, 2.0 * half) as u32;
+                    if self.pending_len < self.pending.len() {
+                        self.pending[self.pending_len] = (bin, w);
+                        self.pending_len += 1;
+                    }
                 }
             }
             r2 = (r2.0 + x * bi + y * bq, r2.1 + y * bi - x * bq);
@@ -510,6 +522,16 @@ impl Afc {
         self.power = 0.0;
         self.bins.iter_mut().for_each(|b| *b = 0.0);
         self.total = 0.0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_same_decisions(&self, other: &Self) {
+        let state = |a: &Self| (
+            a.blocks, a.filled, a.start, a.run, a.used, a.quiet, a.active, a.gapped,
+            a.committed, a.engaged, a.correction_hz.to_bits(), a.total.to_bits(),
+        );
+        assert_eq!(state(self), state(other));
+        assert!(self.bins.iter().map(|x| x.to_bits()).eq(other.bins.iter().map(|x| x.to_bits())));
     }
 
     /// Adds the block's samples to the histogram.
@@ -708,6 +730,61 @@ mod tests {
                 afc.correction_hz()
             })
             .collect()
+    }
+
+    #[test]
+    fn skipping_unread_bins_matches_eager_measurement_across_partial_blocks() {
+        let mut rng = Rng(0xd61a_2761);
+        let (mut commits, mut rekeys) = (0, 0);
+        for seed in 1..=12 {
+            let offset = 360.0 + rng.next() * 40.0;
+            let mut v = keyed(
+                &[(false, 30.0), (true, 170.0), (false, 250.0), (true, 40.0),
+                  (false, 10.0), (true, 190.0), (false, 100.0)],
+                offset, 24.0, seed,
+            );
+            // Fade, then rekey during the hang with a large power step.
+            for pair in &mut v[samples(510.0)..samples(570.0)] {
+                pair.0 *= 0.01;
+                pair.1 *= 0.01;
+            }
+            v.extend(tone(40.0, offset, 0.2));
+            v.extend(fsk(220.0, -900.0, 3.0, seed));
+            v.extend(vec![(0.0, 0.0); samples(300.0)]);
+            let mut guarded = Afc::new(FS, 2000.0);
+            let mut eager = guarded.clone();
+            eager.eager_bins = true;
+            let (mut i, mut q) = split(&v);
+            let (mut ri, mut rq) = (i.clone(), q.clone());
+            let mut at = 0;
+            while at < i.len() {
+                let left = (guarded.block - guarded.filled) as usize;
+                let end = (at + 1 + (rng.next() * left as f64) as usize).min(i.len());
+                let was_committed = guarded.committed;
+                let was_active = guarded.active;
+                guarded.process(&mut i[at..end], &mut q[at..end]);
+                eager.process(&mut ri[at..end], &mut rq[at..end]);
+                guarded.assert_same_decisions(&eager);
+                commits += (!was_committed && guarded.committed) as usize;
+                // Another radio took over without the hang ending the first transmission.
+                rekeys += (was_active && was_committed && guarded.active
+                    && guarded.run == 1 && guarded.used == 0) as usize;
+                if guarded.run > 0 && !guarded.committed {
+                    assert_eq!(guarded.pending_len, eager.pending_len);
+                    let n = guarded.pending_len;
+                    assert_eq!(guarded.pending[..n], eager.pending[..n]);
+                } else {
+                    assert_eq!(guarded.pending_len, 0);
+                }
+                for (x, y) in [(&i, &ri), (&q, &rq)] {
+                    assert!(x[at..end].iter().map(|v| v.to_bits())
+                        .eq(y[at..end].iter().map(|v| v.to_bits())));
+                }
+                at = end;
+            }
+        }
+        assert!(commits >= 12);
+        assert!(rekeys >= 12, "rekeys={rekeys}");
     }
 
     #[test]

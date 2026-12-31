@@ -248,7 +248,7 @@ describe("onset trim", () => {
 	it("RESIDUAL LIMIT: a static-level fricative (250 ms of HF noise) right before the voiced onset keeps only its last 150 ms", () => {
 		// A fricative with the static's high-frequency level is static to this measure: the 150 ms
 		// kept before the onset is the static-level stretch closest to it, so 100 ms of the
-		// fricative's start is cut. Frozen so a rule change that moves it shows here (SCANNER.md).
+		// fricative's start is cut. Frozen so a rule change that moves it shows here (docs/engineering/scanner-rules.md#pre-roll-and-onset-trim).
 		const fricative = 2_000
 		const head = join(
 			staticPcm(6_400),

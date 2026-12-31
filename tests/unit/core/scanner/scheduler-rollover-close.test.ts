@@ -179,7 +179,7 @@ describe("a max-duration rollover of a voiced transmission's track", () => {
 		)
 	})
 
-	// L on 3 hops of 1150 ms (docs/SCANNER.md, Fair holds): 28 000 − 4600 − 5000; the holds
+	// L on 3 hops of 1150 ms (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 4600 − 5000; the holds
 	// started at the 150 ms dwell's end. Past L at the close, a spent voice hold leaves at once.
 	const L3 = 18_400
 

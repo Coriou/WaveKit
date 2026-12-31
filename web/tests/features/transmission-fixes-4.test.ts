@@ -27,7 +27,8 @@ import {
 	TransmissionTimeoutError,
 } from "../../src/features/transmission/load.ts"
 import {
-	knownRows,
+	detailFacts,
+	headerTime,
 	retryGate,
 } from "../../src/features/transmission/TransmissionView.tsx"
 import {
@@ -169,7 +170,7 @@ describe("M-A. a kept file's start is never guessed", () => {
 			{ api, optionalMs: 50 },
 		)
 		expect(t.startedAt).toBe(FILE_START)
-		expect(knownRows(t).map(r => r.term)).not.toContain(TRANSMISSION_STARTED)
+		expect(detailFacts(t).map(r => r.term)).not.toContain(TRANSMISSION_STARTED)
 	})
 
 	it("opened from its Activity row, the catalogue's start wins too", async () => {
@@ -206,11 +207,10 @@ describe("M-A. a kept file's start is never guessed", () => {
 		)
 		expect(t.startedAt).toBeNull()
 		expect(t.endedAt).toBeNull()
-		const rows = knownRows(t)
-		expect(rows.find(r => r.term === TRANSMISSION_STARTED)?.value).toBe(
-			startText(OBS),
-		)
-		expect(rows.find(r => r.term === "Kept at")?.value).toBe(startText(KEPT_AT))
+		const rows = detailFacts(t)
+		expect(rows.find(r => r.term === TRANSMISSION_STARTED)?.iso).toBe(OBS)
+		expect(rows.find(r => r.term === "Kept at")?.iso).toBe(KEPT_AT)
+		expect(headerTime(t)).toBe(`Kept at ${startText(KEPT_AT)}`)
 		expect(rows.map(r => r.term)).not.toContain("Started")
 		const derived = new Date(Date.parse(KEPT_AT) - 120_000).toISOString()
 		expect(JSON.stringify(rows)).not.toContain(startText(derived))
@@ -287,9 +287,9 @@ describe("m1. kept for its own tone never reads No tone heard", () => {
 			{ recording: KEY },
 			{ api, optionalMs: 50 },
 		)
-		const rows = knownRows(t)
+		const rows = detailFacts(t)
 		expect(rows.find(r => r.term === "Tone")?.value).toBe(TONE_NOT_STORED)
-		expect(rows.find(r => r.term === "Kept")?.value).toBe(
+		expect(rows.find(r => r.term === "Why kept")?.value).toBe(
 			"Speech heard over a tone",
 		)
 		expect(JSON.stringify(rows)).not.toContain("No tone heard")

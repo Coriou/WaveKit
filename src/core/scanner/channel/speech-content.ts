@@ -55,6 +55,7 @@
  * core per second of audio (the bench, one Mac core), off the IQ path (the recorder feeds it what
  * it writes).
  */
+import { SymbolClockMeter } from "./symbol-clock.js"
 import { Fft } from "../../spectrum/fft.js"
 import { QuietingMeter, type QuietingReading } from "./quieting.js"
 import {
@@ -190,6 +191,8 @@ export interface SpeechContent {
 	 * with none): a gap the recorder filled with silence neither counts nor dilutes the share.
 	 */
 	readonly periodicShare: number
+	/** Most pitched frames concentrate their periodic power in one or two tones. */
+	readonly toneDominated?: boolean
 	/**
 	 * The longest run of consecutive frames at least SPEECH_NOISE_BURST_DB over its window's
 	 * median band level, the largest over the file's windows (a shorter file: its partial window,
@@ -266,6 +269,12 @@ export class SpeechContentMeter {
 	private readonly sorted = new Float64Array(SPEECH_WINDOW_FRAMES)
 	private heard = 0
 	private periodic = 0
+	private toneFrames = 0
+	// Activity only. A 600 Hz run followed by a broadband 1 200 Bd burst.
+	private preambleFrames = 0
+	private bodyFrames = 0
+	private dataFrames = 0
+	private pagerBurst = false
 	/** The largest range and burst of the whole windows measured (never a partial one). */
 	private maxRange = 0
 	private maxBurst = 0
@@ -313,16 +322,20 @@ export class SpeechContentMeter {
 	private readonly voiced: Uint8Array | null
 	/** The carrier quieting measure (quieting.ts), only when asked for (`quieting: true`). */
 	private readonly quiet: QuietingMeter | null
+	/** Only on a file the recorder can write or adopt from proof. */
+	readonly clock: SymbolClockMeter | null
 
 	constructor(options?: {
 		readonly envelope?: boolean
 		readonly quieting?: boolean
+		readonly symbolClock?: boolean
 	}) {
 		const capture = options?.envelope === true
 		this.env = capture ? new Uint8Array(COPY_MAX_FRAMES) : null
 		this.voiced = capture
 			? new Uint8Array(Math.ceil(COPY_MAX_FRAMES / 8))
 			: null
+		this.clock = options?.symbolClock ? new SymbolClockMeter() : null
 		this.quiet = options?.quieting === true ? new QuietingMeter() : null
 	}
 
@@ -346,7 +359,13 @@ export class SpeechContentMeter {
 		return this.heard
 	}
 
+	/** Shape evidence only. Naming the protocol still requires a decode. */
+	get hasPagerBurst(): boolean {
+		return this.pagerBurst
+	}
+
 	push(pcm: Int16Array): void {
+		this.clock?.push(pcm)
 		const quiet = this.quiet
 		for (let i = 0; i < pcm.length; i++) {
 			this.frame[this.fill++] = pcm[i]!
@@ -375,6 +394,7 @@ export class SpeechContentMeter {
 		return {
 			frames,
 			maxRangeDb: whole ? this.maxRange : this.partialRange,
+			...(this.toneFrames * 2 > this.periodic && { toneDominated: true }),
 			periodicShare: levelFrames === 0 ? 0 : this.periodic / levelFrames,
 			maxBurstFrames: whole ? this.maxBurst : this.partialBurst,
 			levelFrames,
@@ -405,6 +425,7 @@ export class SpeechContentMeter {
 		)
 			this.measureWindow()
 		const pitched = peak >= SPEECH_PERIODIC_MIN_CORRELATION
+		this.clock?.frame(pitched && !this.frameZeroHeavy, SPEECH_FRAME_SAMPLES)
 		this.quiet?.frame(pitched, this.frameZeroHeavy)
 		if (this.frameZeroHeavy) return
 		if (pitched) this.periodic++
@@ -480,9 +501,11 @@ export class SpeechContentMeter {
 		sharedFft.transform(re, im)
 		let band = 0
 		let level = 0
+		let squaredPower = 0
 		for (let k = SPEECH_HIGH_PASS_BIN; k <= LEVEL_TOP_BIN; k++) {
 			const p = re[k]! * re[k]! + im[k]! * im[k]!
 			level += p
+			squaredPower += p * p
 			if (k <= SPEECH_BAND_TOP_BIN) band += p
 		}
 		this.ring[this.heard % SPEECH_WINDOW_FRAMES] =
@@ -493,6 +516,8 @@ export class SpeechContentMeter {
 			re[k] = low ? 0 : re[k]! * re[k]! + im[k]! * im[k]!
 			im[k] = 0
 		}
+		// Reuse the power bins before the transform overwrites them.
+		if (!this.pagerBurst) this.notePagerShape(level, band, squaredPower)
 		// The power spectrum is real and even: its forward transform is the autocorrelation (× n).
 		sharedFft.transform(re, im)
 		const r0 = re[0]!
@@ -500,7 +525,51 @@ export class SpeechContentMeter {
 		let peak = -Infinity
 		for (let lag = SPEECH_PITCH_MIN_LAG; lag <= SPEECH_PITCH_MAX_LAG; lag++)
 			if (re[lag]! > peak) peak = re[lag]!
+		// Concentration Σp²/(Σp)² is about 0.5 for a Hann-windowed sine and 0.25 for
+		// two equal tones. Scale the 0.20 bound by pitch correlation to allow for noise.
+		// Both r0 and peak include both sides of the FFT, squaredPower just one.
+		if (
+			!this.frameZeroHeavy &&
+			peak >= SPEECH_PERIODIC_MIN_CORRELATION * r0 &&
+			4 * squaredPower >= 0.2 * peak * r0
+		)
+			this.toneFrames++
 		return peak / r0
+	}
+
+	/**
+	 * At 31.25 Hz/bin, bins 18–20 hold the alternating preamble's fundamental.
+	 * Allow clipped edges (12 frames = 384 ms of a 480 ms preamble). A tone
+	 * alone proves nothing. Look for a following run with spread-out power,
+	 * most below 1.5 kHz and a dip at the symbol rate (bins 38–39). A gap
+	 * breaks the sequence. These bounds are conservative shape heuristics.
+	 */
+	private notePagerShape(level: number, band: number, squared: number): void {
+		const p = this.re
+		if (this.frameZeroHeavy || this.frameLevel < -30) {
+			this.preambleFrames = this.bodyFrames = this.dataFrames = 0
+			return
+		}
+		if (p[18]! + p[19]! + p[20]! >= 0.7 * level) {
+			if (this.bodyFrames > 0) this.preambleFrames = 0
+			this.preambleFrames++
+			this.bodyFrames = this.dataFrames = 0
+			return
+		}
+		if (this.preambleFrames < 12) {
+			this.preambleFrames = 0
+			return
+		}
+		if (
+			band > 0.6 * level &&
+			squared < 0.15 * level * level &&
+			p[38]! + p[39]! < 0.01 * level
+		)
+			this.dataFrames++
+		if (++this.bodyFrames === 12) {
+			this.pagerBurst = this.dataFrames >= 8
+			this.preambleFrames = this.bodyFrames = this.dataFrames = 0
+		}
 	}
 
 	/**
@@ -646,6 +715,23 @@ export function strongSpeech(c: SpeechContent): boolean {
 }
 
 /**
+ * A short reply under a loud static tail can look like data in the loud frames.
+ * Require pitch on the quieted carrier as well as strong speech over the file.
+ * A quiet run alone also occurs with 4FSK. Below 16 quieted frames the share is null.
+ */
+export function strongQuietedSpeech(
+	c: SpeechContent,
+	quietedPeriodicShare: number | null,
+): boolean {
+	return (
+		!c.toneDominated &&
+		quietedPeriodicShare !== null &&
+		quietedPeriodicShare >= SPEECH_NOISE_MAX_PERIODIC_SHARE &&
+		strongSpeech(c)
+	)
+}
+
+/**
  * finishVerdict's three content readings of a file's measure (`c` null: not measured, so none
  * discards it, and `speechHeard` is null, logged as not measured): clearlyNotSpeech,
  * clearlyNoise, speechHeard.
@@ -676,10 +762,9 @@ export function speechReadings(c: SpeechContent | null): {
  * on a quiet carrier whose quieting the first branch reads as voice. The rule applies under any
  * prior strength, a roll-over file (past the file length limit) included, except to a tone-classed
  * file (its own CTCSS tone or classed by it) and a file shared with a joined voice of another
- * discovery; on a channel where analog voice is proven (recording-verdict.ts analogVoiceHeard) only
- * to a file whose periodic share is also under SPEECH_NOISE_MAX_PERIODIC_SHARE, a few of them kept
- * as evidence (noise-evidence.ts), and there only a file of 47 to 93 level frames is judged too
- * (ADMISSION_PROVEN_VOICE).
+ * discovery. Unpitched noise is judged from a partial window on every channel
+ * (recording-verdict.ts noiseRuleJudges). The whole-window check also applies
+ * on channels without proven voice.
  */
 export interface AdmissionThresholds {
 	/** Level frames needed to judge at all; fewer: not measured (null, kept). */
@@ -702,16 +787,10 @@ export interface AdmissionThresholds {
 /** 94 level frames × 32 ms = 3.008 s: one whole level window. */
 export const ADMISSION_MIN_FRAMES = SPEECH_WINDOW_FRAMES
 /**
- * 47 level frames × 32 ms = 1.504 s: half a level window (SPEECH_WINDOW_HOP), the floor of
- * ADMISSION_PROVEN_VOICE only. On a channel with proven analog voice (recording-verdict.ts
- * analogVoiceHeard, where the spur-like noise emitter lives) a file of 47 to 93 frames is judged on
- * its one partial window (SpeechContent's partial spread, p10 and burst; the data-buzz branch
- * reads whole windows only, so such a file can match the `noise` branch alone), and then also
- * needs a periodic share under SPEECH_NOISE_MAX_PERIODIC_SHARE. Elsewhere a file under
- * ADMISSION_MIN_FRAMES stays unmeasured (kept): weak NFM voice of 1.5 to 3 s near the FM threshold
- * can read as one flat partial window, and nothing else there would tell it from noise.
+ * 47 level frames × 32 ms = 1.504 s, half a level window. At 47 to 93 frames
+ * only the noise branch can match. The data-buzz branch reads whole windows.
  */
-export const ADMISSION_PROVEN_VOICE_MIN_FRAMES = SPEECH_WINDOW_HOP
+export const ADMISSION_PARTIAL_MIN_FRAMES = SPEECH_WINDOW_HOP
 /**
  * 10 dB: synthetic open-squelch noise and 4FSK/GMSK-like buzz spread a few dB per window (a frame's
  * 118 bins hold about 236 degrees of freedom, 4.34·√(2/236) ≈ 0.4 dB rms); speech with quieting
@@ -768,17 +847,48 @@ export const ADMISSION_DEFAULTS: AdmissionThresholds = Object.freeze({
 	minLoudLevelDbfs: ADMISSION_MIN_LOUD_LEVEL_DBFS,
 })
 /**
- * The admission bounds on a channel with proven analog voice: ADMISSION_DEFAULTS with the
- * partial-window floor (ADMISSION_PROVEN_VOICE_MIN_FRAMES, 47 frames). Read by finishPath only
- * there (FinishInput.admission.partialNoise); a file of 94 frames or more reads the same under both.
+ * Partial-window bounds for unpitched noise and voice proof. From 94 frames
+ * these give the same reading as ADMISSION_DEFAULTS.
  */
-export const ADMISSION_PROVEN_VOICE: AdmissionThresholds = Object.freeze({
+export const ADMISSION_PARTIAL: AdmissionThresholds = Object.freeze({
 	...ADMISSION_DEFAULTS,
-	minFrames: ADMISSION_PROVEN_VOICE_MIN_FRAMES,
+	minFrames: ADMISSION_PARTIAL_MIN_FRAMES,
 })
 
 /** Which admission branch measured a file as noise (admissionBranch). */
 export type AdmissionBranch = "noise" | "data-buzz"
+
+export type RecordingAudioContent =
+	| "speech"
+	| "pager-burst"
+	| "data-burst"
+	| "unknown"
+
+/** Description of a kept file only. Never used to decide whether to keep it. */
+export function recordingContent(
+	c: SpeechContent,
+	quietedShare: number | null,
+	pagerBurst: boolean,
+	possibleSpeech = speechHeard(c),
+): RecordingAudioContent {
+	if (pagerBurst) return possibleSpeech ? "unknown" : "pager-burst"
+	if (c.toneDominated) return "unknown"
+	if (
+		speechHeard(c) &&
+		(strongQuietedSpeech(c, quietedShare) ||
+			(strongSpeech(c) &&
+				c.maxLoudPitchShare >= ADMISSION_MAX_LOUD_PITCH_SHARE))
+	)
+		return "speech"
+	// Require a quiet interval as well as loud, flat, unpitched bursts.
+	if (
+		!possibleSpeech &&
+		c.minWindowP10Dbfs <= ADMISSION_MIN_FLOOR_DBFS &&
+		admissionBranch(c, ADMISSION_DEFAULTS, quietedShare) === "data-buzz"
+	)
+		return "data-burst"
+	return "unknown"
+}
 
 /**
  * The admission branch that measures the file as noise, null when none does or it is not measured
@@ -787,11 +897,13 @@ export type AdmissionBranch = "noise" | "data-buzz"
  * voice evidence (its loud frames pitched, maxLoudPitchShare, or a syllable-like top,
  * maxTopSpreadDb) and the loudest window is at full-deviation level (maxLoudLevelDbfs): bursts of
  * FM-demodulated data on a quiet carrier (paging, DMR) that RA-2 keeps by their quieting. `noise`
- * wins when both match. Both need a periodic share under maxPeriodicShare.
+ * wins when both match. Both need a periodic share under maxPeriodicShare. Strong speech
+ * with pitch on the quieted carrier rules out data buzz only.
  */
 export function admissionBranch(
 	c: SpeechContent,
 	thresholds: AdmissionThresholds = ADMISSION_DEFAULTS,
+	quietedPeriodicShare: number | null = null,
 ): AdmissionBranch | null {
 	if (c.levelFrames < thresholds.minFrames) return null
 	if (!(c.periodicShare < thresholds.maxPeriodicShare)) return null
@@ -804,7 +916,8 @@ export function admissionBranch(
 	if (
 		c.maxLoudPitchShare < thresholds.maxLoudPitchShare &&
 		c.maxTopSpreadDb < thresholds.maxTopSpreadDb &&
-		c.maxLoudLevelDbfs > thresholds.minLoudLevelDbfs
+		c.maxLoudLevelDbfs > thresholds.minLoudLevelDbfs &&
+		!strongQuietedSpeech(c, quietedPeriodicShare)
 	)
 		return "data-buzz"
 	return null
@@ -817,7 +930,8 @@ export function admissionBranch(
 export function admissionNoise(
 	c: SpeechContent,
 	thresholds: AdmissionThresholds = ADMISSION_DEFAULTS,
+	quietedPeriodicShare: number | null = null,
 ): boolean | null {
 	if (c.levelFrames < thresholds.minFrames) return null
-	return admissionBranch(c, thresholds) !== null
+	return admissionBranch(c, thresholds, quietedPeriodicShare) !== null
 }

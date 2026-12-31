@@ -1753,7 +1753,7 @@ export const MOCK_TRANSMISSIONS: readonly {
 	{
 		hz: 160625000,
 		durationMs: 5000,
-		title: "NFM voice",
+		title: "NFM 160.625 MHz",
 		ctcssHz: 88.5,
 		dtmf: null,
 	},
@@ -1774,7 +1774,7 @@ export const MOCK_TRANSMISSIONS: readonly {
 	{
 		hz: 161425000,
 		durationMs: 7000,
-		title: "NFM voice · DCS 023N",
+		title: "NFM 161.425 MHz",
 		ctcssHz: null,
 		dtmf: null,
 	},

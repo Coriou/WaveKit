@@ -1144,6 +1144,7 @@ describe(
 			it(`a crash before the covering snapshot (${crash} second line) restarts with the file still kept`, async () => {
 				const s = await splitGroup()
 				const dir = await tempRoot()
+				const prefixWritten = Promise.withResolvers<void>()
 				let calls = 0
 				const p = new ScannerPersistence({
 					dir,
@@ -1168,6 +1169,7 @@ describe(
 								expect(tail).not.toContain("\n")
 							}
 							await appendFile(path, data.slice(0, cut))
+							prefixWritten.resolve()
 							return new Promise<void>(() => undefined)
 						}
 						if (calls > 1) throw new Error("synthetic write failure")
@@ -1179,9 +1181,9 @@ describe(
 				const [e0, ...rest] = s.emitted
 				if (e0 === undefined) throw new Error("no entry")
 				if (crash !== "refused") {
-					void p.append(e0).catch(() => undefined)
-					for (const e of rest) void p.append(e).catch(() => undefined)
-					await new Promise(resolve => setTimeout(resolve, 50))
+					for (const entry of s.emitted)
+						void p.append(entry).catch(prefixWritten.reject)
+					await prefixWritten.promise
 				} else {
 					await p.append(e0)
 					for (const e of rest)

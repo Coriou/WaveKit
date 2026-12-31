@@ -64,6 +64,19 @@ describe("GET /api/scanner folders", () => {
 		expect(res.json().stateBackup).toEqual(stateBackup)
 	})
 
+	it("reports an unverified partial beside a complete backup path", async () => {
+		const stateBackup: ScannerStatus["stateBackup"] = {
+			outcome: "taken",
+			fromFormat: "unmarked",
+			toFormat: "f1-h3-r1",
+			path: ".backups/pre-unmarked.200",
+			unverified: true,
+		}
+		const server = await build({ enabled: true, stateBackup })
+		const res = await server.inject({ url: "/api/scanner" })
+		expect(res.json().stateBackup).toEqual(stateBackup)
+	})
+
 	it("omits the field before the migration ran", async () => {
 		const server = await build({ enabled: true })
 		const res = await server.inject({ url: "/api/scanner" })

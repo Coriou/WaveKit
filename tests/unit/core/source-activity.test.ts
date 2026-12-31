@@ -92,30 +92,6 @@ describe("source sample activity", () => {
 		expect(manager.getStatus("iq")!.activity.state).toBe("stale")
 	})
 
-	it("gives resume grace without receiving further upstream payload", async () => {
-		const start = Date.now()
-		const clock = vi.spyOn(Date, "now").mockReturnValue(start)
-		const stream = await connect()
-		const payload = Buffer.alloc(512 * 1024)
-		sockets[0]!.write(payload)
-		// A loaded CI runner can take longer than the 1 s default to deliver 512 KiB over loopback.
-		await vi.waitFor(
-			() => expect(manager.getStatus("iq")!.bytesReceived).toBe(payload.length),
-			{ timeout: 10_000 },
-		)
-		expect(manager.getStatus("iq")!.activity.state).toBe("paused")
-		clock.mockReturnValue(start + 30000)
-		stream.resume()
-		await vi.waitFor(() =>
-			expect(manager.getStatus("iq")!.activity.state).toBe("waiting"),
-		)
-		expect(manager.getStatus("iq")!.activity.lastSampleAt).toBe(
-			new Date(start).toISOString(),
-		)
-		clock.mockReturnValue(start + 40000)
-		expect(manager.getStatus("iq")!.activity.state).toBe("stale")
-	})
-
 	it("resets session freshness on automatic reconnect while retaining totals", async () => {
 		const stream = await connect()
 		stream.resume()

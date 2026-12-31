@@ -520,17 +520,10 @@ function sameTag(
 	return a.writer === b.writer && a.jobId === b.jobId
 }
 
-/** Frames of one field written and not receipted: FIFO flush, so the newest is the one that stays. */
-interface QueuedCount {
-	count: number
-	value: number
-	writer: TuningWriter | null
-	/**
-	 * Placed connections only: the session position each queued frame was written at, oldest
-	 * first from `writeHead` (FIFO with the flush; O(1) per frame, compacted when half is spent).
-	 */
-	writePos: number[] | null
-	writeHead: number
+/** Outstanding frames of one field in write order, compacted when half is spent. */
+interface FrameQueue {
+	entries: { frame: PendingFrame; writePos: number | null }[]
+	head: number
 }
 
 /** Where the intake placed a write's frames (SourceIntake.noteCommandBytes). */
@@ -583,7 +576,7 @@ export class LedgerConnection {
 	/** Placed beyond the live position, oldest first; at most TUNING_LEDGER_RING. */
 	private parked: ParkedFrame[] = []
 	/** Written frames not receipted yet, per field (backpressure, pre-session or parked). */
-	private readonly queued = new Map<TuningField, QueuedCount>()
+	private readonly queued = new Map<TuningField, FrameQueue>()
 	private closed = false
 	private live: SessionRecord | null = null
 	/** The position of the oldest parked frame (+Infinity: none). Hot path: compare, then release. */
@@ -603,16 +596,16 @@ export class LedgerConnection {
 
 	/** The newest not-yet-receipted frame of `field`, or null. */
 	queuedFrame(field: TuningField): QueuedFrameState | null {
-		const q = this.queued.get(field)
-		return q && q.count > 0 ? { value: q.value, writer: q.writer } : null
+		const frame = this.queued.get(field)?.entries.at(-1)?.frame
+		return frame
+			? { value: frame.value, writer: frame.tag?.writer ?? null }
+			: null
 	}
 
 	/** The lowest position a not-yet-receipted frame of `field` was written at, or null. */
 	queuedFrom(field: TuningField): number | null {
 		const q = this.queued.get(field)
-		return q && q.count > 0 && q.writePos !== null
-			? (q.writePos[q.writeHead] ?? null)
-			: null
+		return q ? q.entries[q.head]!.writePos : null
 	}
 
 	/**
@@ -644,7 +637,7 @@ export class LedgerConnection {
 				})
 				continue
 			}
-			this.unqueue(p.frame.field)
+			this.unqueue(p.frame)
 			const receipt = this.ledger.record(
 				session,
 				p.frame,
@@ -691,13 +684,13 @@ export class LedgerConnection {
 			}
 			const session = this.live
 			if (err) {
-				for (const frame of frames) this.unqueue(frame.field)
+				for (const frame of frames) this.unqueue(frame)
 				if (session) this.ledger.doubtSession(session, "both", "write-failed")
 				safeReceiptCallback(onReceipt, null)
 				return
 			}
 			if (placement !== undefined && placement.pos === null) {
-				for (const frame of frames) this.unqueue(frame.field)
+				for (const frame of frames) this.unqueue(frame)
 				if (placement.mismatch === true && session)
 					this.ledger.doubtSession(
 						session,
@@ -722,7 +715,7 @@ export class LedgerConnection {
 				frames.forEach((frame, i) => {
 					if (this.pending.length >= TUNING_LEDGER_RING) {
 						const gone = this.pending.shift()!
-						this.unqueue(gone.frame.field)
+						this.unqueue(gone.frame)
 						this.pendingEvicted.set(
 							gone.frame.field,
 							(this.pendingEvicted.get(gone.frame.field) ?? 0) + 1,
@@ -757,7 +750,7 @@ export class LedgerConnection {
 			}
 			let last: TuningReceipt | null = null
 			for (const frame of frames) {
-				this.unqueue(frame.field)
+				this.unqueue(frame)
 				last =
 					this.ledger.record(
 						session,
@@ -830,7 +823,7 @@ export class LedgerConnection {
 		session: SessionRecord,
 		p: ParkedFrame,
 	): TuningReceipt | null {
-		this.unqueue(p.frame.field)
+		this.unqueue(p.frame)
 		return this.ledger.record(session, p.frame, {
 			pos: p.atPos,
 			inFlightBytes: p.inFlightBytes,
@@ -839,36 +832,31 @@ export class LedgerConnection {
 
 	private enqueue(frame: PendingFrame, writePos: number): void {
 		const q = this.queued.get(frame.field)
-		const writer = frame.tag?.writer ?? null
-		if (q) {
-			q.count += 1
-			q.value = frame.value
-			q.writer = writer
-			q.writePos?.push(writePos)
-		} else
-			this.queued.set(frame.field, {
-				count: 1,
-				value: frame.value,
-				writer,
-				writePos: this.placed ? [writePos] : null,
-				writeHead: 0,
-			})
+		const entry = { frame, writePos: this.placed ? writePos : null }
+		if (q) q.entries.push(entry)
+		else this.queued.set(frame.field, { entries: [entry], head: 0 })
 	}
 
-	private unqueue(field: TuningField): void {
-		const q = this.queued.get(field)
+	private unqueue(frame: PendingFrame): void {
+		const q = this.queued.get(frame.field)
 		if (!q) return
-		q.count -= 1
-		if (q.count <= 0) {
-			this.queued.delete(field)
-			return
+		const { entries, head } = q
+		if (entries[head]!.frame === frame) {
+			// Ordered receipts consume the head in amortized O(1).
+			q.head += 1
+			if (q.head === entries.length) {
+				this.queued.delete(frame.field)
+				return
+			}
+		} else {
+			// A failed or null write can overtake a parked frame of the same field.
+			const index = entries.findIndex(entry => entry.frame === frame)
+			if (index <= head) return
+			entries.splice(index, 1)
 		}
-		const positions = q.writePos
-		if (positions === null) return
-		q.writeHead += 1
-		if (q.writeHead > 64 && q.writeHead * 2 > positions.length) {
-			positions.splice(0, q.writeHead)
-			q.writeHead = 0
+		if (q.head > 64 && q.head * 2 > entries.length) {
+			entries.splice(0, q.head)
+			q.head = 0
 		}
 	}
 }

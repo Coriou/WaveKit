@@ -351,7 +351,8 @@ function SearchBox({ room }: { room: boolean }) {
 function Categories() {
 	const { activity } = useServices()
 	const chip = useStore(activity, s => s.chip)
-	const counts = useStore(activity, s => s.counts)
+	// With audio, the core's counts include events the list leaves out (their recording is withheld)
+	const counts = useStore(activity, s => (s.audio ? null : s.counts))
 	const pick = (id: CategoryChipId) => activity.setChip(chip === id ? null : id)
 	return (
 		<div className="wka-chips" role="group" aria-label="Category">
@@ -449,7 +450,7 @@ function ListHeader({ feed, room }: { feed: ActivityFeed; room: boolean }) {
 	useStore(activity, s => s.tokens)
 	useStore(activity, s => s.chip)
 	useStore(activity, s => s.range)
-	useStore(activity, s => s.audio)
+	const audio = useStore(activity, s => s.audio)
 	const counts = useStore(activity, s => s.counts)
 	const total = useStore(activity, s => s.total)
 	const truncated = useStore(activity, s => s.countsTruncated)
@@ -459,7 +460,8 @@ function ListHeader({ feed, room }: { feed: ActivityFeed; room: boolean }) {
 		total,
 		truncated,
 		chip,
-		column: view !== null,
+		// the core also counts events whose recording is withheld, which the list leaves out
+		loaded: view !== null || audio,
 		events,
 		more,
 	})
@@ -530,6 +532,8 @@ function Notices({ feed }: { feed: ActivityFeed }) {
 	const error = useStore(feed, s => s.error)
 	const available = useStore(feed, s => s.available)
 	const empty = useStore(feed, s => s.items.length === 0)
+	// an empty page with older ones left says nothing yet: the list loads on, or offers "Load older"
+	const more = useStore(feed, s => s.nextPageToken !== null)
 	const query = useStore(feed, s => s.query)
 	const filtered = useStore(
 		activity,
@@ -545,7 +549,7 @@ function Notices({ feed }: { feed: ActivityFeed }) {
 	if (!available) return <Unavailable feed={feed} />
 	if (status === "error")
 		return (
-			<p className="wka-note" data-tone="warn">
+			<p className="wka-note" data-tone="warn" data-wk-load-failed="">
 				Could not load Activity: {error}
 				{retry ? ` · ${retry}` : ""}{" "}
 				<button
@@ -572,7 +576,7 @@ function Notices({ feed }: { feed: ActivityFeed }) {
 				<p className="wka-note">{RESET_TEXT[reset]}</p>
 			)}
 			{error && status === "live" && (
-				<p className="wka-note" data-tone="warn">
+				<p className="wka-note" data-tone="warn" data-wk-load-failed="">
 					Live updates stopped: {error}{" "}
 					<button
 						type="button"
@@ -611,6 +615,7 @@ function Notices({ feed }: { feed: ActivityFeed }) {
 			)}
 			{status === "live" &&
 				empty &&
+				!more &&
 				(filtered || timed ? (
 					<EmptyState
 						icon="search"
@@ -674,6 +679,7 @@ function Unavailable({ feed }: { feed: ActivityFeed }) {
 		<p
 			className="wka-note"
 			role="status"
+			data-wk-load-failed={notice.failed ? "" : undefined}
 			{...(notice.tone === "warn" ? { "data-tone": "warn" } : {})}
 		>
 			{notice.text}

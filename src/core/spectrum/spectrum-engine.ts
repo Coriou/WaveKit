@@ -246,6 +246,7 @@ export interface SpectrumEngineEvents {
 	 * stop() after the last pipeline event, with the stream that ended.
 	 */
 	stream: (stream: number, reason: EngineStreamReason) => void
+	"reports-incomplete": () => void
 	error: (err: Error) => void
 	warning: (code: EngineWarning["code"], deltaHz: number | null) => void
 }
@@ -1000,6 +1001,13 @@ export class SpectrumEngine extends EventEmitter implements EpochClock {
 		)
 	}
 
+	private finalReports = false
+
+	/** Only a fresh export acknowledges all input sent before the host closed. */
+	reportsDrained(): boolean {
+		return this.finalReports
+	}
+
 	/** Stops the engine; returns the pipeline's engine state for persistence. */
 	stop(): Promise<EngineState | null> {
 		if (this.stopping) return this.stopping
@@ -1014,6 +1022,7 @@ export class SpectrumEngine extends EventEmitter implements EpochClock {
 	}
 
 	private async stopOnce(): Promise<EngineState | null> {
+		this.finalReports = false
 		if (!this.running) return null
 		this.running = false
 		if (this.hostTimer) clearInterval(this.hostTimer)
@@ -1043,9 +1052,11 @@ export class SpectrumEngine extends EventEmitter implements EpochClock {
 		if (host) {
 			state = await host.exportState().catch((err: unknown) => {
 				this.log.warn({ err }, "Engine state export failed")
-				return this.persisted ?? null
+				return null
 			})
-			await host.close()
+			const closed = await host.close()
+			this.finalReports = state !== null && closed !== false
+			state ??= this.persisted ?? null
 		}
 		// After close: a worker delivers its last events before it exits (R2).
 		this.emit("stream", this.stream, "stop")
@@ -1657,9 +1668,16 @@ export class SpectrumEngine extends EventEmitter implements EpochClock {
 		this.flushBatch()
 		const old = this.host
 		try {
-			this.persisted =
-				(await old.exportState().catch(() => this.persisted)) ?? this.persisted
-			await old.close()
+			const state = await old.exportState().catch(() => null)
+			this.persisted = state ?? this.persisted
+			let drained = false
+			try {
+				const closed = await old.close()
+				drained = state !== null && closed !== false
+			} finally {
+				// Before the new stream closes observations or announces an epoch.
+				if (!drained) this.emit("reports-incomplete")
+			}
 			const caps = this.deps.sources.getCaps(this.sourceId)
 			if (!this.running) return
 			if (!isScannerIqFormat(caps)) {
@@ -1946,11 +1964,8 @@ export class SpectrumEngine extends EventEmitter implements EpochClock {
 					// these samples; the ring and probe taps already have the bytes.
 					this.flushBatch()
 					const samples = (piece.length - off) / this.bps
-					this.send({
-						kind: "gap",
-						startSample: start + off / this.bps,
-						samples,
-					})
+					const startSample = start + off / this.bps
+					this.send({ kind: "gap", startSample, samples })
 					this.workerDroppedSamples += samples
 					return
 				}

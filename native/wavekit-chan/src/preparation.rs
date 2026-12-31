@@ -30,6 +30,7 @@ pub(crate) struct Prepared {
 }
 struct Job {
     serial: u64,
+    has_peer: bool,
     spec: ChannelSpec,
     queue_bytes: usize,
     cancel: Arc<AtomicBool>,
@@ -126,6 +127,11 @@ impl Cache {
         if canceled() {
             return Err("channel preparation cancelled".into());
         }
+        // The first receiver does no extra design work. Installation checks
+        // again because a pending peer may have closed in the meantime.
+        if job.has_peer {
+            crate::channel::coarse::prepare(&job.spec, &job.cancel);
+        }
         let dsp = ChannelDsp::from_plan(job.spec.clone(), &plan);
         if canceled() {
             return Err("channel preparation cancelled".into());
@@ -170,7 +176,7 @@ impl Planner {
         queue_bytes: usize,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), SubmitError> {
-        self.submit_observed(serial, spec, queue_bytes, cancel, None)
+        self.submit_observed(serial, spec, queue_bytes, cancel, None, false)
             .map_err(|(error, _)| error)
     }
     pub fn submit_observed(
@@ -180,6 +186,7 @@ impl Planner {
         queue_bytes: usize,
         cancel: Arc<AtomicBool>,
         permits: Option<PreparationPermits>,
+        has_peer: bool,
     ) -> Result<(), (SubmitError, Option<PreparationPermits>)> {
         let mut s = self.shared.state.lock().unwrap();
         if s.stopping
@@ -192,6 +199,7 @@ impl Planner {
         s.queue_bytes += queue_bytes;
         s.jobs.push_back(Job {
             serial,
+            has_peer,
             spec,
             queue_bytes,
             cancel,
@@ -369,6 +377,7 @@ mod tests {
     fn job(spec: ChannelSpec) -> Job {
         Job {
             serial: 0,
+            has_peer: false,
             spec,
             queue_bytes: 1024,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -493,7 +502,8 @@ mod tests {
                 spec(48_000),
                 4096,
                 Arc::new(AtomicBool::new(false)),
-                Some(permits.preparation)
+                Some(permits.preparation),
+                false,
             )
             .is_ok());
         wait_until(|| !planner.shared.state.lock().unwrap().replies.is_empty());
@@ -555,7 +565,8 @@ mod tests {
                 spec(48_000),
                 4096,
                 cancel.clone(),
-                Some(permits.preparation)
+                Some(permits.preparation),
+                false,
             )
             .is_ok());
         wait_until(|| !planner.shared.state.lock().unwrap().replies.is_empty());

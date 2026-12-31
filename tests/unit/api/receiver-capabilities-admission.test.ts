@@ -11,6 +11,7 @@ import type {
 	NamedAccessRuntimeContext,
 	NamedAccessRuntimeOptions,
 } from "../../../src/access/runtime-context.js"
+import { LegacyBrowserPolicy } from "../../../src/access/legacy-browser.js"
 import { ApiServer } from "../../../src/api/server.js"
 import type { ApiServerDependencies } from "../../../src/api/server.js"
 import { SourceManager } from "../../../src/core/source-manager.js"
@@ -168,7 +169,7 @@ async function setup(
 						digitalAudio: "http://receiver.lan:9002",
 					},
 				}
-			: {}),
+			: { legacyPolicy: new LegacyBrowserPolicy([origin]) }),
 	})
 	servers.push(server)
 	const app = server.getApp()

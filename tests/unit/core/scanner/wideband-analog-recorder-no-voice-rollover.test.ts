@@ -107,20 +107,22 @@ async function noiseScene(h: Harness, seconds: number): Promise<void> {
 }
 
 describe("a no-voice channel's continuous signal past the file length limit", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	it("the file length limit is 120 s (the live roll-over files: 3 750 frames of 32 ms)", () => {
 		expect(WIDEBAND_MAX_FILE_MS).toBe(120_000)
 	})
 
-	it("3 minutes of continuous noise: no file kept, the first and its roll-over both discarded not-speech", async () => {
-		const h = low(noVoice)
-		await noiseScene(h, SCENE_S)
-		await h.rec.idle()
-		expect(h.ops.map(o => o.outcome)).not.toContain("finalized")
-		expect(
-			codes(h).filter(c => c === "discarded:not-speech").length,
-		).toBeGreaterThanOrEqual(2)
-	}, 300_000)
+	for (const [name, admission, code] of [
+		["admission on (the default)", undefined, "discarded:noise"],
+		["admission off", false, "discarded:not-speech"],
+	] as const)
+		it(`3 minutes of continuous noise, ${name}: no file kept, the first and its roll-over both ${code}`, async () => {
+			const h = low(noVoice, null, admission)
+			await noiseScene(h, SCENE_S)
+			await h.rec.idle()
+			expect(h.ops.map(o => o.outcome)).not.toContain("finalized")
+			expect(codes(h).filter(c => c === code).length).toBeGreaterThanOrEqual(2)
+		}, 300_000)
 
 	it("FROZEN: 3 minutes of continuous voice (syllables, pauses, no CTCSS): every file kept", async () => {
 		const h = low(noVoice)

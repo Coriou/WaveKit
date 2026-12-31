@@ -467,7 +467,7 @@ describe("rollback: every receipt and facts sidecar written parses with the base
 	const tx = (n: number): string => `tx_${String(n).padStart(26, "0")}`
 	const variants: [string, AnalogFinishFacts][] = [
 		[
-			"every fact the recorder gives",
+			"an older file kept as a noise sample",
 			{
 				keptBy: "noise-evidence",
 				speechHeard: true,
@@ -519,6 +519,14 @@ describe("rollback: every receipt and facts sidecar written parses with the base
 				await readFile(factsPath(h, op.operationId), "utf8"),
 			)
 			expect(BaseRecordingFactsSchema.safeParse(sidecar).success).toBe(true)
+			if (facts.keptBy === "noise-evidence") {
+				// The catalogue skips files which might still be open.
+				const settled = new Date(Date.now() - 10 * 60_000)
+				await utimes(join(h.root, receipt.artifact ?? ""), settled, settled)
+				const page = await h.inventory.list({ limit: "200" })
+				expect(page.items[0]?.keptBy).toBe("noise-evidence")
+				expect(page.items[0]?.facts?.finish.keptBy).toBe("noise-evidence")
+			}
 			expect(JSON.stringify(sidecar)).not.toContain("headTrimmedMs")
 		},
 	)

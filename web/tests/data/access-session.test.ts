@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { FetchLike } from "../../src/data/api-client.ts"
 import { createDataLayer, refreshDelayMs } from "../../src/data/index.ts"
+import { reloadForSession } from "../../src/app/services.ts"
 import { isReadOnly } from "../../src/app/context.ts"
 import { json } from "./fake-fetch.ts"
 import { fakeSockets } from "./fake-socket.ts"
@@ -68,7 +69,7 @@ describe("browser session on a protected core", () => {
 		data.dispose()
 	})
 
-	it("stays read-only without a session, then pairs, reopens the socket and reloads", async () => {
+	it("loads only in the new document after pairing", async () => {
 		let paired = false
 		const { fetch, seen } = core((method, path) => {
 			if (path === "/api/access/session")
@@ -82,57 +83,85 @@ describe("browser session on a protected core", () => {
 			return null
 		})
 		const sockets = fakeSockets()
-		const data = createDataLayer({ fetch, createSocket: sockets.factory })
+		const reload = vi.fn()
+		const options = { fetch, createSocket: sockets.factory, reload }
+		const page = createDataLayer(options)
+		await page.start()
+		expect(isReadOnly(page.access.get())).toBe(true)
+		await page.pair({ code: "ABCDE-FGHIJ", name: "Tablet", kind: "browser" })
+		expect(reload).toHaveBeenCalledWith(true)
+		expect(sockets.sockets).toHaveLength(0)
+		expect(seen.every(s => s.path.startsWith("/api/access/"))).toBe(true)
+		page.dispose()
+		const data = createDataLayer(options)
 		await data.start()
-		expect(data.access.get().session).toBeNull()
-		expect(isReadOnly(data.access.get())).toBe(true)
-		const before = sockets.sockets.length
-		const loadsBefore = seen.filter(s => s.path === "/api/sources").length
-		await data.pair({ code: "ABCDE-FGHIJ", name: "Tablet", kind: "browser" })
 		expect(isReadOnly(data.access.get())).toBe(false)
-		expect(sockets.sockets.length).toBe(before + 1)
-		expect(seen.filter(s => s.path === "/api/sources").length).toBe(
-			loadsBefore + 1,
-		)
+		expect(sockets.sockets).toHaveLength(1)
+		expect(seen.filter(s => s.path === "/api/sources")).toHaveLength(1)
+		expect(reload).toHaveBeenCalledTimes(1)
 		await data.api.patch("/api/live-audio/config", {}).catch(() => undefined)
 		expect(seen.at(-1)?.csrf).toBe("b".repeat(43))
 		data.dispose()
 	})
 
-	it("drops the session and the token when a request answers 401", async () => {
+	it("does not reload on a 401 while the session still works", async () => {
 		const { fetch, seen } = core((_method, path) =>
-			path === "/api/access/session"
-				? json(200, session("c"))
-				: path === "/api/tuner/s1/frequency"
-					? json(401, { code: "AUTH_REQUIRED" })
-					: null,
+			path === "/api/access/session" ? json(200, session("c")) : json(401, {}),
 		)
-		const data = createDataLayer({ fetch, createSocket: fakeSockets().factory })
-		await data.start()
-		await expect(
-			data.api.post("/api/tuner/s1/frequency", { frequency: 1 }),
-		).rejects.toMatchObject({ status: 401 })
-		expect(data.access.get().session).toBeNull()
-		await data.api.post("/api/tuner/s1/frequency").catch(() => undefined)
-		expect(seen.at(-1)?.csrf).toBeUndefined()
-		data.dispose()
-	})
-
-	it("logs out: clears the token even when the core does not answer", async () => {
-		const { fetch } = core(() => null)
+		const reload = vi.fn()
 		const data = createDataLayer({
-			fetch: async (url, init) =>
-				url === "/api/access/session" && (init?.method ?? "GET") === "GET"
-					? json(200, session("d"))
-					: url === "/api/access/session/logout"
-						? Promise.reject(new TypeError("offline"))
-						: fetch(url, init),
+			fetch,
+			reload,
 			createSocket: fakeSockets().factory,
 		})
 		await data.start()
-		expect(data.access.get().session).not.toBeNull()
+		await expect(data.api.blob("/recording")).rejects.toMatchObject({
+			status: 401,
+		})
+		const reads = seen.filter(s => s.path === "/api/access/session")
+		expect(reads.length).toBeGreaterThan(1)
+		expect(reload).not.toHaveBeenCalled()
+		data.dispose()
+	})
+
+	it("never navigates in a loop even if answers alternate across reloads", () => {
+		const entry = {
+			state: {},
+			replaceState(value: object) {
+				this.state = value
+			},
+		}
+		vi.stubGlobal("history", entry)
+		vi.stubGlobal("navigator", { userActivation: { hasBeenActive: false } })
+		try {
+			expect([true, false, true, false].map(reloadForSession)).toEqual([
+				true, true, false, false,
+			])
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it("keeps the session and token when either sign-out fails offline", async () => {
+		const { fetch, seen } = core((_method, path) => {
+			if (path === "/api/access/session") return json(200, session("d"))
+			if (path.endsWith("/logout") || path.endsWith("/revoke-all"))
+				throw new TypeError("offline")
+			return null
+		})
+		const reload = vi.fn()
+		const data = createDataLayer({
+			fetch,
+			reload,
+			createSocket: fakeSockets().factory,
+		})
+		await data.start()
 		await expect(data.logout()).rejects.toMatchObject({ status: 0 })
-		expect(data.access.get().session).toBeNull()
+		await expect(data.revokeAllDevices()).rejects.toMatchObject({ status: 0 })
+		expect(data.access.get().session).not.toBeNull()
+		await data.api.post("/test").catch(() => undefined)
+		expect(seen.at(-1)?.csrf).toBe("d".repeat(43))
+		expect(reload).not.toHaveBeenCalled()
 		data.dispose()
 	})
 

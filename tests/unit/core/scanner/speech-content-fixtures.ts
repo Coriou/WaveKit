@@ -10,6 +10,7 @@
  *   500 and 1 500 Hz), the third unvoiced (noise); 2 400 Hz peak (`peakHz`), the envelope at full
  *   depth (`depth` d: E′ = 1 − d·(1 + cos 2π·4t) / 2). `pauses`: "short", 300 ms of
  *   silence every 1.7 s; "long", 1.2 s of speech then 2.5 s of silence; "none", no pause.
+ * - loud-speech: sustained voiced harmonics with a gliding fundamental and shallow envelope.
  * - fsk: random symbols at `baud` over `levelsHz`; `tdma` keys it 30 ms on, 30 ms off (a DMR
  *   mobile's slot), the carrier staying on.
  * - tone: a sine at `hz`, 2 400 Hz peak.
@@ -53,6 +54,7 @@ interface FskWave {
 }
 export type Waveform =
 	| SpeechWave
+	| { readonly kind: "loud-speech" }
 	| FskWave
 	| { readonly kind: "tone"; readonly hz: number }
 	| { readonly kind: "silent" }
@@ -100,6 +102,18 @@ function deviation(w: Waveform, fs: number, rng: () => number): () => number {
 					level = w.levelsHz[Math.floor(rng() * w.levelsHz.length)] ?? 0
 				}
 				return w.tdma === true && t % 0.06 >= 0.03 ? 0 : level
+			}
+			case "loud-speech": {
+				const u = TWO_PI * (116 * t + 14 * t * t)
+				const harmonics =
+					Math.sin(3 * u) +
+					Math.sin(4 * u) +
+					0.6 * Math.sin(5 * u) +
+					0.3 * Math.sin(12 * u) +
+					0.3 * Math.sin(13 * u)
+				return (
+					2200 * (0.9 - 0.1 * Math.cos(4 * TWO_PI * t)) * Math.tanh(harmonics)
+				)
 			}
 			case "speech": {
 				if (
@@ -159,14 +173,14 @@ export function contentAudio(
 }
 
 /**
- * `seconds` of `signal` as CU8 IQ at CONTENT_FS, the carrier at CONTENT_OFFSET_HZ, in slices of
- * 9 600 samples (0.1 s): what contentAudio demodulates, for a test that feeds a recorder.
+ * `seconds` of `signal` as CU8 IQ in 0.1 s slices at CONTENT_OFFSET_HZ.
+ * The default rate is the recorder fixture rate.
  */
 export function contentIq(
 	signal: ContentSignal,
 	seconds: number,
+	fs = CONTENT_FS,
 ): Uint8Array[] {
-	const fs = CONTENT_FS
 	const rng = mulberry32(signal.seed ?? 5)
 	const noise = mulberry32((signal.seed ?? 5) + 1)
 	const sigma = AMP / Math.sqrt(2 * (12_500 / fs) * 10 ** (signal.cnrDb / 10))
@@ -185,7 +199,7 @@ export function contentIq(
 	const parts: Uint8Array[] = []
 	let phase = 0
 	const total = Math.round(seconds * fs)
-	const slice = 9_600
+	const slice = Math.max(1, Math.round(fs / 10))
 	for (let at = 0; at < total; at += slice) {
 		const n = Math.min(slice, total - at)
 		const cu8 = new Uint8Array(2 * n)

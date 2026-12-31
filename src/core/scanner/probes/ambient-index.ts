@@ -47,12 +47,14 @@ export class AmbientObservationIndex<T extends ChannelCandidate> {
 		hz: number,
 		reachHz: number,
 		includeSpan = false,
+		epoch?: number,
 	): T[] {
 		const radius = includeSpan ? reachHz + this.halfWidth : reachHz
 		const result: T[] = []
 		this.centres.range(sourceId, "ambient", hz - radius, hz + radius, entry => {
 			const observation = this.entries.get(entry.id)?.observation
-			if (observation) result.push(observation)
+			if (observation && (epoch === undefined || observation.epoch === epoch))
+				result.push(observation)
 		})
 		return result
 	}

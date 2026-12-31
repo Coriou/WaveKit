@@ -114,14 +114,14 @@ describe("tuned card anchors", () => {
 			at(1440, 900, {
 				drawer: {
 					id: "activity",
-					wantedW: 420,
 					expanded: false,
 					pane: null,
 					hasNoticeSlot: true,
 				},
 			}),
 		)
-		const freeW = 1440 - G - 420
+		// the column starts a gutter right of the dock (474 + 492)
+		const freeW = 966 + G
 		expect(L.cardFreeW).toBe(freeW)
 		for (const a of L.cardAnchors)
 			expect(a.x + CARD_W).toBeLessThanOrEqual(freeW - G)
@@ -145,7 +145,6 @@ describe("tuned card anchors", () => {
 			at(1440, 900, {
 				drawer: {
 					id: "scanner",
-					wantedW: 420,
 					expanded: false,
 					pane: { want: true, pushIn: true },
 					hasNoticeSlot: true,

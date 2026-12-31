@@ -11,6 +11,7 @@ import { cacheName, routeRequest, staleCaches } from "./sw-policy.ts"
 // Replaced in the built file by the plugin: the build's files (relative to the scope) and its version.
 const PRECACHE: readonly string[] = JSON.parse("__WK_PRECACHE__") as string[]
 const VERSION = "__WK_VERSION__"
+const HTML = "__WK_HTML__"
 
 // The worker globals the dom lib does not declare, kept to what this file touches.
 interface ExtendableEvent extends Event {
@@ -40,7 +41,18 @@ const shellUrl = new URL("index.html", scope).href
 const CACHE = cacheName(VERSION)
 
 worker.addEventListener("install", e => {
-	e.waitUntil(caches.open(CACHE).then(c => c.addAll(urls)))
+	// A late install must cache the document that names these exact chunks.
+	e.waitUntil(
+		caches.open(CACHE).then(async cache => {
+			await cache.addAll(urls.filter(url => url !== shellUrl))
+			await cache.put(
+				shellUrl,
+				new Response(HTML, {
+					headers: { "Content-Type": "text/html; charset=utf-8" },
+				}),
+			)
+		}),
+	)
 })
 
 worker.addEventListener("activate", e => {

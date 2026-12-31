@@ -61,9 +61,9 @@
 #     # burstAbsorber: { seconds: 0 }
 #     # delivery: auto # default; resolves to raw; channels is reserved and rejected
 #     caps:
-#       kind: "audio_pcm"
-#       sampleRate: 48000
-#       format: "S16LE"
+#       kind: "iq"
+#       sampleRate: 2048000
+#       format: "U8_IQ"
 #       exclusive: false
 #
 #   - id: "sdrpp-local"
@@ -106,8 +106,8 @@ sources: []
 #   rtl433      - ISM band signals (weather sensors, remotes, etc.)
 #
 # Decoder Integration Patterns:
-#   pure_consumer   - Reads the shared source on stdin: audio (dsd-fme, multimon-ng),
-#                     audio WaveKit demodulates from IQ (acarsdec, audio-demod base) or
+#   pure_consumer   - Reads the shared source on stdin: audio WaveKit demodulates
+#                     from IQ (dsd-fme, multimon-ng, acarsdec) or
 #                     IQ WaveKit decimates to the channel (dumpvdl2, IQ-decimate base)
 #   network_producer - Runs as service with network output (readsb, AIS-catcher)
 #   external_sdr    - Manages its own SDR hardware (base for custom adapters; no
@@ -153,10 +153,12 @@ sources: []
 #     sourceId: "rtl-pi"
 #     options:
 #       mode: "auto"           # auto, dmr, p25, ysf, dstar, nxdn, provoice
-#       # output: leave unset to stream decoded voice to the digital voice
-#       # stream (digitalVoice below). "null" = call metadata only; "wav" =
-#       # per-call WAV files in wavDir and no live audio; "udp" + udpHost +
-#       # udpPort sends voice to your own listener.
+#       # Leave output unset for the digital voice stream (digitalVoice below).
+#       # Use "null" for metadata only or "udp" with udpHost and udpPort.
+#       # Native per-call WAVs require an explicit non-DMR mode such as "ysf".
+#       # In "auto" and "dmr", output: "wav" gives metadata only and
+#       # enablePerCallRecording writes no files. In a supported mode,
+#       # output: "wav" writes to wavDir and disables live audio.
 #       voiceSlot: "both"      # DMR TDMA slots to synthesise: 1, 2 or "both"
 #       enablePerCallRecording: false  # per-call WAVs (dsd-fme -7 <dir> -P)
 #       perCallRecordingDir: "/app/decoded_calls"
@@ -447,6 +449,9 @@ digitalVoice:
 api:
   host: "0.0.0.0"
   port: 9000
+  # Extra trusted page origins in legacy mode, e.g. ["https://radio.example.org"].
+  cors:
+    origins: []
 
 # -----------------------------------------------------------------------------
 # Logging
@@ -553,7 +558,7 @@ csdr:
 #     minFreeDiskMb: 2048
 #     maxDiscoveries: 10000
 #     maxCapturesMb: 256         # burst IQ captures (job.capture)
-#   ws: { maxMessagesPerSecond: 10, spectrumHz: 10, spectrumBins: 512, spectrumSummaryBins: 2048, spectrumMaxProfiles: 4 }   # spectrum feed: default profile 0.5-25 Hz, 128-2048 bins; summary budget 512-2048 (provisional 2048) and profile cap 1-16 are config-only
+#   ws: { maxMessagesPerSecond: 10, spectrumHz: 10, spectrumBins: 512, spectrumSummaryBins: 2048, spectrumMaxProfiles: 4 }   # spectrum feed: default profile 0.5-25 Hz, 128-2048 bins; summary budget 512-8192 (default 2048) and profile cap 1-16 are config-only
 
 # -----------------------------------------------------------------------------
 # Health Monitoring
@@ -649,7 +654,7 @@ csdr:
 # various decoder types from the decoder expansion roadmap.
 #
 # Hardware setup:
-#   - RTL-SDR #1 (serial: 00000001): Audio source for voice decoders
+#   - RTL-SDR #1 (serial: 00000001): IQ source for voice and pager decoders
 #   - RTL-SDR #2 (serial: 00000002): Dedicated to ADS-B (readsb)
 #   - RTL-SDR #3 (serial: 00000003): Dedicated to ACARS/VDL2
 #   - RTL-SDR #4 (serial: 00000004): Dedicated to AIS
@@ -658,7 +663,18 @@ csdr:
 #
 # ---
 # sources:
-#   # Primary audio source from SDR++ or rtl_tcp
+#   # IQ receiver for the voice, pager and APRS decoders below
+#   - id: "rtl-pi"
+#     type: "rtl_tcp"
+#     host: "192.168.1.100"
+#     port: 1234
+#     caps:
+#       kind: "iq"
+#       sampleRate: 2048000
+#       format: "U8_IQ"
+#       exclusive: false
+#
+#   # Primary audio source from SDR++
 #   - id: "audio-main"
 #     type: "sdrpp-network"
 #     host: "127.0.0.1"
@@ -683,21 +699,21 @@ csdr:
 #
 # decoders:
 #   # -------------------------------------------------------------------------
-#   # Voice Decoders (pure_consumer pattern - receive audio via stdin)
+#   # Voice and pager decoders (WaveKit demodulates the IQ source)
 #   # -------------------------------------------------------------------------
 #   - id: "dsd-main"
 #     type: "dsd-fme"
 #     enabled: true
-#     sourceId: "audio-main"
+#     sourceId: "rtl-pi"  # an IQ source (U8_IQ): dsd-fme takes no audio source
 #     options:
-#       mode: "auto"
+#       mode: "ysf"    # Native WAVs require an explicit non-DMR mode.
 #       output: "wav"
 #       wavDir: "./decoded_calls"
 #
 #   - id: "pager-decoder"
 #     type: "multimon-ng"
 #     enabled: true
-#     sourceId: "audio-main"
+#     sourceId: "rtl-pi"
 #     options:
 #       modes: ["POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX"]
 #       verbosity: 1
@@ -726,8 +742,9 @@ csdr:
 #   # `options.channelHz`, else the only entry of `frequencies` (several entries
 #   # need channelHz), cut from the source's IQ; a second instance can take a
 #   # second channel.
-#   # Without the channelizer the instance demodulates the source centre plus
-#   # `offsetHz` (default 0): tune the source, or set offsetHz, to the channel.
+#   # Without the channelizer, options.channelHz pins one channel when the
+#   # capture centre is known. Otherwise omit channelHz and use offsetHz
+#   # (default 0) to follow the source centre at a fixed offset.
 #   - id: "acars-decoder"
 #     type: "acarsdec"
 #     enabled: true
@@ -788,7 +805,7 @@ csdr:
 #   - id: "aprs-decoder"
 #     type: "direwolf"
 #     enabled: true
-#     sourceId: "audio-main"
+#     sourceId: "rtl-pi"
 #     outputHost: "127.0.0.1"
 #     outputPort: 8001
 #     outputProtocol: "tcp"

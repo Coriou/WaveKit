@@ -225,6 +225,32 @@ export interface AnalogTransmissionPayload {
 	}
 }
 
+/** Evidence behind a scanner recording's Activity title. Burst shapes identify no protocol. */
+export type RecordingContent =
+	| "speech"
+	| "unknown"
+	| "pager-burst"
+	| "data-burst"
+	| "decoded-data"
+	| "pocsag"
+	| "flex"
+	| "aprs"
+
+/** Only a confirmed protocol puts a recording in that protocol's category. */
+export function recordingCategory(
+	content: RecordingContent | undefined,
+): ActivityCategory {
+	if (content === "pocsag" || content === "flex") return "paging"
+	if (content === "aprs") return "aprs"
+	if (
+		content === "data-burst" ||
+		content === "pager-burst" ||
+		content === "decoded-data"
+	)
+		return "other"
+	return "voice"
+}
+
 /**
  * Payload of a `recording-change` record: one scanner analog recording kept for good (its
  * provisional hold over, the file committed). Written once per such file, never for a discarded
@@ -255,8 +281,12 @@ export interface RecordingChangePayload {
 	observationStartedAt: string | null
 	/** Audio length of the file. */
 	durationMs: number
-	/** When the file was kept (ISO); the record's producedAt. */
+	/** When the file was kept (ISO), independent of the detected start. */
 	finalizedAt: string
+	/** Detected span of this part, excluding pre-roll and hang. Its start is producedAt. */
+	signal?: { startedAt: string; durationMs: number }
+	/** Evidence for this file, absent on older records. */
+	content?: RecordingContent
 	/** The transmission open at the file's first sample; absent on records stored before it. */
 	txId?: string
 	/** The other transmissions open while the file was (1 to 7, never `txId`); absent when none. */
@@ -667,7 +697,11 @@ export interface ActivityErrorMessage {
 	}
 }
 
+/** Maximum detail reads a recording rename commit can trigger per list. */
+export const ACTIVITY_RENAME_MAX = 4
+
 export type ActivityServerMessage =
+	| { type: "activity:renamed"; channel: "activity"; data: readonly string[] }
 	| ActivityRecordsMessage
 	| ActivityProgressMessage
 	| ActivityResetMessage

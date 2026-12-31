@@ -29,12 +29,20 @@
  */
 
 import * as dgram from "node:dgram"
+import type { LegacyBrowserPolicy } from "../access/legacy-browser.js"
 import type { NodeHttpAccessOptions } from "../access/node-http-adapter.js"
 import { EventEmitter } from "node:events"
 import type * as http from "node:http"
 import { z } from "zod"
 import type { DigitalVoiceConfig } from "../config.js"
-import type { DecoderConfig } from "../decoders/types.js"
+import { CallCapture } from "./dv-tap/capture.js"
+import type { DigitalRecordingStatus } from "@wavekit/api-types"
+import type {
+	DvCallTap,
+	RecordingLoss,
+	RecordingOutcome,
+} from "./dv-tap/types.js"
+import type { DecoderConfig, DecoderOutput } from "../decoders/types.js"
 import {
 	DSD_FME_LINE_CLUMP_MS,
 	DSD_FME_MODES,
@@ -123,6 +131,7 @@ export interface DigitalVoiceDecoderStatus {
 }
 
 export interface DigitalVoiceStatus {
+	recordings?: DigitalRecordingStatus
 	enabled: boolean
 	running: boolean
 	config: DigitalVoiceConfig
@@ -141,6 +150,7 @@ export interface DigitalVoiceStatus {
 export interface DigitalVoiceServiceOptions {
 	/** Borrowed shared protected policy/session/lease authority. */
 	httpAccess?: NodeHttpAccessOptions
+	legacyPolicy?: LegacyBrowserPolicy
 	/** Canonical configured public origin; never inferred from listener binding. */
 	publicOrigin?: string
 	httpHost?: string
@@ -196,6 +206,7 @@ function lenientHex(maxLength: number) {
 }
 
 const VoiceCallStateSchema = z.object({
+	endReason: z.unknown().optional(),
 	callId: z.string().min(1),
 	/** The call's transmission id; malformed: dropped, the call kept. */
 	txId: z.string().regex(TX_ID).optional().catch(undefined),
@@ -248,9 +259,10 @@ function droppedMetadataFields(
 const DEFAULT_UDP_RECEIVE_BUFFER_BYTES = 32 * 1024
 
 interface VoiceChannel {
+	parentId?: string
 	decoderId: string
 	/** "scanner": a probe channel added at runtime; never served on /stream. */
-	owner: "config" | "scanner"
+	owner: "config" | "scanner" | "placement"
 	mode: DsdFmeMode
 	channels: VoiceChannels
 	socket: dgram.Socket
@@ -925,9 +937,15 @@ export class DigitalVoiceService
 	private readonly log: Logger
 	private readonly config: DigitalVoiceConfig
 	private readonly options: Required<
-		Omit<DigitalVoiceServiceOptions, "httpAccess" | "publicOrigin" | "httpHost">
+		Omit<
+			DigitalVoiceServiceOptions,
+			"legacyPolicy" | "httpAccess" | "publicOrigin" | "httpHost"
+		>
 	> &
-		Pick<DigitalVoiceServiceOptions, "httpAccess" | "publicOrigin" | "httpHost">
+		Pick<
+			DigitalVoiceServiceOptions,
+			"legacyPolicy" | "httpAccess" | "publicOrigin" | "httpHost"
+		>
 	private readonly channels: Map<string, VoiceChannel> = new Map()
 	private readonly http: AudioHttpServer
 	private running = false
@@ -938,6 +956,11 @@ export class DigitalVoiceService
 	private metadataDropLogged = false
 	/** Auto listen route taps (auto-listen-route 3.3); empty unless `/auto` has a client. */
 	private readonly voiceTaps = new Set<VoiceTap>()
+	private readonly captures = new Set<CallCapture>()
+	/** A scanner or Identify probe can opt out even without a voice socket. */
+	private readonly liveOnlyProbes = new Set<string>()
+	/** Explicit WAV output has no HTTP stream or auto-listen route. */
+	private readonly recordingOnly = new Map<string, VoiceChannel>()
 	private voiceTapFailureLogged = false
 
 	constructor(
@@ -961,7 +984,137 @@ export class DigitalVoiceService
 			req => this.resolveRoute(req),
 			err => this.emitError(err),
 			options.httpAccess,
+			options.legacyPolicy,
 		)
+	}
+
+	private readonly recordings: DigitalRecordingStatus = {
+		seen: 0,
+		clear: 0,
+		saved: 0,
+		lost: {
+			noSamples: 0,
+			skew: 0,
+			noEnd: 0,
+			tooShort: 0,
+			noClearance: 0,
+			quota: 0,
+			disk: 0,
+			memory: 0,
+			off: 0,
+			portNotListening: 0,
+		},
+	}
+	private readonly warnedAt = new Map<RecordingLoss, number>()
+
+	countRecording(outcome: RecordingOutcome): void {
+		if (outcome === "seen" || outcome === "clear" || outcome === "saved") {
+			this.recordings[outcome]++
+			return
+		}
+		this.recordings.lost[outcome]++
+		if (outcome === "off") return
+		const now = performance.now()
+		if (now - (this.warnedAt.get(outcome) ?? -Infinity) < 3600000) return
+		this.warnedAt.set(outcome, now)
+		this.log.warn({ reason: outcome }, "Digital call recording lost")
+	}
+
+	/** Record independently of live playback. Each tap owns its blocks. */
+	addCallTap(tap: DvCallTap): () => void {
+		const capture: CallCapture = new CallCapture(
+			tap,
+			this.config.recordCalls.maxCallMs,
+			outcome => {
+				// Additional observers must not multiply the recorder's counts.
+				if (this.captures.values().next().value === capture)
+					this.countRecording(outcome)
+			},
+		)
+		this.captures.add(capture)
+		return () => {
+			capture.close()
+			this.captures.delete(capture)
+		}
+	}
+
+	noteCallOutput(parentId: string, output: DecoderOutput): void {
+		const decoderId = output.voiceOwner ?? parentId
+		if (this.liveOnlyProbes.has(decoderId)) {
+			if (output.type === "call_start") {
+				this.countRecording("seen")
+				this.countRecording("off")
+			}
+			return
+		}
+		const channel =
+			this.channels.get(decoderId) ?? this.recordingOnly.get(decoderId)
+		if (
+			!channel ||
+			(channel.parentId ?? decoderId) !== parentId ||
+			!this.captures.size
+		) {
+			if (output.type === "call_start") {
+				this.countRecording("seen")
+				this.countRecording(
+					channel && !this.captures.size ? "disk" : "portNotListening",
+				)
+			}
+			return
+		}
+		for (const capture of this.captures) {
+			try {
+				capture.output(channel, output)
+			} catch {
+				capture.reset(decoderId)
+			}
+		}
+	}
+
+	/** Preserve explicit single-protocol WAV replay without exposing a new stream. */
+	async prepareRecordingOutputs(
+		configs: DecoderConfig[],
+	): Promise<DecoderConfig[]> {
+		if (!this.config.recordCalls.enabled) return configs
+		const result: DecoderConfig[] = []
+		for (const config of configs) {
+			const { options } = config
+			if (
+				config.type !== "dsd-fme" ||
+				options["output"] !== "wav" ||
+				(options["mode"] !== "ysf" && options["mode"] !== "dstar") ||
+				this.channels.has(config.id) ||
+				this.recordingOnly.has(config.id)
+			) {
+				result.push(config)
+				continue
+			}
+			try {
+				const channel = await this.createChannel(config, "config")
+				this.recordingOnly.set(config.id, channel)
+				result.push(
+					this.routeConfig(
+						{
+							...config,
+							options: {
+								...options,
+								enablePerCallRecording: true,
+								perCallRecordingDir:
+									options["wavDir"] ?? options["perCallRecordingDir"],
+							},
+						},
+						channel,
+					),
+				)
+			} catch {
+				this.log.warn(
+					{ decoderId: config.id },
+					"Could not bind call recording socket",
+				)
+				result.push(config)
+			}
+		}
+		return result
 	}
 
 	/** Rate of the mono voice handed to taps (8 kHz s16le). */
@@ -1055,8 +1208,14 @@ export class DigitalVoiceService
 	 * to it (spec § 6.5). Unchanged when digital voice is disabled or the
 	 * config sets its own output. Does not start the server: ensureStarted().
 	 */
-	async addChannel(config: DecoderConfig): Promise<DecoderConfig> {
-		if (!this.config.enabled || !this.isEligible(config)) return config
+	async addChannel(
+		config: DecoderConfig,
+		record = true,
+	): Promise<DecoderConfig> {
+		if (!this.config.enabled || !this.isEligible(config)) {
+			if (!record) this.liveOnlyProbes.add(config.id)
+			return config
+		}
 		if (this.channels.has(config.id)) {
 			throw new WaveKitError(
 				`Digital voice channel already exists: ${config.id}`,
@@ -1072,15 +1231,57 @@ export class DigitalVoiceService
 				"DIGITAL_VOICE_CHANNEL_EXISTS",
 			)
 		}
+		if (!record) this.liveOnlyProbes.add(config.id)
 		this.channels.set(config.id, channel)
 		return this.routeConfig(config, channel)
 	}
 
+	/** A placement runs another process. Its PCM must never target the parent's socket. */
+	async preparePlacement(
+		config: DecoderConfig,
+		parentId: string,
+	): Promise<DecoderConfig> {
+		const privateChannel = this.recordingOnly.has(parentId)
+		if (!privateChannel && !this.channels.has(parentId)) return config
+		try {
+			const channel = await this.createChannel(config, "placement")
+			channel.parentId = parentId
+			const target = privateChannel ? this.recordingOnly : this.channels
+			target.set(config.id, channel)
+			return this.routeConfig(config, channel)
+		} catch {
+			this.log.warn(
+				{ decoderId: config.id },
+				"Could not bind placement audio, disabling its output",
+			)
+			return { ...config, options: { ...config.options, output: "null" } }
+		}
+	}
+
+	/** Retuning keeps the process and socket. Only the worker's placement key moves. */
+	resetCapture(id: string, nextId: string): void {
+		for (const capture of this.captures) capture.reset(id)
+		if (id === nextId) return
+		const routes = this.recordingOnly.has(id)
+			? this.recordingOnly
+			: this.channels
+		const channel = routes.get(id)
+		if (!channel) return
+		routes.delete(id)
+		channel.decoderId = nextId
+		routes.set(nextId, channel)
+		if (routes === this.channels) this.notifyTaps(tap => tap.detach(id))
+	}
+
 	/** Disconnects the channel's listeners and releases its socket; no-op if unknown. */
 	async removeChannel(decoderId: string): Promise<void> {
-		const channel = this.channels.get(decoderId)
+		this.liveOnlyProbes.delete(decoderId)
+		const channel =
+			this.channels.get(decoderId) ?? this.recordingOnly.get(decoderId)
 		if (!channel) return
+		this.recordingOnly.delete(decoderId)
 		this.channels.delete(decoderId)
+		for (const capture of this.captures) capture.reset(decoderId)
 		channel.detach?.()
 		this.stopPaced(channel)
 		this.resetHold(channel, true)
@@ -1127,7 +1328,9 @@ export class DigitalVoiceService
 
 	/** Follows a decoder's call state (its "voice-call" events). */
 	attachDecoder(decoderId: string, source: VoiceCallSource): void {
-		const channel = this.channels.get(decoderId)
+		for (const capture of this.captures) capture.reset(decoderId)
+		const channel =
+			this.channels.get(decoderId) ?? this.recordingOnly.get(decoderId)
 		if (!channel) return
 		channel.detach?.()
 		// A new source (a restarted decoder) never sends the old calls' ends.
@@ -1213,7 +1416,15 @@ export class DigitalVoiceService
 	/** Stops the stream and releases the UDP sockets (shutdown only). */
 	async destroy(): Promise<void> {
 		await this.stop()
+		for (const channel of this.recordingOnly.values()) {
+			for (const capture of this.captures) capture.reset(channel.decoderId)
+			channel.detach?.()
+			channel.socket.close()
+		}
+		this.recordingOnly.clear()
+		this.liveOnlyProbes.clear()
 		for (const channel of this.channels.values()) {
+			for (const capture of this.captures) capture.reset(channel.decoderId)
 			channel.detach?.()
 			channel.socket.close()
 			this.notifyTaps(tap => tap.detach(channel.decoderId))
@@ -1229,6 +1440,7 @@ export class DigitalVoiceService
 			d => this.channels.get(d.decoderId)?.owner === "config",
 		)
 		const status: DigitalVoiceStatus = {
+			recordings: { ...this.recordings, lost: { ...this.recordings.lost } },
 			enabled: this.config.enabled,
 			running: this.running,
 			config: { ...this.config },
@@ -1255,7 +1467,7 @@ export class DigitalVoiceService
 
 	private async createChannel(
 		config: DecoderConfig,
-		owner: "config" | "scanner",
+		owner: "config" | "scanner" | "placement",
 	): Promise<VoiceChannel> {
 		const modeOption = config.options["mode"] ?? "auto"
 		const mode: DsdFmeMode = isDsdFmeMode(modeOption) ? modeOption : "auto"
@@ -1323,6 +1535,7 @@ export class DigitalVoiceService
 		})
 		socket.on("message", (msg: Buffer) => this.ingest(channel, msg))
 		socket.on("error", err => {
+			for (const capture of this.captures) capture.reset(channel.decoderId)
 			this.log.warn(
 				{ err, decoderId: channel.decoderId },
 				"Digital voice UDP socket error",
@@ -1334,6 +1547,21 @@ export class DigitalVoiceService
 	private ingest(channel: VoiceChannel, datagram: Buffer): void {
 		channel.datagrams++
 		channel.lastDatagramAt = new Date()
+		const privateChannel = this.recordingOnly.get(channel.decoderId) === channel
+		if (
+			privateChannel ||
+			(this.channels.get(channel.decoderId) === channel &&
+				!this.liveOnlyProbes.has(channel.decoderId))
+		) {
+			for (const capture of this.captures) {
+				try {
+					capture.frame(channel, datagram)
+				} catch {
+					capture.reset(channel.decoderId)
+				}
+			}
+		}
+		if (privateChannel) return
 		// `own`: this service's stream is paced. Taps alone never move its counters (7.2).
 		const own = channel.paced.running
 		if (!this.running || (!own && this.voiceTaps.size === 0)) return
@@ -1954,6 +2182,7 @@ export class DigitalVoiceService
 	private handleVoiceCall(channel: VoiceChannel, raw: unknown): void {
 		const parsed = VoiceCallStateSchema.safeParse(raw)
 		if (!parsed.success) {
+			for (const capture of this.captures) capture.reset(channel.decoderId)
 			this.log.warn(
 				{ decoderId: channel.decoderId, issues: parsed.error.issues },
 				"Ignoring a malformed voice-call event",
@@ -1989,6 +2218,15 @@ export class DigitalVoiceService
 			...(state.ran !== undefined ? { ran: state.ran } : {}),
 			...(state.errors !== undefined ? { errors: state.errors } : {}),
 		}
+		if (!this.liveOnlyProbes.has(channel.decoderId)) {
+			for (const capture of this.captures) {
+				try {
+					capture.voice(channel, call, state.endReason !== undefined)
+				} catch {
+					capture.reset(channel.decoderId)
+				}
+			}
+		}
 		const key = slotKey(call.slot)
 		const held = holdsCall(channel.hold, call.callId)
 		// Fresh: this call was not active and restricted already (it starts,
@@ -2011,6 +2249,7 @@ export class DigitalVoiceService
 			channel.lastCall = call
 		}
 		channel.call = restrictiveCall(channel.calls)
+		if (this.recordingOnly.get(channel.decoderId) === channel) return
 		this.updateHold(channel, call)
 		// Never play audio of a call that is not clear, even if some was queued:
 		// a call already held has none queued, and one that starts holding took

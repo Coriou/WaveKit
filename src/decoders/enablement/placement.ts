@@ -1,3 +1,4 @@
+import { decoderInputMismatch } from "../../core/decoder-input.js"
 import { ADMISSION_EPSILON_HZ } from "../../core/channelizer/admission.js"
 import { BAND_DEFAULTS } from "../band-defaults.js"
 import {
@@ -501,6 +502,9 @@ interface PlannerGrouping {
 }
 
 type PlannerUnplacedReason =
+	| "source-rate-unknown"
+	| "unsupported-input-kind"
+	| "unsupported-input-format"
 	| "decoder-unavailable"
 	| "channelizer-unavailable"
 	| "frequency-out-of-band"
@@ -525,15 +529,32 @@ function groupPlacements(input: PlannerInput): PlannerGrouping {
 			continue
 		}
 		if (d.mode !== "auto" && d.mode !== "always") continue
-		const sources = input.sources.filter(
+		const eligible = input.sources.filter(
 			s =>
 				validSource(s) &&
 				(d.configuredSourceId !== null
 					? s.id === d.configuredSourceId
-					: s.dedicatedScanner === false &&
-						(s.reservedBy === null || s.reservedBy === d.id)) &&
-				windowValid(s),
+					: !s.dedicatedScanner &&
+						(s.reservedBy === null || s.reservedBy === d.id)),
 		)
+		const compatible = eligible.filter(
+			s => !d.input || !s.caps || !decoderInputMismatch(d.input, s.caps),
+		)
+		if (eligible.length && !compatible.length) {
+			unplaced.set(
+				d.id,
+				eligible.some(s => s.caps?.kind === d.input)
+					? "unsupported-input-format"
+					: "unsupported-input-kind",
+			)
+			continue
+		}
+		const sources = compatible.filter(windowValid)
+		// An absolute channel cannot be mixed until the receiver has a centre.
+		if (!sources.length && positive(d.rawChannelHz)) {
+			unplaced.set(d.id, "source-rate-unknown")
+			continue
+		}
 		const candidates: Candidate[] = []
 		let channelizerMissing = false
 		// 3.14: the band fits some candidate but no placement fits the window.
@@ -654,10 +675,13 @@ function groupPlacements(input: PlannerInput): PlannerGrouping {
 				(d.channelPlacements !== true || s.channelizerAvailable !== true)
 			) {
 				if (d.origin === "config") {
-					if (bandFits(d, centre, bandHalf))
+					const hz = positive(d.rawChannelHz) ? d.rawChannelHz : null
+					if (hz !== null && !fitsReach(d, s, hz)) {
+						if (fitFailureCounts(hz)) tooNarrow = true
+					} else if (bandFits(d, hz ?? centre, hz === null ? bandHalf : 0))
 						local.push({
 							source: s,
-							hz: null,
+							hz,
 							reach: "raw",
 							origin: "configured",
 							index: 0,
@@ -909,6 +933,23 @@ function groupPlacements(input: PlannerInput): PlannerGrouping {
 				(d.origin === "catalogue" || followsVfo) &&
 				d.configuredChannelsHz.length === 0
 			) {
+				// Include exact proved tunings before the first scanner frame. Negative
+				// indices also put them first in the unranked fallback, newest first.
+				for (const proof of act.recalled ?? []) {
+					if (
+						proof.decoderId !== d.id ||
+						proof.sourceId !== s.id ||
+						local.length >= ACTIVITY_MAX_CANDIDATES ||
+						!dsdActivitySlotAllowed(d.bandRegion, proof.hz) ||
+						(input.vfo?.sourceId === s.id &&
+							Math.abs(input.vfo.frequencyHz - proof.hz) <=
+								d.channelBandwidthHz / 2)
+					)
+						continue
+					const listed = local.find(c => c.hz === proof.hz)
+					if (listed?.origin === "bandplan") listed.index = -proof.checkedAt
+					else if (!listed) add(proof.hz, "bandplan", -proof.checkedAt)
+				}
 				const addObserved = (actualHz: number, hz = actualHz) => {
 					if (
 						!Number.isInteger(actualHz) ||

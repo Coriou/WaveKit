@@ -876,7 +876,7 @@ describe("regional routes on actual legacy ApiServer", () => {
 			method: "OPTIONS",
 			url: "/api/regional/families",
 			headers: {
-				origin: "http://test.invalid",
+				origin: "http://localhost:3100",
 				"access-control-request-method": "GET",
 			},
 		})

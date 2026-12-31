@@ -148,9 +148,26 @@ describe("call trust of a stored call_end", () => {
 		expect(callTrustAdmits(label, {})).toBe(false)
 	})
 
-	it("admits D-STAR and YSF unless encryptionKnown false; null and unknown labels fail closed", () => {
+	it("requires an explicit clear verdict for D-STAR and YSF", () => {
 		for (const label of ["dstar", "D-STAR", "ysf"]) {
-			expect(callTrustAdmits(label, {})).toBe(true)
+			expect(callTrustAdmits(label, {})).toBe(false)
+			expect(callTrustAdmits(label, { flags: { encrypted: false } })).toBe(true)
+			expect(callTrustAdmits(label, { encrypted: false })).toBe(true)
+			for (const value of [null, 0, "false", true]) {
+				expect(
+					callTrustAdmits(label, {
+						encrypted: value,
+						flags: { encrypted: false },
+					}),
+				).toBe(false)
+				expect(callTrustAdmits("p25", { ...proven, encrypted: value })).toBe(
+					false,
+				)
+			}
+			for (const encryptionKnown of [false, null, 1, "true"])
+				expect(
+					callTrustAdmits(label, { encrypted: false, encryptionKnown }),
+				).toBe(false)
 			expect(callTrustAdmits(label, { encryptionKnown: false })).toBe(false)
 			expect(callTrustAdmits(label, { encrypted: true })).toBe(false)
 		}

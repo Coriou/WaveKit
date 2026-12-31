@@ -291,8 +291,10 @@ export function identifyHarness(
 	/** Advances the clock, ticks the runner and pumps the pool (as ScannerService.tick does), then lets spawns and releases settle. */
 	const advance = async (ms: number): Promise<void> => {
 		const to = pool.clock.now + ms
-		if (state.iqFlowing) feedBlocks(to)
-		else lastBlockAt = null
+		if (state.iqFlowing) {
+			if (pool.engine.tapCount) pool.engine.push(1)
+			feedBlocks(to)
+		} else lastBlockAt = null
 		pool.clock.now = to
 		runner.tick(pool.clock.now)
 		pool.pool.pump()

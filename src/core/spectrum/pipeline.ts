@@ -1,3 +1,4 @@
+import { ENGINE_STATE_VERSION } from "../state-versions.js"
 import { performance } from "node:perf_hooks"
 import { WaveKitError } from "../../utils/errors.js"
 import { segment } from "./emissions/segmenter.js"
@@ -25,6 +26,7 @@ import type {
 } from "./types.js"
 import {
 	dcGuardBins,
+	exclusionBins,
 	defaultK,
 	Detector,
 	shortK,
@@ -394,6 +396,7 @@ export class SpectrumPipeline {
 
 	private blockIndex = -1
 	private blockFrames = 0
+	private firstFrame: number | undefined
 	private blockClipped = 0
 	/** Index of the epoch's last block that recorded noise edges; the detector's history is valid only for the next one. */
 	private noiseEdgeBlock = -1
@@ -750,7 +753,16 @@ export class SpectrumPipeline {
 		this.wirePending = false
 		switch (input.kind) {
 			case "bytes":
-				this.onBytes(input.startSample, input.bytes)
+				try {
+					this.onBytes(input.startSample, input.bytes)
+				} catch (err) {
+					// Even a partially consumed input can leave frames in the next summary.
+					this.gaps.push({
+						start: input.startSample,
+						end: input.startSample + input.bytes.length / this.bytesPerSample,
+					})
+					throw err
+				}
 				break
 			case "gap":
 				this.onGap(input.startSample, input.samples)
@@ -806,7 +818,7 @@ export class SpectrumPipeline {
 
 	exportEngineState(): EngineState {
 		const state: EngineState = {
-			version: 1,
+			version: ENGINE_STATE_VERSION,
 			absoluteFloors: this.floor.exportState().absoluteFloors,
 			spurs: this.spurs.exportState().spurs,
 			provisionalSpurs: this.provisional.exportState(this.spurs)
@@ -1343,6 +1355,14 @@ export class SpectrumPipeline {
 	private onFrame(f: Frame): void {
 		const blockEnd = this.enterFrame(f)
 		if (blockEnd < 0) return
+		// Frames start on the input grid, which may be offset from the settled
+		// block grid. Only consecutive hops can certify a continuous interval.
+		if (!this.blockFrames) this.firstFrame = f.startSample
+		else if (
+			this.firstFrame !== undefined &&
+			f.startSample !== this.firstFrame + this.blockFrames * this.hop
+		)
+			this.firstFrame = undefined
 		const sample = this.profileOn && this.sampling
 		const frameStart = sample ? this.profileClock() : 0
 		if (this.pendingWindowMs > 0) {
@@ -1881,6 +1901,7 @@ export class SpectrumPipeline {
 			gap,
 			overload,
 			burstSegments: burstSet,
+			mergeRules: segOpts,
 			// Pairing reads the channel plan's reach; without a plan the tracker skips it.
 			...(this.planActive ? { pairReachBins: this.pairReachBins } : {}),
 		}
@@ -1950,7 +1971,13 @@ export class SpectrumPipeline {
 				burstSet,
 			)
 			this.take(sample, "wire", t)
-			this.out.push({ kind: "block-summary", summary })
+			this.out.push({
+				kind: "block-summary",
+				summary,
+				...(gap || this.firstFrame === undefined
+					? {}
+					: { analysedFrom: this.firstFrame, blockStart }),
+			})
 		}
 		if (sample) this.closeSample()
 	}
@@ -2670,8 +2697,7 @@ export class SpectrumPipeline {
 		this.exclusionMask.fill(0)
 		this.exclusionEdges = []
 		for (const x of this.masks.exclusions) {
-			const first = Math.max(0, Math.ceil(binOf(x.startHz)))
-			const last = Math.min(n - 1, Math.floor(binOf(x.endHz)))
+			const [first, last] = exclusionBins(x, c, this.binHz, n)
 			if (first > last) continue
 			this.exclusionMask.fill(1, first, last + 1)
 			this.exclusionEdges.push(first, last + 1)

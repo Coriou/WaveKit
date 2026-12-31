@@ -131,6 +131,7 @@ interface ExpectedError {
 	data: { code: string; message: string; id?: string }
 }
 type ExpectedServer =
+	| { type: "activity:renamed"; channel: "activity"; data: readonly string[] }
 	| ExpectedRecords
 	| ExpectedProgress
 	| ExpectedReset

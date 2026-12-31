@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
+import { WebSocket } from "ws"
+import { LegacyBrowserPolicy } from "../../../src/access/legacy-browser.js"
 import * as fc from "fast-check"
 import {
 	ApiServer,
@@ -452,6 +454,121 @@ describe("API Server", () => {
 	})
 
 	describe("CORS Support", () => {
+		it("keeps the dev and image proxies, LAN clients, Docker and health probes working", async () => {
+			await apiServer.start()
+			const app = apiServer.getApp()
+			for (const [host, origin] of [
+				["localhost:3100", "http://localhost:3100"],
+				["127.0.0.1:3200", "http://127.0.0.1:3200"],
+				["127.0.0.1:3300", "http://localhost:3100"],
+				["192.0.2.10:3300", "http://192.0.2.10:3100"],
+				["192.0.2.10:3300", undefined],
+				["wavekit-api:3300", undefined],
+				["127.0.0.1:3300", undefined],
+			] as const) {
+				const response = await app.inject({
+					url: "/health",
+					headers: { host, ...(origin ? { origin } : {}) },
+				})
+				expect(response.statusCode).toBe(200)
+				expect(response.headers["access-control-allow-origin"]).toBe(origin)
+				expect(response.headers.vary).toBe("Origin")
+			}
+		})
+
+		it("allows an attachment link without Origin", async () => {
+			const app = apiServer.getApp()
+			app.get("/download", async (_request, reply) =>
+				reply
+					.header("Content-Disposition", "attachment")
+					.send(Buffer.from("sample")),
+			)
+			await apiServer.start()
+			const response = await app.inject({
+				url: "/download",
+				headers: { host: "receiver.local", "sec-fetch-mode": "navigate" },
+			})
+			expect(response.statusCode).toBe(200)
+			expect(response.body).toBe("sample")
+			expect(response.headers["access-control-allow-origin"]).toBeUndefined()
+		})
+
+		it("rejects foreign requests, including simple writes, before dispatch", async () => {
+			const app = apiServer.getApp()
+			const handler = vi.fn(async () => "ran")
+			app.route({
+				method: ["GET", "POST", "DELETE"],
+				url: "/test-dispatch",
+				handler,
+			})
+			await apiServer.start()
+			for (const headers of [
+				{ host: "localhost", origin: "https://foreign.example" },
+				{ host: "localhost", origin: "null" },
+				{ host: "foreign.example", origin: "https://foreign.example" },
+				{ host: "foreign.example" },
+			]) {
+				for (const method of ["GET", "POST", "DELETE", "OPTIONS"] as const) {
+					const response = await app.inject({
+						method,
+						url: "/test-dispatch",
+						headers: {
+							...headers,
+							"content-type": "text/plain",
+							"access-control-request-method": "DELETE",
+						},
+						...(method === "POST" ? { payload: "simple" } : {}),
+					})
+					expect(response.statusCode).toBe(403)
+					expect(response.body).toContain("api.cors.origins")
+					expect(
+						response.headers["access-control-allow-origin"],
+					).toBeUndefined()
+					expect(response.headers.vary).toBe("Origin")
+				}
+			}
+			expect(handler).not.toHaveBeenCalled()
+			for (const url of ["/health", "/api/status", "/docs/", "/api/sources"]) {
+				const response = await app.inject({
+					url,
+					headers: { host: "foreign.example" },
+				})
+				expect(response.statusCode).toBe(403)
+				expect(response.body).toContain("api.cors.origins")
+			}
+		})
+
+		it("checks the page and CLI before a real WebSocket handshake", async () => {
+			await apiServer.start()
+			const port = apiServer.getApp().addresses()[0]!.port
+			const upgrade = (host: string, origin?: string) =>
+				new Promise<number>((resolve, reject) => {
+					const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+						headers: { Host: host, ...(origin ? { Origin: origin } : {}) },
+					})
+					socket.once("error", reject)
+					socket.once("open", () => {
+						socket.once("close", () => resolve(101))
+						socket.close()
+					})
+					socket.once("unexpected-response", (_request, response) => {
+						response.once("error", reject)
+						response.once("end", () => {
+							resolve(response.statusCode ?? 0)
+							socket.terminate()
+						})
+						response.resume()
+					})
+				})
+			expect(await upgrade("localhost:3100", "http://localhost:3100")).toBe(101)
+			expect(await upgrade("192.0.2.10:3300")).toBe(101)
+			expect(await upgrade("localhost", "https://foreign.example")).toBe(403)
+			expect(await upgrade("foreign.example")).toBe(403)
+			expect(await upgrade("foreign.example", "https://foreign.example")).toBe(
+				403,
+			)
+		})
+
 		it("should include CORS headers in response", async () => {
 			await apiServer.start()
 
@@ -611,6 +728,7 @@ describe("API Server", () => {
 			const testServer = new ApiServer(testDependencies, {
 				host: "127.0.0.1",
 				port: 0,
+				legacyPolicy: new LegacyBrowserPolicy(["http://web.example:5173"]),
 			})
 			const app = testServer.getApp()
 			app.get("/test-activity-busy", async () => {
@@ -1500,8 +1618,61 @@ describe("API Server", () => {
 })
 
 /**
- * Property-Based Tests for API Server
+ * Empty managers keep every generated ID missing, including repeated IDs.
  */
+function createEmptyServer(
+	fanoutTelemetry?: ApiServerDependencies["fanoutTelemetry"],
+) {
+	const fanoutManager = createMockFanoutManager()
+	const sourceManager = createMockSourceManager()
+	const decoderManager = createMockDecoderManager()
+	const server = new ApiServer(
+		{
+			sourceManager:
+				sourceManager as unknown as ApiServerDependencies["sourceManager"],
+			decoderManager:
+				decoderManager as unknown as ApiServerDependencies["decoderManager"],
+			fanoutManager:
+				fanoutManager as unknown as ApiServerDependencies["fanoutManager"],
+			...(fanoutTelemetry ? { fanoutTelemetry } : {}),
+			audioOutput:
+				createMockAudioOutput() as unknown as ApiServerDependencies["audioOutput"],
+			logger: testLogger,
+		},
+		{ host: "127.0.0.1", port: 0 },
+	)
+	return { server, sourceManager, decoderManager, fanoutManager }
+}
+
+it.each([false, true])(
+	"serves fanout telemetry with an explicit provider set to %s",
+	async override => {
+		const provider = createMockFanoutManager()
+		provider.getTelemetrySnapshot.mockReturnValue({
+			timestamp: new Date().toISOString(),
+			branches: [],
+			backpressureActiveCount: 0,
+			droppedBytesTotal: 42,
+			droppedChunksTotal: 1,
+		})
+		const { server, fanoutManager } = createEmptyServer(
+			override ? provider : undefined,
+		)
+		try {
+			await server.start()
+			const response = await server.getApp().inject("/api/telemetry/fanout")
+			expect(response.statusCode).toBe(200)
+			expect(response.json()).toMatchObject({
+				droppedBytesTotal: override ? 42 : 0,
+			})
+			const unused = override ? fanoutManager : provider
+			expect(unused.getTelemetrySnapshot).not.toHaveBeenCalled()
+		} finally {
+			await server.stop()
+		}
+	},
+)
+
 describe("Property-Based Tests", () => {
 	/**
 	 * Feature: wavekit-core, Property 17: Source CRUD Consistency
@@ -1952,114 +2123,34 @@ describe("Property-Based Tests", () => {
 		}, 30000)
 
 		it("should return 404 when deleting a non-existent source", async () => {
-			await fc.assert(
-				fc.asyncProperty(
-					// Generate random source IDs that don't exist
-					fc
-						.string({ minLength: 1, maxLength: 20 })
-						.filter(s => /^[a-zA-Z0-9_-]+$/.test(s)),
-					async sourceId => {
-						const mockSourceManager = new EventEmitter()
-						Object.assign(mockSourceManager, {
-							connect: vi.fn(),
-							disconnect: vi.fn(),
-							getStatus: vi.fn().mockReturnValue(undefined), // Source doesn't exist
-							getAllStatus: vi.fn().mockReturnValue([]),
-							getStream: vi.fn(),
-							getSourceAssignments: vi.fn().mockReturnValue([]),
-							isSourceAvailable: vi.fn().mockReturnValue(true),
-							assignDecoder: vi.fn(),
-							unassignDecoder: vi.fn(),
-							getAssignedSource: vi.fn(),
-						})
-
-						const mockDecoderManager = new EventEmitter()
-						Object.assign(mockDecoderManager, {
-							createDecoder: vi.fn(),
-							startDecoder: vi.fn(),
-							stopDecoder: vi.fn(),
-							restartDecoder: vi.fn(),
-							getDecoder: vi.fn(),
-							getAllDecoders: vi.fn().mockReturnValue([]),
-							getStatus: vi.fn(),
-							getAllStatus: vi.fn().mockReturnValue([]),
-						})
-
-						const mockFanoutManager = new EventEmitter()
-						Object.assign(mockFanoutManager, {
-							attachSource: vi.fn(),
-							detachSource: vi.fn(),
-							addBranch: vi.fn(),
-							removeBranch: vi.fn(),
-							getBranchIds: vi.fn().mockReturnValue([]),
-							getBranchStatus: vi.fn(),
-							getBranchTelemetry: vi.fn(),
-							getTelemetrySnapshot: vi.fn().mockReturnValue({
-								timestamp: new Date().toISOString(),
-								branches: [],
-								backpressureActiveCount: 0,
-								droppedBytesTotal: 0,
-								droppedChunksTotal: 0,
-							}),
-							destroy: vi.fn(),
-						})
-
-						const mockAudioOutput = new EventEmitter()
-						Object.assign(mockAudioOutput, {
-							start: vi.fn(),
-							stop: vi.fn(),
-							attachSource: vi.fn(),
-							detachSource: vi.fn(),
-							getConnectedClients: vi.fn().mockReturnValue(0),
-							getPort: vi.fn().mockReturnValue(8080),
-						})
-
-						const testLogger = createLogger({ level: "fatal" })
-						const testDependencies: ApiServerDependencies = {
-							sourceManager:
-								mockSourceManager as unknown as ApiServerDependencies["sourceManager"],
-							fanoutManager:
-								mockFanoutManager as unknown as ApiServerDependencies["fanoutManager"],
-							decoderManager:
-								mockDecoderManager as unknown as ApiServerDependencies["decoderManager"],
-							audioOutput:
-								mockAudioOutput as unknown as ApiServerDependencies["audioOutput"],
-							logger: testLogger,
-						}
-
-						const testServer = new ApiServer(testDependencies, {
-							host: "127.0.0.1",
-							port: 0,
-						})
-
-						await testServer.start()
-
-						try {
-							const app = testServer.getApp()
-
-							// Try to delete non-existent source - should return 404
-							const deleteResponse = await app.inject({
+			const { server, sourceManager, decoderManager } = createEmptyServer()
+			try {
+				await server.start()
+				const app = server.getApp()
+				await fc.assert(
+					fc.asyncProperty(
+						fc
+							.string({ minLength: 1, maxLength: 20 })
+							.filter(s => /^[a-zA-Z0-9_-]+$/.test(s)),
+						async sourceId => {
+							const response = await app.inject({
 								method: "DELETE",
 								url: `/api/sources/${sourceId}`,
 							})
-
-							if (deleteResponse.statusCode !== 404) {
-								return false
-							}
-
-							const body = JSON.parse(deleteResponse.body)
-							if (body.code !== "SOURCE_NOT_FOUND") {
-								return false
-							}
-
-							return true
-						} finally {
-							await testServer.stop()
-						}
-					},
-				),
-				{ numRuns: 20 },
-			)
+							expect(response.statusCode).toBe(404)
+							expect(response.json<{ code: string }>().code).toBe(
+								"SOURCE_NOT_FOUND",
+							)
+						},
+					),
+					{ numRuns: 100, examples: [["missing"], ["missing"]] },
+				)
+				expect(sourceManager.disconnect).not.toHaveBeenCalled()
+				expect(decoderManager.startDecoder).not.toHaveBeenCalled()
+				expect(decoderManager.stopDecoder).not.toHaveBeenCalled()
+			} finally {
+				await server.stop()
+			}
 		}, 30000)
 	})
 
@@ -2561,129 +2652,36 @@ describe("Property-Based Tests", () => {
 		}, 30000)
 
 		it("should return 404 when starting/stopping non-existent decoder", async () => {
-			await fc.assert(
-				fc.asyncProperty(
-					// Generate random decoder IDs that don't exist
-					fc
-						.string({ minLength: 1, maxLength: 20 })
-						.filter(s => /^[a-zA-Z0-9_-]+$/.test(s)),
-					async decoderId => {
-						const mockSourceManager = new EventEmitter()
-						Object.assign(mockSourceManager, {
-							connect: vi.fn(),
-							disconnect: vi.fn(),
-							getStatus: vi.fn(),
-							getAllStatus: vi.fn().mockReturnValue([]),
-							getStream: vi.fn(),
-							getSourceAssignments: vi.fn().mockReturnValue([]),
-							isSourceAvailable: vi.fn().mockReturnValue(true),
-							assignDecoder: vi.fn(),
-							unassignDecoder: vi.fn(),
-							getAssignedSource: vi.fn(),
-						})
-
-						const mockDecoderManager = new EventEmitter()
-						Object.assign(mockDecoderManager, {
-							createDecoder: vi.fn(),
-							startDecoder: vi.fn(),
-							stopDecoder: vi.fn(),
-							restartDecoder: vi.fn(),
-							getDecoder: vi.fn().mockReturnValue(undefined), // Decoder doesn't exist
-							getAllDecoders: vi.fn().mockReturnValue([]),
-							getStatus: vi.fn().mockReturnValue(undefined),
-							getAllStatus: vi.fn().mockReturnValue([]),
-						})
-
-						const mockFanoutManager = new EventEmitter()
-						Object.assign(mockFanoutManager, {
-							attachSource: vi.fn(),
-							detachSource: vi.fn(),
-							addBranch: vi.fn(),
-							removeBranch: vi.fn(),
-							getBranchIds: vi.fn().mockReturnValue([]),
-							getBranchStatus: vi.fn(),
-							getBranchTelemetry: vi.fn(),
-							getTelemetrySnapshot: vi.fn().mockReturnValue({
-								timestamp: new Date().toISOString(),
-								branches: [],
-								backpressureActiveCount: 0,
-								droppedBytesTotal: 0,
-								droppedChunksTotal: 0,
-							}),
-							destroy: vi.fn(),
-						})
-
-						const mockAudioOutput = new EventEmitter()
-						Object.assign(mockAudioOutput, {
-							start: vi.fn(),
-							stop: vi.fn(),
-							attachSource: vi.fn(),
-							detachSource: vi.fn(),
-							getConnectedClients: vi.fn().mockReturnValue(0),
-							getPort: vi.fn().mockReturnValue(8080),
-						})
-
-						const testLogger = createLogger({ level: "fatal" })
-						const testDependencies: ApiServerDependencies = {
-							sourceManager:
-								mockSourceManager as unknown as ApiServerDependencies["sourceManager"],
-							fanoutManager:
-								mockFanoutManager as unknown as ApiServerDependencies["fanoutManager"],
-							decoderManager:
-								mockDecoderManager as unknown as ApiServerDependencies["decoderManager"],
-							audioOutput:
-								mockAudioOutput as unknown as ApiServerDependencies["audioOutput"],
-							logger: testLogger,
-						}
-
-						const testServer = new ApiServer(testDependencies, {
-							host: "127.0.0.1",
-							port: 0,
-						})
-
-						await testServer.start()
-
-						try {
-							const app = testServer.getApp()
-
-							// Try to start non-existent decoder - should return 404
-							const startResponse = await app.inject({
-								method: "POST",
-								url: `/api/decoders/${decoderId}/start`,
-							})
-
-							if (startResponse.statusCode !== 404) {
-								return false
+			const { server, sourceManager, decoderManager } = createEmptyServer()
+			try {
+				await server.start()
+				const app = server.getApp()
+				await fc.assert(
+					fc.asyncProperty(
+						fc
+							.string({ minLength: 1, maxLength: 20 })
+							.filter(s => /^[a-zA-Z0-9_-]+$/.test(s)),
+						async decoderId => {
+							for (const action of ["start", "stop"]) {
+								const response = await app.inject({
+									method: "POST",
+									url: `/api/decoders/${decoderId}/${action}`,
+								})
+								expect(response.statusCode).toBe(404)
+								expect(response.json<{ code: string }>().code).toBe(
+									"DECODER_NOT_FOUND",
+								)
 							}
-
-							const startBody = JSON.parse(startResponse.body)
-							if (startBody.code !== "DECODER_NOT_FOUND") {
-								return false
-							}
-
-							// Try to stop non-existent decoder - should return 404
-							const stopResponse = await app.inject({
-								method: "POST",
-								url: `/api/decoders/${decoderId}/stop`,
-							})
-
-							if (stopResponse.statusCode !== 404) {
-								return false
-							}
-
-							const stopBody = JSON.parse(stopResponse.body)
-							if (stopBody.code !== "DECODER_NOT_FOUND") {
-								return false
-							}
-
-							return true
-						} finally {
-							await testServer.stop()
-						}
-					},
-				),
-				{ numRuns: 20 },
-			)
+						},
+					),
+					{ numRuns: 100, examples: [["missing"], ["missing"]] },
+				)
+				expect(sourceManager.disconnect).not.toHaveBeenCalled()
+				expect(decoderManager.startDecoder).not.toHaveBeenCalled()
+				expect(decoderManager.stopDecoder).not.toHaveBeenCalled()
+			} finally {
+				await server.stop()
+			}
 		}, 30000)
 	})
 

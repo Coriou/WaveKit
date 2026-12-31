@@ -198,7 +198,7 @@ describe.each([true, false])("station legacy=%s", legacy => {
 			await server.start()
 			const app = server.getApp()
 			const headers = {
-				host: browser.host,
+				host: legacy ? "receiver.local" : browser.host,
 				...(token ? { authorization: `Bearer ${token}` } : {}),
 			}
 			const wireHead = await rawHttp(server, "HEAD", "/api/station", headers)

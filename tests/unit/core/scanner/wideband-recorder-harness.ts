@@ -18,6 +18,8 @@ import type { Logger } from "../../../../src/utils/logger.js"
 import {
 	WidebandAnalogRecorder,
 	type RecordingCpuReading,
+	type VoiceProofAnswer,
+	type VoiceProofRequest,
 	type WidebandEngineView,
 	type WidebandTrackInput,
 } from "../../../../src/core/scanner/channel/wideband-analog-recorder.js"
@@ -105,6 +107,9 @@ export interface FakeOp {
 	cut: AnalogCut | null
 	/** The finish's AnalogFinishFacts.cutActive; absent when it gave none. */
 	cutActive?: boolean
+	content?: AnalogFinishFacts["content"]
+	possibleSpeech?: boolean
+	signal?: AnalogFinishFacts["signal"]
 	/** The finish's verdict facts (keptBy, speechHeard, startedAt) as given. */
 	verdict?: Pick<AnalogFinishFacts, "keptBy" | "speechHeard" | "startedAt">
 	cancelled: AnalogCut | null
@@ -201,6 +206,9 @@ export function fakeOps(
 				op.cut = cut
 				if (facts?.cutActive !== undefined) op.cutActive = facts.cutActive
 				if (facts?.txIds !== undefined) op.txIds = facts.txIds
+				if (facts?.content) op.content = facts.content
+				if (facts?.possibleSpeech) op.possibleSpeech = true
+				if (facts?.signal) op.signal = facts.signal
 				if (facts !== undefined)
 					op.verdict = {
 						...(facts.keptBy === undefined ? {} : { keptBy: facts.keptBy }),
@@ -229,6 +237,9 @@ export function fakeOps(
 
 export function harness(
 	opts: {
+		/** Deliver processed blocks and epoch drains explicitly in reordering tests. */
+		manualReports?: boolean
+		hangMs?: number
 		refuse?: boolean
 		budget?: number
 		fs?: number
@@ -280,6 +291,8 @@ export function harness(
 		copies?: CopyDetector
 		/** The raster fit of a frequency (WidebandAnalogDeps.rasterOf); default absent. */
 		rasterOf?: (sourceId: string, hz: number) => RasterFit
+		/** Voice proof (WidebandAnalogDeps.proveVoice); default absent (no proof). */
+		proveVoice?: (request: VoiceProofRequest) => VoiceProofAnswer
 		/**
 		 * The engine the recorder sees for a source (WidebandAnalogDeps.engine), given the harness's
 		 * fake (which `feed` writes); default that fake. An engine swap returns another view.
@@ -325,11 +338,15 @@ export function harness(
 								observationId: null,
 							}
 				})
+	const sources = new Set(["rtl"])
 	rec = new WidebandAnalogRecorder({
-		engine: engineOf ? sourceId => engineOf(sourceId, engine) : () => engine,
+		engine: sourceId => {
+			sources.add(sourceId)
+			return engineOf ? engineOf(sourceId, engine) : engine
+		},
 		settings: () => ({
 			preRollMs: 300,
-			hangMs: 2000,
+			hangMs: opts.hangMs ?? 2000,
 			cpuBudgetCores: opts.budget ?? 1,
 			...(opts.ringSeconds !== undefined
 				? { ringSeconds: opts.ringSeconds }
@@ -351,6 +368,7 @@ export function harness(
 		...(opts.txRefusal ? { txRefusal: opts.txRefusal } : {}),
 		...(opts.copies ? { copies: opts.copies } : {}),
 		...(opts.rasterOf ? { rasterOf: opts.rasterOf } : {}),
+		...(opts.proveVoice ? { proveVoice: opts.proveVoice } : {}),
 		timer: (ms, run) => {
 			const t = { ms, run, live: true }
 			timers.push(t)
@@ -373,8 +391,24 @@ export function harness(
 		offsetHz: opts.offset ?? OFFSET,
 		...opts.source,
 	})
+	// Normally the fake pipeline processes reports synchronously before each drain.
+	let previous = engine.currentEpoch()
+	const reports = () => {
+		if (opts.manualReports) return
+		const current = engine.currentEpoch()
+		for (const source of sources) {
+			if (
+				current.stream !== previous.stream ||
+				current.epoch !== previous.epoch
+			)
+				rec.reportsThrough(source, previous, Infinity)
+			rec.reportsThrough(source, current, engine.liveEdge())
+		}
+		previous = current
+	}
 	let pumps = 0
 	const pump = async (): Promise<void> => {
+		reports()
 		for (let i = 0; i < 1000 && queue.length > 0; i++) {
 			queue.shift()!()
 			await microtasks(8)
@@ -389,6 +423,7 @@ export function harness(
 	 * setImmediate callbacks queued during a check phase run on the next turn.
 	 */
 	const turn = async (): Promise<void> => {
+		reports()
 		for (const run of queue.splice(0)) run()
 		await microtasks(8)
 	}
@@ -426,6 +461,15 @@ export function harness(
 		fs,
 		now,
 	}
+}
+
+// Exercise the same segment boundary without generating two minutes of FM.
+export function shortRoll(h: ReturnType<typeof harness>, seconds = 2) {
+	type View = {
+		sessions: Map<string, { seg: { o: { maxSegmentSamples: number } } }>
+	}
+	for (const s of (h.rec as unknown as View).sessions.values())
+		s.seg.o.maxSegmentSamples = Math.round(seconds * h.fs)
 }
 
 export function snapshot(

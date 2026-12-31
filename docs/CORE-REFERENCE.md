@@ -435,7 +435,18 @@ curl http://localhost:9000/api/live-audio/presets
 
 ## Configuration
 
+WaveKit saves [clear digital calls](DIGITAL-VOICE.md#call-recordings) with at least
+200 ms of nonzero audio by default. Change `digitalVoice.recordCalls.minVoiceMs`
+to adjust that minimum independently of analog recording. Keep
+`digitalVoice.recordCalls.dir` separate from any decoder's `wavDir` or
+active `perCallRecordingDir`. Neither folder may contain the other.
+
 Configuration via YAML (`config/default.yaml`) or environment variables:
+
+For dsd-fme, multimon-ng, direwolf and acarsdec on raw IQ, set `options.channelHz` to an
+absolute frequency in Hz inside the capture. The decoder needs a known capture centre and
+keeps the channel fixed across retunes. Omit `channelHz` to use `options.offsetHz` relative
+to the centre instead.
 
 Decoders without a configured frequency get a built-in band per `region` and are suspended while it is out of view (see [API.md, Band check and band suspension](API.md#band-check-and-band-suspension)). multimon-ng's band is the union of its modes' ranges in the region (POCSAG/FLEX paging incl. US/CA 929–932 MHz, AFSK1200 APRS plus amateur 2 m/70 cm and ISS/satellite packet, DTMF analog-FM voice, FSK9600 amateur 2 m/70 cm with ITU-wide fallback ranges, EAS US/CA weather radio); a mode whose service has no band data in the region leaves the band unknown (it follows the VFO), and explicit channel pins keep the band unknown. With a channelizer it covers the paging raster channels in view, the busiest first while the scanner ranks channel activity (see [DECODER-GUIDE.md](DECODER-GUIDE.md)).
 
@@ -458,6 +469,8 @@ decoders: []
 api:
   host: "0.0.0.0"
   port: 9000
+  cors:
+    origins: [] # extra trusted page origins in legacy mode
 
 # Audio output
 audio:
@@ -482,6 +495,8 @@ aircraftInfo:
     enabled: true
     refreshDays: 7
 ```
+
+See [Host and Origin checks](API.md#cors) for the page and stream rules, including how to use a custom DNS name.
 
 **Environment overrides:** `WAVEKIT_` plus the key path, with `__` between nested keys and
 `_<index>_` for list entries. A few common keys also have short aliases (`WAVEKIT_API_PORT`,
@@ -579,7 +594,7 @@ coming back after a reconnect logs `Receiver reconnected: <key>; learned state r
 `scanner.admission.enabled` (default `true`) discards a finished analog voice recording whose
 audio measures as open-squelch noise or data buzz, with decision `discarded:noise`. Set it to
 `false` to keep such files. The rule and its provisional bounds are in
-[SCANNER.md, Analog voice recordings](SCANNER.md#analog-voice-recordings).
+[noise admission](engineering/scanner-rules.md#noise-admission-provisional).
 
 ```yaml
 scanner:
@@ -611,7 +626,7 @@ after a start) and is refused only when none is left, one failed to go, 8 were n
 recordings in flight took the room it freed. A recording being written holds only its own files, not its discovery's older ones. A store
 without analog operations, or whose analog inventory is not ready yet (before recovery
 finishes), trims its other recordings only to the cap itself. Details:
-[SCANNER.md, Analog voice recordings](SCANNER.md#analog-voice-recordings).
+[room for the next recording](engineering/scanner-rules.md#room-for-the-next-recording).
 
 ## RTL-SDR Setup
 

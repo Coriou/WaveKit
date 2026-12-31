@@ -3,6 +3,8 @@
  * Activity does not touch the builtin. Do not add a top-level import.
  */
 
+import { builtRowLinkRefused } from "../storage/links.js"
+
 export type SqlValue = string | number | bigint | null
 
 export interface SqlStatement {
@@ -22,6 +24,11 @@ interface SqliteStatement {
 }
 
 interface SqliteDatabase {
+	function(
+		name: string,
+		options: { directOnly: boolean },
+		fn: (key: unknown, kind: unknown, recordJson: unknown) => number,
+	): void
 	prepare(sql: string): SqliteStatement
 	exec(sql: string): void
 	close(): void
@@ -55,6 +62,18 @@ export async function openReadOnly(dbPath: string): Promise<SqlDatabase> {
 	// busy_timeout is per connection. Set it before query_only.
 	db.exec("PRAGMA busy_timeout = 100")
 	db.exec("PRAGMA query_only = ON")
+	// Only exact digital key lookups call this, on candidates from the refs index.
+	db.function(
+		"wavekit_call_link",
+		{ directOnly: true },
+		(key, kind, recordJson) => {
+			if (typeof key !== "string" || typeof recordJson !== "string") return 0
+			// Only the decoded protocol in recordJson is evidence.
+			return builtRowLinkRefused(key, { kind, protocol: null, recordJson })
+				? 0
+				: 1
+		},
+	)
 	return {
 		prepare(sql: string): SqlStatement {
 			const statement = db.prepare(sql)

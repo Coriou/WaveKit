@@ -1,5 +1,8 @@
 // The frozen argv fixtures include the intentional streaming-length correction:
 // SoX must ignore stdin's queued socket size and read until EOF (--ignore-length).
+// Configured auto dsd-fme decoders no longer write native per-call WAVs,
+// but still run in their recording directory.
+// The default multimon-ng command now includes FLEX alongside POCSAG.
 // Feature: web-gaps-7, Property 14: Bounded numeric options
 // Validates: Requirements 9.5
 //
@@ -35,7 +38,7 @@ const DW_CONF_SH = shellCommand(DW_CONF, [])
 
 const logger = pino({ level: "silent" })
 
-/** dsd-fme resolves a relative wavDir against the working directory. */
+/** dsd-fme runs in its recording directory, resolved against the working directory. */
 const CWD_CALLS = path.resolve("./decoded_calls")
 
 const BUILD: Record<
@@ -100,18 +103,9 @@ const GOLDEN: Row[] = [
 		},
 		getArgs: [
 			"-c",
-			`csdr convert -i char -o float | csdr firdecimate 43 0.003052 --cutoff 0.1968 | csdr fmdemod | csdr gain 2 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 47627.90697674418 -e signed -b 16 -c 1 - -t wav -r 48000 - ${rx(47627.90697674418)} | (mkdir -p /app/decoded_calls && cd /app/decoded_calls && dsd-fme -i /dev/stdin -7 /app/decoded_calls -P -fa -o null)`,
+			`csdr convert -i char -o float | csdr firdecimate 43 0.003052 --cutoff 0.1968 | csdr fmdemod | csdr gain 2 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 47627.90697674418 -e signed -b 16 -c 1 - -t wav -r 48000 - ${rx(47627.90697674418)} | (mkdir -p /app/decoded_calls && cd /app/decoded_calls && dsd-fme -i /dev/stdin -fa -o null)`,
 		],
-		getDecoderArgs: [
-			"-i",
-			"/dev/stdin",
-			"-7",
-			"/app/decoded_calls",
-			"-P",
-			"-fa",
-			"-o",
-			"null",
-		],
+		getDecoderArgs: ["-i", "/dev/stdin", "-fa", "-o", "null"],
 	},
 	{
 		type: "direwolf",
@@ -241,7 +235,7 @@ const GOLDEN: Row[] = [
 		options: {},
 		getArgs: [
 			"-c",
-			"csdr convert -i char -o float | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -",
+			"csdr convert -i char -o float | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -a FLEX -",
 		],
 		getDecoderArgs: [
 			"-t",
@@ -252,6 +246,8 @@ const GOLDEN: Row[] = [
 			"POCSAG1200",
 			"-a",
 			"POCSAG2400",
+			"-a",
+			"FLEX",
 			"-",
 		],
 	},
@@ -346,7 +342,7 @@ const GOLDEN: Row[] = [
 		},
 		getArgs: [
 			"-c",
-			"csdr convert -i char -o float | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 0 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -",
+			"csdr convert -i char -o float | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 0 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -a FLEX -",
 		],
 		getDecoderArgs: [
 			"-t",
@@ -357,6 +353,8 @@ const GOLDEN: Row[] = [
 			"POCSAG1200",
 			"-a",
 			"POCSAG2400",
+			"-a",
+			"FLEX",
 			"-",
 		],
 	},
@@ -369,7 +367,7 @@ const GOLDEN: Row[] = [
 		},
 		getArgs: [
 			"-c",
-			"csdr convert -i char -o float | csdr shift -0.0104166667 | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -",
+			"csdr convert -i char -o float | csdr shift -0.0104166667 | csdr agc -f complex -p slow -r 0.7 | csdr firdecimate 50 0.012 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -a FLEX -",
 		],
 		getDecoderArgs: [
 			"-t",
@@ -380,6 +378,8 @@ const GOLDEN: Row[] = [
 			"POCSAG1200",
 			"-a",
 			"POCSAG2400",
+			"-a",
+			"FLEX",
 			"-",
 		],
 	},
@@ -392,7 +392,7 @@ const GOLDEN: Row[] = [
 		},
 		getArgs: [
 			"-c",
-			"csdr agc -f complex -p slow -r 0.7 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -",
+			"csdr agc -f complex -p slow -r 0.7 | csdr fmdemod | csdr gain 3 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t raw -r 22050 - | multimon-ng -t raw -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -a FLEX -",
 		],
 		getDecoderArgs: [
 			"-t",
@@ -403,6 +403,8 @@ const GOLDEN: Row[] = [
 			"POCSAG1200",
 			"-a",
 			"POCSAG2400",
+			"-a",
+			"FLEX",
 			"-",
 		],
 	},
@@ -717,18 +719,9 @@ const GOLDEN: Row[] = [
 		},
 		getArgs: [
 			"-c",
-			`csdr convert -i char -o float | csdr firdecimate 50 0.002604 --cutoff 0.1953 | csdr fmdemod | csdr gain 2 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t wav -r 48000 - ${rx(48000)} | (mkdir -p ${CWD_CALLS} && cd ${CWD_CALLS} && dsd-fme -i /dev/stdin -7 ${CWD_CALLS} -P -fa -o null)`,
+			`csdr convert -i char -o float | csdr firdecimate 50 0.002604 --cutoff 0.1953 | csdr fmdemod | csdr gain 2 | csdr limit | csdr convert -i float -o s16 | sox -t raw -r 48000 -e signed -b 16 -c 1 - -t wav -r 48000 - ${rx(48000)} | (mkdir -p ${CWD_CALLS} && cd ${CWD_CALLS} && dsd-fme -i /dev/stdin -fa -o null)`,
 		],
-		getDecoderArgs: [
-			"-i",
-			"/dev/stdin",
-			"-7",
-			CWD_CALLS,
-			"-P",
-			"-fa",
-			"-o",
-			"null",
-		],
+		getDecoderArgs: ["-i", "/dev/stdin", "-fa", "-o", "null"],
 	},
 	{
 		type: "multimon-ng",

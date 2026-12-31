@@ -4,8 +4,10 @@
  * the activity messages, and applies the per-client queue limit. It does not
  * register a route and it does not edit the broadcaster.
  */
+import { ACTIVITY_RENAME_MAX } from "@wavekit/api-types"
 import type { ActivityServerMessage } from "@wavekit/api-types"
 import { z } from "zod"
+import type { ActivityRecordingLinks } from "../core/activity/runtime.js"
 import type {
 	ActivityQuery,
 	ActivityQueryService,
@@ -162,6 +164,7 @@ export function frameMessage(
 
 export function createActivitySubscriptions(options: {
 	service: ActivityQueryService
+	links?: Pick<ActivityRecordingLinks, "onLinks"> | null
 	enabled: boolean
 	/** Operator enabled Activity, but the store did not open. */
 	unavailable?: boolean
@@ -455,6 +458,18 @@ export function createActivitySubscriptions(options: {
 		})
 	}
 
+	// One wakeup per socket per commit, independent of every subscription's replay cursor.
+	const offLinks = options.links?.onLinks(events => {
+		if (!globalSubs) return
+		const ids = events.filter(e => e.renamed).map(e => e.eventId)
+		if (!ids.length) return
+		const data = ids.length <= ACTIVITY_RENAME_MAX ? ids : []
+		for (const slot of slots.values()) {
+			if (!slot.subs.size) continue
+			enqueue(slot, { type: "activity:renamed", channel: "activity", data })
+		}
+	})
+
 	return {
 		handleMessage(transport, raw): void {
 			const message = parseRaw(raw)
@@ -507,6 +522,7 @@ export function createActivitySubscriptions(options: {
 			slot.queuedBytes = 0
 		},
 		close(): void {
+			offLinks?.()
 			for (const key of [...slots.keys()]) this.detach(key)
 		},
 	}

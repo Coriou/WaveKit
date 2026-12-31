@@ -65,7 +65,7 @@ export async function fetchActivityAvailability(
 /** The notice text for a lifecycle that is not available, or null once it is. */
 export function lifecycleNotice(
 	availability: ActivityAvailability,
-): { text: string; tone: "info" | "warn" } | null {
+): { text: string; tone: "info" | "warn"; failed?: true } | null {
 	if (availability.kind === "checking") return null
 	if (availability.kind === "off")
 		return {
@@ -82,6 +82,7 @@ export function lifecycleNotice(
 			return { text: "Activity store unavailable, retrying", tone: "warn" }
 		case "unavailable":
 			return {
+				failed: true,
 				text: "Activity store is unavailable on this receiver. Decodes still show on the spectrum.",
 				tone: "warn",
 			}

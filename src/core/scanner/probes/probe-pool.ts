@@ -22,7 +22,9 @@ import {
 	PROBE_UNAVAILABLE_MEMO_MS,
 	type ScannerProbeDecoderType,
 } from "@wavekit/api-types"
+import { DirewolfDecoder } from "../../../decoders/builtin/direwolf.js"
 import type { DsdFmeLinkLine } from "../../../decoders/builtin/dsd-fme-link.js"
+import { dsdFmeNativeWavMode } from "../../../decoders/options/dsd-fme.js"
 import type { DecoderManager } from "../../../decoders/manager.js"
 import type { DecoderConfig } from "../../../decoders/types.js"
 import { WaveKitError } from "../../../utils/errors.js"
@@ -299,6 +301,8 @@ interface ProbeRecord {
 	confirmed: boolean
 	interp: InterpreterState
 	input: PassThrough | null
+	cancelKissWait?: () => void
+	liveInputReady?: boolean
 	untap: (() => void) | null
 	recordDir: string | null
 	dvChannel: boolean
@@ -560,7 +564,7 @@ export function buildProbeConfig(input: {
 	const options: Record<string, unknown> = { ...input.mode.options }
 	if (input.mode.decoderType === "dsd-fme") {
 		// `output` stays unset: DigitalVoiceService.addChannel only rewrites unset/udp outputs.
-		if (input.recordDir) {
+		if (input.recordDir && dsdFmeNativeWavMode(options["mode"])) {
 			options["enablePerCallRecording"] = true
 			options["perCallRecordingDir"] = input.recordDir
 			options["perCallRecordingPrune"] = false
@@ -1024,7 +1028,7 @@ export class ProbePool extends EventEmitter {
 	}
 
 	// WG11 req 1.8: the protocols covered by the probe's modes that ran their full mode hold without
-	// a confirmation (the mode timer fired while confirming). Unknown probe: none.
+	// a confirmation. Live modes must also have received IQ. Unknown probe: none.
 	fullHoldCovers(probeId: string): readonly ScannerProtocol[] {
 		return this.records.get(probeId)?.fullHoldCovers ?? []
 	}
@@ -1959,7 +1963,11 @@ export class ProbePool extends EventEmitter {
 			ports = { kiss, agw }
 		}
 		if (this.isStopping(rec)) return
-		if (mode.decoderType === "dsd-fme" && req.record) {
+		if (
+			mode.decoderType === "dsd-fme" &&
+			req.record &&
+			dsdFmeNativeWavMode(mode.options["mode"])
+		) {
 			// A mode step keeps the probe id, so earlier modes' calls share the directory.
 			rec.recordDir ??= join(
 				this.deps.storageDir,
@@ -1983,13 +1991,14 @@ export class ProbePool extends EventEmitter {
 		const dv = this.deps.digitalVoice
 		if (mode.decoderType === "dsd-fme" && dv) {
 			rec.dvAttempted = true
-			config = await dv.addChannel(config)
+			config = await dv.addChannel(config, req.record)
 			rec.dvChannel = config.options["output"] === "udp"
 			// Late returned channels remain in the original record for teardown after launch settles.
 			if (this.isStopping(rec)) return
 			if (rec.dvChannel) await dv.ensureStarted()
 		}
 		if (this.isStopping(rec)) return
+		let startInput: (() => void) | undefined
 		if (transport.preRoll) {
 			const engine = this.deps.engines(req.sourceId)
 			// A "stream" event since the request stopped this probe (isStopping above). A replaced engine has
@@ -2005,6 +2014,15 @@ export class ProbePool extends EventEmitter {
 			input.on("error", (err: Error) =>
 				this.log.debug({ err, probeId: rec.probeId }, "Probe input error"),
 			)
+			if (mode.decoderType === "direwolf") {
+				// Keep pre-roll and tap bytes in the same bounded writable queue.
+				// end() uncorks a stream, so discard a cancelled wait before teardown ends it.
+				input.cork()
+				startInput = () => input.uncork()
+				rec.detach.push(() => {
+					if (input.writableCorked) input.destroy()
+				})
+			}
 			// Pre-roll and tap in one synchronous block: no sample lost or repeated.
 			const edge = engine.liveEdge()
 			if (this.isStopping(rec)) return
@@ -2020,7 +2038,7 @@ export class ProbePool extends EventEmitter {
 			if (pre && pre.bytes.length > 0) input.write(Buffer.from(pre.bytes))
 			if (this.isStopping(rec)) return
 			rec.untap = engine.tap((_start, bytes) => {
-				if (this.isStopping(rec)) return
+				if (this.isStopping(rec) || input.destroyed) return
 				if (input.writableLength > PROBE_INPUT_MAX_QUEUED) {
 					rec.droppedBytes += bytes.length
 					return
@@ -2051,7 +2069,11 @@ export class ProbePool extends EventEmitter {
 			source.once("end", () => {
 				rec.replayInputEnded = true
 			})
-			source.pipe(input)
+			if (mode.decoderType === "direwolf") {
+				startInput = () => {
+					if (!rec.replayInputFailed) source.pipe(input)
+				}
+			} else source.pipe(input)
 		}
 		if (this.isStopping(rec)) return
 		rec.decoderAttempted = true
@@ -2134,6 +2156,18 @@ export class ProbePool extends EventEmitter {
 			emitter.on("link", onLink)
 			if (this.isStopping(rec)) return
 		}
+		if (startInput && decoder instanceof DirewolfDecoder) {
+			rec.cancelKissWait = decoder.connectProbeOutput(() => {
+				if (this.isStopping(rec)) return
+				delete rec.cancelKissWait
+				startInput?.()
+				this.watchLiveInput(rec)
+			})
+			rec.detach.push(rec.cancelKissWait)
+		} else {
+			startInput?.()
+			this.watchLiveInput(rec)
+		}
 		// Both the minimum hold and capped turn count from decoder readiness.
 		rec.turnStartedAt ??= this.now()
 		rec.state = "confirming"
@@ -2157,11 +2191,38 @@ export class ProbePool extends EventEmitter {
 		rec.modeTimer.unref()
 	}
 
+	/** Called after release. Pre-roll may already have flowed to the decoder.
+	 * Never add a data listener before attachment: it would drain the pre-roll. */
+	private watchLiveInput(rec: ProbeRecord): void {
+		const input = rec.input
+		if (!input || rec.req.replay || this.isStopping(rec)) return
+		const ready = (chunk?: Buffer): void => {
+			if (chunk?.length === 0) return
+			input.off("data", ready)
+			if (rec.liveInputReady || this.isStopping(rec)) return
+			rec.liveInputReady = true
+			this.emit("live-input-ready", rec.probeId, rec.req)
+		}
+		if (input.readableDidRead) ready()
+		else {
+			input.on("data", ready)
+			rec.detach.push(() => input.off("data", ready))
+		}
+	}
+
 	private async onModeTimeout(rec: ProbeRecord): Promise<void> {
 		if (this.isStopping(rec) || rec.confirmed || rec.state !== "confirming")
 			return
-		for (const p of rec.mode.covers)
-			if (!rec.fullHoldCovers.includes(p)) rec.fullHoldCovers.push(p)
+		if (rec.cancelKissWait) {
+			// A replay has no EOF yet, and a last live mode has nothing to hand over to.
+			if (rec.req.replay || rec.modeIndex + 1 >= rec.modes.length)
+				return this.stopProbe(rec, "error")
+			rec.cancelKissWait()
+			rec.input?.destroy()
+		} else if (rec.req.replay || rec.liveInputReady) {
+			for (const p of rec.mode.covers)
+				if (!rec.fullHoldCovers.includes(p)) rec.fullHoldCovers.push(p)
+		}
 		const next = rec.modeIndex + 1
 		if (next >= rec.modes.length) return
 		let ctx: TransportContext

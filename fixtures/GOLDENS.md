@@ -5,6 +5,10 @@ Expected decodes live in `manifest.yaml`. `min_count = max(1, floor(0.8 × count
 (ruling QH-6). Payloads hold only `key_fields` values. There are up to 3 per fixture and never a stray decode.
 Private `own_*` fixtures keep `payloads: []` (ruling QH-4: radio ids never enter the manifest).
 
+The [standalone digital voice tests](digital-voice/README.md) generate temporary
+D-STAR, P25-I, NXDN48/96 and dPMR samples. They verify each run’s checksums
+and compare decoded metadata separately from the capture counts below.
+
 ## Images
 
 | tag                    | image id                                                                  | source                                                                                                |
@@ -30,10 +34,14 @@ Private `own_*` fixtures keep `payloads: []` (ruling QH-4: radio ids never enter
 | rtl433_acurite_3n1_g001                                              | d3d964b90b38 | rtl433      | 2                                 | 1               | Acurite-3n1/7992                        |
 | rtl433_fineoffset_wh32_g001                                          | 7139db4e8428 | rtl433      | 1                                 | 1               | Fineoffset-WH32/248                     |
 | composed_ais_162m_2048k_outside, composed_vdl2_136800k_2048k_outside | (golden's)   |             | not run (channelizer only)        | 0               |                                         |
-| sdrangel_adsb                                                        | bded99b1a3d6 | readsb      | not run (`large`, not downloaded) | 1 (placeholder) |                                         |
+| sdrangel_adsb                                                        | bded99b1a3d6 | readsb      | unknown (large file, not run)     | 1 valid ADS-B   |                                         |
 
 Notes:
 
+- **sdrangel_adsb** uses Beast output. Only a CRC-checked DF17 or DF18 (CF 0)
+  with the matching six-digit ICAO address counts. The presence check is independent
+  of the unknown baseline. Record the count with `WAVEKIT_FIXTURE_RECORD=1` on
+  a host with the capture and readsb.
 - **Strays** (excluded from payloads): composed_pocsag `1690848/3` (POCSAG1200) and sigid_pocsag `1860544/3`
   (POCSAG512, ruling QH-7). Both are known multimon-ng bare-address strays: `messageType: unknown`, an empty
   message, and no matching sidecar page. The composed one falls between pages 1 and 2, so it is not a 0x7f pad

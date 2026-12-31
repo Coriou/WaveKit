@@ -18,6 +18,8 @@ import type { TxDvPort } from "../../core/transmissions/types.js"
 export interface DsdFmeRuntimeOptions {
 	/** Transmission identity: each published call claims a txId per lane and run. */
 	transmissions?: TxDvPort
+	/** WaveKit links recordings from the completed-call tap only. */
+	disableNativeLookup?: boolean
 }
 
 const DSD_FME_MODE_VALUES = [
@@ -31,6 +33,13 @@ const DSD_FME_MODE_VALUES = [
 	"dpmr",
 	"provoice",
 ] as const
+
+/** Auto can write DMR samples into a file later named for a different protocol. */
+export function dsdFmeNativeWavMode(mode: unknown): boolean {
+	return DSD_FME_MODE_VALUES.some(
+		m => m !== "auto" && m !== "dmr" && m === mode,
+	)
+}
 
 const OUTPUT_VALUES = ["null", "wav", "udp"] as const
 const DEBUG_STAGE_VALUES = ["demod", "final", "both"] as const
@@ -236,7 +245,8 @@ export const dsdFmeOptionDescriptors: DecoderOptionDescriptor[] = [
 		default: false,
 		secret: false,
 		effect: "restart",
-		description: "Write one WAV file per call to perCallRecordingDir.",
+		description:
+			"Write one WAV file per call to perCallRecordingDir. Explicit non-DMR modes only: auto and dmr write none.",
 	},
 	{
 		key: "extraArgs",
@@ -246,7 +256,7 @@ export const dsdFmeOptionDescriptors: DecoderOptionDescriptor[] = [
 		secret: true,
 		effect: "restart",
 		description:
-			"Extra dsd-fme arguments (mode and audio output flags are dropped); may carry privacy keys. At most 64 entries.",
+			"Extra dsd-fme arguments (mode, audio output and per-call file flags are dropped); may carry privacy keys. At most 64 entries.",
 	},
 	{
 		key: "fmGain",
@@ -340,7 +350,8 @@ export const dsdFmeOptionDescriptors: DecoderOptionDescriptor[] = [
 		default: "null",
 		secret: false,
 		effect: "restart",
-		description: "Decoded audio destination: none, per-call WAV files or UDP.",
+		description:
+			"Decoded audio destination: none, per-call WAV files (explicit non-DMR modes only) or UDP.",
 	},
 	{
 		key: "perCallRecordingDir",

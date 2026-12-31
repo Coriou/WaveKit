@@ -4,6 +4,10 @@
  * replay). See docs/specs/activity-recording-catalog/event-foundation-batch1.md.
  * Changing anything here is a Main-only contract change.
  */
+import type {
+	RecordingContent,
+	RecordingMeasurements,
+} from "@wavekit/api-types"
 import type { ActivityChannel, DecodeEnvelope } from "../types.js"
 import type { CoalescePresenter } from "./coalesce.js"
 
@@ -104,8 +108,12 @@ export interface RecordingChangePayload {
 	observationStartedAt: string | null
 	/** Audio length of the file. */
 	durationMs: number
-	/** When the file was kept (ISO); the record's producedAt. */
+	/** When the file was kept (ISO), independent of the detected start. */
 	finalizedAt: string
+	/** Detected span of this part, excluding pre-roll and hang. Its start is producedAt. */
+	signal?: { startedAt: string; durationMs: number }
+	/** Evidence for this file, absent on older records. */
+	content?: RecordingContent
 	/** The transmission open at the file's first sample; absent on records stored before it. */
 	txId?: string
 	/** The other transmissions open while the file was (1 to 7, never `txId`); absent when none. */
@@ -364,6 +372,10 @@ export interface ActivityStoreHandle {
 	 * when that link is refused (ActivityLinkEvent.refused).
 	 */
 	recordingEventId?(recordingId: string): string | null
+	/** True only for a present, refused link. A pruned row has no verdict. */
+	recordingLinkRefused?(recordingId: string): boolean
+	/** The linked scanner file's measured content and span, in memory. */
+	recordingMeasurements?(recordingId: string): RecordingMeasurements | undefined
 	/** The linked recording keys (memory, in no order): what the link sweep checks. */
 	linkedRecordings?(): readonly string[]
 	/** Link changes as they commit (and the full set when the writer loads it); returns off. */
@@ -376,10 +388,13 @@ export interface ActivityStoreHandle {
  * A change to recording links (summary `recording` and the `recordingId` ref), applied by the
  * writer after the rows queued before it. `link-call`: the `call_end` row of that decoder's call
  * (its `callId` ref) gains the link (a file found after the row was stored). `unlink`: every row
- * linked to these recordings loses the link (the files were deleted). Stored records are never
- * rewritten.
+ * linked to these recordings loses the link (the files were deleted). A `name-recording` change
+ * updates a linked scanner recording's search fields after a late decode. Records stay immutable.
  */
-export type ActivityLinkOp = ActivityLinkCallOp | ActivityUnlinkOp
+export type ActivityLinkOp =
+	| ActivityLinkCallOp
+	| ActivityUnlinkOp
+	| { type: "name-recording"; recordingId: string; content: RecordingContent }
 
 /** A late call file: that decoder's call's `call_end` row gains the link. */
 export interface ActivityLinkCallOp {
@@ -396,10 +411,11 @@ export interface ActivityUnlinkOp {
 }
 
 /**
- * One row gaining (`linked`) or losing a recording link, as committed. An unlink with `eventId`
+ * One row gaining (`linked`), renaming or losing a recording link, as committed. An unlink with `eventId`
  * "" means no row holds the key any more.
  */
 export interface ActivityLinkEvent {
+	renamed?: true
 	recordingId: string
 	eventId: string
 	/** The row's commitSeq (decimal). */
@@ -412,6 +428,7 @@ export interface ActivityLinkEvent {
 	 * the recordings list and file route serve no call file through it.
 	 */
 	refused?: true
+	measurements?: RecordingMeasurements
 }
 
 /** A scanner recording kept for good, admitted as a `recording-change` record. */

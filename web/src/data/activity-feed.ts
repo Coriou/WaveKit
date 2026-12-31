@@ -16,12 +16,14 @@ import type {
 	ActivitySearchPage,
 	ActivitySummary,
 } from "@wavekit/api-types"
+import { ACTIVITY_RENAME_MAX, recordingCategory } from "@wavekit/api-types"
 import { z } from "zod/v4"
 
 import type { ApiClient, QueryValue } from "./api-client.ts"
 import { errorMessage, validated } from "./api-client.ts"
 import type { EventsClient } from "./events-client.ts"
 import { FEED_BUSY_MS, FEED_RETRY_MS, FEED_STALL_MS } from "./paged-feed.ts"
+import { noteRecordingRows, recordingName } from "./recording-names.ts"
 import { recordingReadiness } from "./recording-readiness.ts"
 import { Store } from "./store.ts"
 
@@ -52,6 +54,9 @@ export interface ActivityFeedState {
 	holding: boolean
 	nextPageToken: string | null
 	loadingMore: boolean
+	/** Older pages since the last search, scroll or explicit retry. */
+	olderPages: number
+	pageError: string | null
 	/** The last replay reset the core reported (shown until the next query). */
 	reset: ActivityResetReason | null
 	error: string | null
@@ -65,6 +70,7 @@ export interface ActivityFeedState {
 
 export const MAX_ITEMS = 5000
 const PAGE = 100
+const AUTO_FILL_PAGES = 10
 
 const INITIAL: ActivityFeedState = {
 	query: null,
@@ -76,6 +82,8 @@ const INITIAL: ActivityFeedState = {
 	holding: false,
 	nextPageToken: null,
 	loadingMore: false,
+	olderPages: 0,
+	pageError: null,
 	reset: null,
 	error: null,
 	available: true,
@@ -83,6 +91,13 @@ const INITIAL: ActivityFeedState = {
 	retryAt: null,
 }
 
+const detailPath = (id: string) => `/api/activity/${encodeURIComponent(id)}`
+/** One hint reaches every open feed: they share one read of each event. */
+const renameReads = new WeakMap<
+	ApiClient,
+	Map<string, Promise<ActivityRecord>>
+>()
+const renameIds = z.array(z.string()).max(ACTIVITY_RENAME_MAX)
 const fieldSchema = z
 	.object({
 		key: z.string(),
@@ -137,6 +152,15 @@ export function mergeNewest(
 	max = MAX_ITEMS,
 ): ActivitySummary[] {
 	if (incoming.length === 0) return list.slice(0, max)
+	// A lone live arrival usually leads the list. Check even the tail for a replay, but
+	// avoid indexing and sorting every held row for this one insertion.
+	const one = incoming[0]
+	const top = list[0]
+	if (incoming.length === 1 && one && top && newestFirst(one, top) <= 0) {
+		if (list.some(i => i.eventId === one.eventId)) return list.slice(0, max)
+		const out = [one, ...list]
+		return out.length > max ? out.slice(0, max) : out
+	}
 	const seen = new Set(list.map(i => i.eventId))
 	const fresh = incoming.filter(i => {
 		if (seen.has(i.eventId)) return false
@@ -264,6 +288,7 @@ export interface ActivityFeedOptions {
 	pageSize?: number
 	/** Most items kept in the list; default MAX_ITEMS. */
 	maxItems?: number
+	onRename?: () => void
 	/** Subscription id prefix; each feed instance needs its own. */
 	id?: string
 }
@@ -311,6 +336,13 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		feedCount += 1
 		this.id = options.id ?? `activity-${feedCount}`
 		this.cleanup = [
+			events.on("activity:renamed", ids => {
+				if (!this.subId) return
+				const parsed = renameIds.safeParse(ids)
+				if (!parsed.success) return
+				options.onRename?.()
+				for (const id of parsed.data) void this.rename(id).catch(() => {}) // best effort, no retries
+			}),
 			events.on("activity:records", data => {
 				if (data.id === this.subId) this.receive(data.items)
 			}),
@@ -354,7 +386,6 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 				query: same ? s.query : query,
 				items: same ? s.items : since(s.items, from),
 				pending: same ? s.pending : since(s.pending, from),
-				error: null,
 				reset: null,
 			})
 			return this.reload()
@@ -392,8 +423,9 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		// paging flag it set must clear here or loadMore() would stay blocked.
 		this.update(s => ({
 			...s,
-			status: "loading",
-			error: null,
+			// A retry is still a failed read until it answers. The lifecycle poll tracks its own reload.
+			status: s.available && s.error !== null ? "error" : "loading",
+			pageError: null,
 			loadingMore: false,
 			retryAt: null,
 			busy: false,
@@ -433,6 +465,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 				return {
 					...s,
 					status: "live",
+					error: null,
 					items,
 					pending: [],
 					nextPageToken: paging.token,
@@ -491,6 +524,21 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		this.retryTimer = null
 	}
 
+	/** Short or empty pages can carry a continuation. Stop at capacity or wait for a user after a failure or ten pages. */
+	get paging(): "auto" | "manual" | null {
+		const s = this.get()
+		if (
+			s.status !== "live" ||
+			s.nextPageToken === null ||
+			s.loadingMore ||
+			s.items.length >= this.capacity
+		)
+			return null
+		return s.pageError !== null || s.olderPages >= AUTO_FILL_PAGES
+			? "manual"
+			: "auto"
+	}
+
 	/**
 	 * The next (older) page of the snapshot. Continuing from the cache's own token, with the query that
 	 * token was issued for, no cached row is fetched again. When the core no longer takes that token (it
@@ -498,13 +546,19 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 	 * the snapshot: those pages are skipped (fetched, never merged) up to a bound of one page per page of
 	 * rows held, plus one.
 	 */
-	async loadMore(): Promise<void> {
+	async loadMore(mode: "auto" | "manual" = "manual"): Promise<void> {
 		const s = this.get()
 		const query = s.query
-		if (query === null || s.nextPageToken === null || s.loadingMore) return
+		const paging = this.paging
+		if (query === null || s.nextPageToken === null || !paging) return
+		if (mode === "auto" && paging === "manual") return
 		const generation = this.generation
 		const tokenQuery = this.pageQuery ?? query
-		this.update(v => ({ ...v, loadingMore: true }))
+		this.update(v => ({
+			...v,
+			loadingMore: true,
+			olderPages: mode === "auto" ? v.olderPages + 1 : 1,
+		}))
 		try {
 			let pagedWith = tokenQuery
 			let page = await this.fetchPage(tokenQuery, s.nextPageToken).catch(
@@ -547,6 +601,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 			this.update(v => ({
 				...v,
 				loadingMore: false,
+				pageError: null,
 				items: mergeNewest(v.items, page.items, this.maxItems),
 				nextPageToken: page.nextPageToken,
 			}))
@@ -555,7 +610,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 			this.update(v => ({
 				...v,
 				loadingMore: false,
-				error: errorMessage(error),
+				pageError: errorMessage(error),
 			}))
 		}
 	}
@@ -638,14 +693,57 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 				const page = validated(pageSchema, body, "GET", "/api/activity")
 				// a link on a row this young may name a file the core does not serve yet
 				recordingReadiness.note(page.items)
+				noteRecordingRows(page.items)
 				return page
 			})
+	}
+
+	private async rename(id: string): Promise<void> {
+		const s = this.get()
+		const match = (i: ActivitySummary) => i.eventId === id
+		const row =
+			s.items.find(match) ?? s.pending.find(match) ?? this.inbox.find(match)
+		if (row?.kind !== "recording-change") return
+		const generation = this.generation
+		const reads =
+			renameReads.get(this.api) ?? new Map<string, Promise<ActivityRecord>>()
+		renameReads.set(this.api, reads)
+		let read = reads.get(id)
+		if (!read) {
+			read = this.api
+				.get<ActivityRecord>(detailPath(id), {
+					retry429: false,
+					timeoutMs: this.timeoutMs,
+				})
+				.finally(() => reads.delete(id))
+			reads.set(id, read)
+		}
+		const record = await read
+		if (generation !== this.generation || record.kind !== "recording-change")
+			return
+		if (record.eventId !== id || record.commitSeq !== row.commitSeq) return
+		const { content } = record.payload
+		const category = recordingCategory(content)
+		if (!content || category === "voice") return
+		const fields = row.fields.filter(f => f.key !== "content")
+		fields.push({ key: "content", label: "Content", value: content })
+		const title = recordingName(null, { content })
+		const named = { ...row, category, title, fields }
+		const replace = (i: ActivitySummary) => (i === row ? named : i)
+		const v = this.get()
+		if (v.items.includes(row)) this.set({ ...v, items: v.items.map(replace) })
+		else if (v.pending.includes(row))
+			this.set({ ...v, pending: v.pending.map(replace) })
+		else if (this.inbox.includes(row)) this.inbox = this.inbox.map(replace)
+		else return
+		noteRecordingRows([named])
 	}
 
 	private receive(items: readonly ActivitySummary[]): void {
 		if (items.length === 0) return
 		// live rows were just produced: their links get a retry window whatever the core's clock says
 		recordingReadiness.note(items, { live: true })
+		noteRecordingRows(items)
 		this.inbox.push(...items)
 		if (this.timer === null)
 			this.timer = setTimeout(() => this.flush(), this.flushMs)
@@ -679,12 +777,8 @@ export async function fetchActivityRecord(
 	signal?: AbortSignal,
 ): Promise<ActivityRecord | null> {
 	try {
-		return await api.request<ActivityRecord>(
-			"GET",
-			`/api/activity/${encodeURIComponent(eventId)}`,
-			undefined,
-			signal ? { signal } : {},
-		)
+		const options = signal ? { signal } : {}
+		return await api.get<ActivityRecord>(detailPath(eventId), options)
 	} catch (error) {
 		if ((error as { status?: number }).status === 404) return null
 		throw error

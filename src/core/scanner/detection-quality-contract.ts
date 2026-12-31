@@ -107,7 +107,7 @@ export const DQ_TDMA_DUTY_DB = 10 * Math.log10(1 / DQ_TDMA_DUTY)
  * 9 + 1 dB, under the 15 dB pending median (1.4) because the 60 s window is a tenth of its
  * 600 s one. An observation counts once (its highest admission SNR); one observation, however
  * long, never promotes alone. A track without a local SNR (no channel plan) or on the passband
- * edge never counts. Off unless `DQ_REPEAT_ENABLED`: see docs/SCANNER.md for the measurement.
+ * edge never counts. Off unless `DQ_REPEAT_ENABLED`: see docs/engineering/scanner-rules.md#admission for the measurement.
  */
 export const DQ_REPEAT_MIN_OBS = 3
 export const DQ_REPEAT_WINDOW_MS = 60_000
@@ -123,7 +123,7 @@ export const DQ_REPEAT_MEDIAN_SNR_DB = 10
 export const DQ_REPEAT_SAMPLES = 5
 export const DQ_REPEAT_PER_SOURCE = 512
 
-/** Req 1.4e is shipped off: see docs/SCANNER.md (repeated gate passes) for the measurement. */
+/** Req 1.4e is shipped off: see docs/engineering/scanner-rules.md#admission (repeated gate passes) for the measurement. */
 export const DQ_REPEAT_ENABLED = false
 
 /**

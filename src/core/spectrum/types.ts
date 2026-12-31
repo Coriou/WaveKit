@@ -322,7 +322,8 @@ export type PipelineEvent =
 	| { kind: "track-update"; track: TrackSnapshot }
 	| { kind: "track-close"; track: TrackSnapshot; endReason: ObservationEndReason }
 	| { kind: "transient"; centreHz: number; epoch: number; sample: number }
-	| { kind: "block-summary"; summary: BlockSummary }
+	/** First accepted frame and nominal tracker start, only on complete blocks after their reports. */
+	| { kind: "block-summary"; summary: BlockSummary; analysedFrom?: number; blockStart?: number }
 	| { kind: "stats"; stats: PipelineStats }
 	/** Spec § 4.7: the scene moved without an observed command; a new unverified epoch starts at startSample. */
 	| UntrackedRetuneEvent

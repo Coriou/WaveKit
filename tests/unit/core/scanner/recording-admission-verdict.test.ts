@@ -1,9 +1,7 @@
 /**
- * finishPath's recording admission row (recording-verdict.ts, `FinishInput.admission`,
- * `discarded:noise`): after own tone, a decode of its own signal, known-non-voice and the
- * no-voice check, before a prior-none keep, under every prior strength (so a weak prior never
- * holds noise), never with a joined voice of another transmission, roll-over files included;
- * disabled, null (not measured) or absent: today's path.
+ * The whole-window admission check when noiseRuleJudges abstains (no pitch
+ * reading here). Own tone, own decode, known-non-voice and no-voice checks
+ * retain precedence. See recording-noise.test.ts for measured pitch.
  */
 import { describe, expect, it } from "vitest"
 import {
@@ -123,7 +121,7 @@ describe("finishPath: the recording admission row", () => {
 		expect(p.verdict).toBe("finish")
 	})
 
-	it("a channel with proven analog voice keeps a noise reading (prior-none); unproven: discarded", () => {
+	it("without a pitch reading only the existing whole-window check on unproven channels applies", () => {
 		const proven: VoicePrior = {
 			labels: [],
 			class: "analog-fm",
@@ -266,10 +264,18 @@ describe("finishPath: the recording admission row", () => {
 			topSpreadDb: 3.3,
 			loudLevelDbfs: -4.7,
 		})
+		// With pitch on the quieted carrier, the kept file's facts must also drop that branch.
+		const kept = finishPath({
+			...base,
+			admission: { enabled: true, noise: false },
+		})
+		expect(
+			noiseFacts(kept, c, { targetHz: 100_000_000 }, 0.1),
+		).not.toHaveProperty("branch")
 	})
 
 	it("a reading neither branch matches carries no branch in its facts (null in the log)", () => {
-		// 46 level frames: under both admission floors (94, and 47 on a proven-voice channel, the
+		// 46 level frames: under both admission floors (94, and 47 on any channel, the
 		// bounds a noise path's branch is read with), so neither branch reads it.
 		const c: SpeechContent = {
 			frames: 50,

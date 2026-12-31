@@ -88,7 +88,10 @@ export function HitLog({ jobId, oneHop }: { jobId: string; oneHop: boolean }) {
 					onScroll={v.onScroll}
 				>
 					{entries.length === 0 && (
-						<p className="wks-empty-line">
+						<p
+							className="wks-empty-line"
+							data-wk-load-failed={loadError ? "" : undefined}
+						>
 							{loadError
 								? `Could not load the hits: ${loadError}`
 								: newOnly

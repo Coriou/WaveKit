@@ -318,6 +318,24 @@ describe("scan hold row", () => {
 		expect(ids(down)).toEqual(["stop"])
 	})
 
+	it("displaced by a scan that has ended since: Resume, and no promise that it comes back alone", () => {
+		const j = job({ state: "paused", reason: "preempted-job" })
+		const m = holdRowModel(input({ job: j }))
+		expect(m).toMatchObject({ title: "Scan paused", detail: "" })
+		expect(ids(m)).toEqual(["resume", "stop"])
+		expect(scanResumable(j)).toBe(true)
+		// its own idle timer still counts down
+		const timed = holdRowModel(
+			input({
+				job: {
+					...j,
+					resumeAt: new Date(NOW + 42_000).toISOString(),
+				},
+			}),
+		)
+		expect(timed.title + timed.detail).toMatch(/^Scan paused · resumes in/)
+	})
+
 	it("blocked by someone new on the receiver: says so, with a Resume that asks first", () => {
 		const m = holdRowModel(
 			input({ job: job({ state: "paused", reason: "resume-blocked" }) }),

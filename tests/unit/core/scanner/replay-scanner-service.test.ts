@@ -1686,11 +1686,9 @@ describe("ScannerService.applyReplayResult (WG11 req 6.4)", () => {
 					store: Record<string, (...a: unknown[]) => unknown>
 				}
 			).store
-			vi.spyOn(store, "get" as never).mockReturnValue({
-				id: "d_1",
-				protocol: "dmr",
-				confidence: "decoded",
-			} as never)
+			const decoded = { id: "d_1", protocol: "dmr", confidence: "decoded" }
+			vi.spyOn(store, "get" as never).mockReturnValue(decoded as never)
+			vi.spyOn(store, "identityOf" as never).mockReturnValue(decoded as never)
 			vi.spyOn(store, "discoveryIdOf" as never).mockReturnValue("d_1" as never)
 			const append = vi
 				.spyOn(store, "appendObservationEvidence" as never)
@@ -1701,7 +1699,9 @@ describe("ScannerService.applyReplayResult (WG11 req 6.4)", () => {
 			} as never)
 			internals.live.set("t1", live())
 			// Two full-hold misses: the discovery has no known protocol for planning.
+			expect(internals.knownProtocols.known("d_1")).toBe("dmr")
 			internals.knownProtocols.recordMiss("d_1", "dmr")
+			expect(internals.knownProtocols.known("d_1")).toBe("dmr")
 			internals.knownProtocols.recordMiss("d_1", "dmr")
 			expect(internals.knownProtocols.known("d_1")).toBeNull()
 			known.recordDecode.mockClear()
@@ -1757,6 +1757,40 @@ describe("ScannerService.applyReplayResult (WG11 req 6.4)", () => {
 })
 
 describe("replay job activity", () => {
+	it("keeps refusal only while the track is open across 1000 early and late aborts", async () => {
+		const { h, internals, track, live } = setup()
+		const state = h.service as unknown as {
+			iqTried: Set<string>
+			iqRefused: Set<string>
+			iqCaptureLifecycle: Map<string, unknown>
+			releaseRemovedCapture(id: string, observationId: string | null): void
+		}
+		await h.service.start()
+		try {
+			const epoch = { epoch: 1, centreHz: CENTRE, sampleRateHz: 1_024_000 }
+			internals.spectrum.engine = () => ({ currentEpoch: () => epoch })
+			for (let i = 0; i < 1000; i++) {
+				const observationId = String(i)
+				const l = live({ observationId })
+				internals.requestIqCapture(l, track)
+				if (i % 2 === 0) {
+					state.releaseRemovedCapture("cap-1", observationId)
+					expect(state.iqRefused.has(observationId)).toBe(true)
+					internals.endIqCapture(l)
+				} else {
+					internals.endIqCapture(l)
+					expect(state.iqCaptureLifecycle.has(observationId)).toBe(true)
+					state.releaseRemovedCapture("cap-1", i % 4 === 1 ? null : observationId)
+				}
+			}
+			expect(state.iqCaptureLifecycle.size).toBe(0)
+			expect(state.iqTried.size).toBe(0)
+			expect(state.iqRefused.size).toBe(0)
+		} finally {
+			await h.service.stop()
+		}
+	})
+
 	it.each([false, true])(
 		"removal releases live confirmation while the gated track stays open, finished=%s",
 		async finishedFirst => {

@@ -111,8 +111,8 @@ describe("admission through the NFM chain (modelled signals)", () => {
 	}, 120_000)
 
 	it("KNOWN LIMIT: hard speech at 5 dB CNR (1 000 Hz peak, 30 % depth, no pauses) reads as noise", async () => {
-		// Frozen so a threshold change that moves it shows here; such a file is discarded only on a
-		// channel without proven analog voice (recording-verdict.ts finishPath).
+		// A real call can meet the noise bounds. Check that the same synthetic
+		// talker also falls below the pitch threshold for the first-file rule.
 		const hard = HARD_SPEECH_CASES.find(
 			c => c.name === "lowdev-1000-shallow-30-continuous-cnr-5",
 		)
@@ -120,6 +120,7 @@ describe("admission through the NFM chain (modelled signals)", () => {
 		const c = measure(await chainAudio(hard!.signal, 4))
 		expect(c.levelFrames).toBeGreaterThanOrEqual(94)
 		expect(admissionNoise(c)).toBe(true)
+		expect(c.periodicShare).toBeLessThan(0.1)
 	}, 120_000)
 
 	it("118 s of noise with a 2 s word in the middle: kept", async () => {

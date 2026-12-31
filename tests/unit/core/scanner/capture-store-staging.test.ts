@@ -3,6 +3,7 @@ import {
 	mkdir,
 	mkdtemp,
 	readdir,
+	readFile,
 	rm,
 	symlink,
 	writeFile,
@@ -37,6 +38,22 @@ afterEach(async () => {
 })
 
 describe("capture store staging cleanup (WG10 req 1.10)", () => {
+	it.each(["unreadable", "torn", "backup pending"])(
+		"keeps IQ and manifest when %s",
+		async fault => {
+			const sidecar = join(root, "cap_x.scanner.json")
+			if (fault === "unreadable") await mkdir(sidecar)
+			if (fault === "torn") await writeFile(sidecar, "{")
+			await writeFile(join(root, "cap_x.json"), "manifest")
+			await writeFile(join(root, "cap_x.cu8"), "IQ")
+			const captures = store()
+			await captures.init(fault !== "backup pending")
+			expect(captures.list()).toEqual([])
+			expect(await readFile(join(root, "cap_x.json"), "utf8")).toBe("manifest")
+			expect(await readFile(join(root, "cap_x.cu8"), "utf8")).toBe("IQ")
+		},
+	)
+
 	it("golden (recorded from the frozen code): a tree without .tmp subdirectories", async () => {
 		await mkdir(join(root, ".tmp"))
 		await writeFile(join(root, ".tmp", "cap_a.cu8"), "x")

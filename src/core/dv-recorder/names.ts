@@ -12,6 +12,7 @@
  * (`dvCallNameField` in recordings/names.ts), mapped back only by an exact match.
  */
 
+import { decoderHint } from "./binding.js"
 import { dvCallNameField } from "../recordings/names.js"
 
 /** The recorder's in-progress name (swept at start only). */
@@ -101,8 +102,17 @@ export function dvCallFileName(
 	rand: number,
 	decoderId: string,
 	info: DvCallNameInfo | null,
+	binding?: { tag: string; cut: boolean; audio: string },
 ): string {
 	const r = pad(Math.trunc(Math.abs(rand)) % 100_000, 5)
+	if (binding) {
+		const marker = binding.cut ? "C" : "V"
+		const field =
+			marker + "." + decoderHint(decoderId) + binding.tag + binding.audio
+		const tg = sanitizeNameField(info?.talkgroup, 8, "0")
+		const src = sanitizeNameField(info?.source, 8, "0")
+		return `${localStamp(startedAtMs)}_${r}_${field}_GROUP_TGT_${tg}_SRC_${src}.wav`
+	}
 	// At most DV_NAME_DECODER_MAX (18) characters: the id, or `h` + 8 base36 digits.
 	const dec = dvCallNameField(decoderId)
 	const type = TYPE_WORD[info?.callType ?? "group"]

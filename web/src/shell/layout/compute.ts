@@ -15,8 +15,8 @@ import {
 	CARD_W,
 	DEFAULT_CARD_ANCHOR,
 	DOCK_MIN_VW,
-	DR_MAX,
 	DR_MIN,
+	DR_RAIL_W,
 	FULL_MIN_VW,
 	G,
 	cardAnchors,
@@ -118,7 +118,6 @@ export interface StatusItem {
 
 export interface DrawerInput {
 	readonly id: DrawerId
-	readonly wantedW: number
 	/** Activity › Cards › Expand. */
 	readonly expanded: boolean
 	readonly pane: { readonly want: boolean; readonly pushIn: boolean } | null
@@ -220,8 +219,6 @@ export interface CardPlaced extends Rect {
 export interface DrawerPlaced extends Rect {
 	readonly shape: DrawerShape
 	readonly foot: "edge" | "rail" | "stack"
-	readonly resizable: boolean
-	readonly maxW: number
 	readonly pushed: boolean
 }
 
@@ -283,7 +280,6 @@ export interface Layout {
 	}
 	readonly drawer: DrawerPlaced | null
 	readonly pane: Rect | null
-	readonly grip: Rect | null
 	readonly plot: {
 		readonly insetTop: number
 		/** The plot's scale rows (axis, lanes, discovery row, ruler) end at or above this (shell px). */
@@ -616,8 +612,22 @@ export function computeLayout(input: LayoutInput): Layout {
 	const coverTop = topRail + G
 	const coverFoot = stackTop - G
 
+	// ---- the drawer column (R2): one footprint for every drawer, whatever it holds, with or without its pane. It takes
+	// the whole width right of the dock and reaches the window's edge; where the dock leaves less than DR_MIN there, it
+	// is DR_RAIL_W wide and stands on the bottom rail.
+	const di = input.drawer
+	let column: { x: number; w: number; beside: boolean } | null = null
+	if (di && !di.expanded && W >= FULL_MIN_VW) {
+		const cap = W - G - (G + storeyW + G)
+		const room = Math.min(cap, dock ? W - G - (right(dock) + G) : 0)
+		const beside = room >= DR_MIN
+		const w = beside ? room : Math.min(DR_RAIL_W, cap)
+		if (w >= DR_MIN) column = { x: W - G - w, w, beside }
+	}
+
 	// ---- the map's corner (map view): on the bottom rail right of the dock when the rail has room for the Live
-	// chip and the scale, the attribution line above them; else it stands above the stack
+	// chip and the scale, the attribution line above them; else it stands above the stack. A drawer column takes the
+	// right side whole: the corner then stands above the stack left of it, so the column is the same over either view.
 	const mi = input.map ?? null
 	let corner: {
 		live: Rect
@@ -633,18 +643,27 @@ export function computeLayout(input: LayoutInput): Layout {
 				find ? right(find) : 0,
 			) + G
 		const rowW = mi.scale.w + MAP_CORNER_GAP + mi.live.w
-		const onRail = W - G - roomX0 >= rowW
+		const onRail = !column && W - G - roomX0 >= rowW
+		const x1 = (column ? column.x : W) - G
 		const base = onRail ? H - G : stackTop - G
-		const live = rect(W - G - mi.live.w, base - mi.live.h, mi.live.w, mi.live.h)
+		const live = rect(x1 - mi.live.w, base - mi.live.h, mi.live.w, mi.live.h)
 		const scale = rect(
 			live.x - MAP_CORNER_GAP - mi.scale.w,
 			base - mi.scale.h,
 			mi.scale.w,
 			mi.scale.h,
 		)
-		const fw = Math.max(0, Math.min(mi.footer.w, W - G - (onRail ? roomX0 : G)))
+		// left of a column the line also keeps off the tuned card above Listen while it fits there whole; the credits are
+		// never cut for a card, which stands above the line instead
+		const besideCard = G + CARD_W + G
+		const footX0 = onRail
+			? roomX0
+			: column && input.card && x1 - besideCard >= mi.footer.w
+				? besideCard
+				: G
+		const fw = Math.max(0, Math.min(mi.footer.w, x1 - footX0))
 		const footer = rect(
-			W - G - fw,
+			x1 - fw,
 			Math.min(live.y, scale.y) - MAP_CORNER_GAP - mi.footer.h,
 			fw,
 			mi.footer.h,
@@ -664,38 +683,23 @@ export function computeLayout(input: LayoutInput): Layout {
 	// ---- drawer and pane (R2)
 	let drawer: Layout["drawer"] = null
 	let pane: Rect | null = null
-	let grip: Rect | null = null
-	const di = input.drawer
 	if (di) {
-		const cap = W - G - (G + storeyW + G)
-		const column = W >= FULL_MIN_VW && cap >= DR_MIN && !di.expanded
 		if (column) {
-			const maxW = Math.min(DR_MAX, cap)
-			const w = clamp(Math.round(di.wantedW), DR_MIN, maxW)
-			const x = W - G - w
+			const { x, w, beside } = column
 			const top = bottom(receiver) + G
 			const paneRoom = x + 1 - G
 			const paneOn = di.pane?.want === true && paneRoom >= PANE_MIN_W
 			const pushed = di.pane?.want === true && !paneOn && di.pane.pushIn
-			// the map's corner on the rail under the column: the column stands a gutter above its attribution line
-			const cornerUnder = cornerTopUnder(x, w)
-			const edge =
-				!paneOn &&
-				cornerUnder === Infinity &&
-				(dock === null || x >= right(dock) + G)
-			const foot = edge ? H - G : Math.min(railTop, cornerUnder) - G
+			const foot = beside ? H - G : railTop - G
 			drawer = {
 				...rect(x, top, w, foot - top),
 				shape: "column",
-				foot: edge ? "edge" : "rail",
-				resizable: !pushed,
-				maxW: Math.max(DR_MIN, maxW),
+				foot: beside ? "edge" : "rail",
 				pushed,
 			}
 			// a covering surface: under the Tuner's hold row too, down to the stack
 			if (paneOn)
 				pane = rect(G, coverTop, paneRoom, coverFootAt(G, paneRoom) - coverTop)
-			if (!pushed) grip = rect(x - 10, top + 16, 20, drawer.h - 32)
 		} else {
 			const shape: DrawerShape =
 				W < FULL_MIN_VW ? (dockHidden ? "sheet" : "between-rails") : "expanded"
@@ -704,8 +708,6 @@ export function computeLayout(input: LayoutInput): Layout {
 				...rect(G, coverTop, W - 2 * G, coverFootAt(G, W - 2 * G) - coverTop),
 				shape,
 				foot: "stack",
-				resizable: false,
-				maxW: DR_MAX,
 				pushed,
 			}
 		}
@@ -787,10 +789,9 @@ export function computeLayout(input: LayoutInput): Layout {
 	let map: MapPlaced | null = null
 	if (mi && corner) {
 		const covers = [...(drawer ? [drawer] : []), ...(pane ? [pane] : [])]
-		// Keep a gutter from surfaces and strip items. The grip straddles the column edge and needs only clearance.
+		// keep a gutter from surfaces and strip items
 		const isCovered = (r: Rect) =>
 			covers.some(c => separation(r, c) < G) ||
-			(grip !== null && intersects(r, grip)) ||
 			(strip !== null && items.some(i => separation(i, r) < G))
 		const wide = W >= MAP_RAIL_WIDE_MIN
 		const railW = mapRailW(W)
@@ -1021,7 +1022,6 @@ export function computeLayout(input: LayoutInput): Layout {
 			["player", player],
 			["drawer", drawer],
 			["pane", pane],
-			["grip", grip],
 			...items.map((i): [string, Rect] => [`status:${i.id}`, i]),
 			...(map
 				? ([
@@ -1067,7 +1067,6 @@ export function computeLayout(input: LayoutInput): Layout {
 		...(strip ? [strip] : []),
 		...(drawer ? [drawer] : []),
 		...(pane ? [pane] : []),
-		...(grip ? [grip] : []),
 		...panelRects,
 	]
 	const exclusions = chrome
@@ -1103,7 +1102,6 @@ export function computeLayout(input: LayoutInput): Layout {
 		status: { where, slot, strip, items, docked, waiting, dockHost },
 		drawer,
 		pane,
-		grip,
 		plot: {
 			insetTop,
 			rowsBottomMax,
@@ -1165,7 +1163,7 @@ export function unseenStatusSlots(
 /** The islands the dragged card keeps clear of (every placed rectangle but the card's own). */
 export function cardObstacles(layout: Layout): Rect[] {
 	const out: Rect[] = namedRects(layout)
-		.filter(r => r.name !== "card" && r.name !== "grip")
+		.filter(r => r.name !== "card")
 		.map(r => rect(r.x, r.y, r.w, r.h))
 	if (layout.status.slot) out.push(layout.status.slot)
 	if (layout.status.strip) out.push(layout.status.strip)
@@ -1241,7 +1239,6 @@ export function namedRects(layout: Layout): Named[] {
 		if (shown(`status:${i.id}`)) add(`status:${i.id}`, i)
 	add("drawer", layout.drawer)
 	add("pane", layout.pane)
-	add("grip", layout.grip)
 	const m = layout.map
 	if (m) {
 		add("map:rail", m.rail)
@@ -1254,13 +1251,11 @@ export function namedRects(layout: Layout): Named[] {
 	return out.filter(r => r.w > 0 && r.h > 0)
 }
 
-const PART_OF_DRAWER = new Set(["drawer", "pane", "grip"])
+const PART_OF_DRAWER = new Set(["drawer", "pane"])
 
 /** The clear distance two named rectangles must keep (I1). */
 export function neededGap(a: string, b: string): number {
 	if (PART_OF_DRAWER.has(a) && PART_OF_DRAWER.has(b)) return -Infinity
-	// the grip straddles the drawer's edge (10 px out): it keeps clear of the rest, the drawer keeps the gutter
-	if (a === "grip" || b === "grip") return 0
 	const pair = [a, b].sort().join("|")
 	// the map's own parts sit as neighbours (the rail and its side panel 10 px apart, the corner's parts 8)
 	if (a.startsWith("map:") && b.startsWith("map:")) return RAIL_NEIGHBOUR_GAP
@@ -1283,11 +1278,8 @@ export function layoutViolations(
 ): Violation[] {
 	const out: Violation[] = []
 	const win = rect(0, 0, viewport.w, viewport.h)
-	for (const r of rects) {
-		// the grip straddles the drawer's left edge, inside the window
-		if (!insideOf(r, win, r.name === "grip" ? 0 : G))
-			out.push({ kind: "outside", a: r.name })
-	}
+	for (const r of rects)
+		if (!insideOf(r, win, G)) out.push({ kind: "outside", a: r.name })
 	for (let i = 0; i < rects.length; i++) {
 		for (let j = i + 1; j < rects.length; j++) {
 			const a = rects[i] as Named

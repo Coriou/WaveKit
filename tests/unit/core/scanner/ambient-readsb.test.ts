@@ -102,12 +102,12 @@ class FakeDecoders extends EventEmitter {
 	}
 }
 
-function rig() {
+function rig(source = { id: "rtl" }) {
 	const decoders = new FakeDecoders()
 	const ambient = new AmbientEvidence({
 		decoders: decoders as never,
 		targetOf: () => ({
-			sourceId: "rtl",
+			sourceId: source.id,
 			hz: ADSB_HZ,
 			targetsHz: [ADSB_HZ],
 			external: false,
@@ -230,6 +230,35 @@ describe("readsb ambient interpreter", () => {
 				origin: "ambient",
 			},
 		})
+	})
+
+	it("keeps receiver-local confirmation when the same decoder moves between equal epochs", () => {
+		const source = { id: "first" }
+		const r = rig(source)
+		try {
+			r.decoders.out(aircraft(beast(DF17)))
+			source.id = "second"
+			r.decoders.out(aircraft(beast(DF17_B)))
+			expect(r.got).toEqual([])
+			r.decoders.out(aircraft(beast(DF17)))
+			expect(r.got.map(e => e.sourceId)).toEqual(["second"])
+		} finally {
+			r.ambient.stop()
+		}
+	})
+
+	it("a rebuilt decoder with the same id needs its own pair of frames", () => {
+		const r = rig()
+		try {
+			r.decoders.out(aircraft(beast(DF17)))
+			r.decoders.emit("decoder:created", "adsb")
+			r.decoders.out(aircraft(beast(DF17_B)))
+			expect(r.got).toEqual([])
+			r.decoders.out(aircraft(beast(DF17)))
+			expect(r.got.map(e => e.decoderId)).toEqual(["adsb"])
+		} finally {
+			r.ambient.stop()
+		}
 	})
 
 	it("an exact repeat of the previous raw frame is not a second message; a CF=1 DF18 never primes", () => {

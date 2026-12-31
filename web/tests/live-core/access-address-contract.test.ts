@@ -97,9 +97,7 @@ describe.skipIf(!enabled)("a protected core and the page's address", () => {
 			access: null,
 			code: "HOST_FORBIDDEN",
 		})
-		expect(
-			connectionNotice("closed", data.access.get(), false, page),
-		).toMatchObject({
+		expect(connectionNotice("closed", data.access.get(), page)).toMatchObject({
 			title: "This address is not accepted",
 			detail: `Open ${LOOPBACK}:${core.apiPort} instead`,
 			href: `http://${LOOPBACK}:${core.apiPort}/`,

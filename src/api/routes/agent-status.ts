@@ -46,6 +46,7 @@ export interface AgentStatusRoutesOptions {
 						ScannerService,
 						| "scannerEnabled"
 						| "jobRows"
+						| "unavailable"
 						| "discoveryCount"
 						| "passiveHoldReason"
 					>
@@ -211,12 +212,12 @@ function liveAudioRow(
 }
 
 function scannerRow(
-	jobs: readonly ScanJobCompact[],
+	jobs: readonly ScanJobCompact[] | null,
 	enabled: boolean,
 	discoveries: number | null,
 	bounds: Bounds,
 ): AgentScanner {
-	const live = jobs.filter(job => LIVE_JOB_STATES.has(job.state))
+	const live = (jobs ?? []).filter(job => LIVE_JOB_STATES.has(job.state))
 	if (discoveries !== null && discoveries > L.discoveriesMax)
 		bounds.truncated = true
 	const held = live.filter(isHeldSweep)
@@ -230,8 +231,8 @@ function scannerRow(
 	)
 	return {
 		enabled,
-		activeJobs: live.length,
-		heldJobs: held.length,
+		activeJobs: jobs ? live.length : null,
+		heldJobs: jobs ? held.length : null,
 		discoveries:
 			discoveries === null ? null : Math.min(discoveries, L.discoveriesMax),
 		job: current
@@ -276,8 +277,9 @@ export async function buildAgentStatus(
 ): Promise<AgentStatus> {
 	const bounds = new Bounds()
 	const scanner = options.scanner
-	const jobs =
-		scanner?.jobRows?.() ?? scanner?.listJobs().map(scanJobCompact) ?? []
+	const jobs = scanner?.unavailable?.has("jobs")
+		? null
+		: (scanner?.jobRows?.() ?? scanner?.listJobs().map(scanJobCompact) ?? [])
 	const leaseHolder = (sourceId: string): string | null =>
 		scanner?.tunerLeaseHolder(sourceId) ?? null
 	const activityOf = sourceActivityReader(options.sourceManager)

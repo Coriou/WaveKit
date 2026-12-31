@@ -59,7 +59,7 @@ function callEnd(
 			protocol,
 			talkgroup: 100,
 			duration: 2000,
-			// YSF and D-STAR carry no privacy field: clear unless the decoder said it cannot tell.
+			flags: { encrypted: trust === "encrypted" },
 			...(trust === "unproven" ? { encryptionKnown: false } : {}),
 			...(trust === "encrypted"
 				? { encrypted: true, encryptionKnown: true }
@@ -161,6 +161,25 @@ async function expectGate(): Promise<void> {
 	expect(page.counts?.total).toBe(1)
 	expect(page.counts?.bytes).toBe(BYTES.length)
 	expect(page.counts?.byKind["dsd-fme-call"]).toBe(1)
+	const summary = await app!.inject({
+		url: "/api/recordings?groupBy=frequency",
+	})
+	expect(summary.json()).toMatchObject({
+		scannedFiles: 1,
+		matched: 1,
+		counts: page.counts,
+		matchedGroups: 1,
+		groups: [{ frequencyHz: null, count: 1, digital: 1 }],
+	})
+	const hidden = await app!.inject({
+		url: "/api/recordings?groupBy=frequency&q=2002",
+	})
+	expect(hidden.json()).toMatchObject({
+		matched: 0,
+		groups: [],
+		matchedGroups: 0,
+		counts: page.counts,
+	})
 	const body = JSON.stringify(page)
 	for (const name of [UNPROVEN, ENCRYPTED, UNLINKED])
 		expect(body).not.toContain(name)

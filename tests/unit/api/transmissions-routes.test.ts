@@ -305,6 +305,24 @@ describe("GET /api/transmissions/:ref", () => {
 			},
 		})
 
+		it("an end before the start vetoes even a linked call", async () => {
+			h = await harness(at)
+			const claim = dvClaim(h, at)
+			h.publish("dsd-a", callEnd(claim.txId, false))
+			await h.rows(1)
+			h.registry.end(claim.claimant, at - 1)
+			const key = `dsd~${DSD_NAME}`
+			h.items.set(key, leakyItem(key))
+			const dto = (await get(claim.txId)).json<TransmissionDto>()
+			expect(dto).toMatchObject({
+				privacy: "unproven",
+				artefacts: [],
+				durationMs: 0,
+				close: { complete: false },
+			})
+			expect(JSON.stringify(dto)).not.toContain(DSD_NAME)
+		})
+
 		it("a call whose file the decoder linked is clear and lists it", async () => {
 			h = await harness(at)
 			const claim = dvClaim(h, at - 4_200)

@@ -60,7 +60,7 @@ through the real scanner (detector, frame tracks, channel gate, passive discover
 requests, replay trial plan) on a virtual clock. It prints a per-signal table, recall and
 identification by class and SNR, splits, false discoveries, CPU seconds per IQ second, and one
 JSON line. Decoders are faked: see `scripts/bench/scanner-quality/metrics.ts` for the oracle and
-[SCANNER.md](../docs/SCANNER.md#quality-benchmark) for what is measured. The `small` scene
+[the quality benchmark](../docs/engineering/scanner-rules.md#quality-benchmark) for what is measured. The `small` scene
 (1.024 Msps, 12 s) also runs as a vitest test; `full` (2.4 Msps, 45 s) takes about 90 s. Results
 are deterministic for a seed. The fake capture port enforces the real port's limits (2 at once,
 6 per source per minute, 2 s ring); `--unbounded-captures` grants every request. The
@@ -70,7 +70,7 @@ is one narrowband GFSK burst transmitter. The quiet-band scenes `lo-spur` (the t
 between two centres under a receiver spur; `--lo-lock on|off`), `carriers` and `voice-id` (a 28 s
 NFM voice ID) also run in the vitest test. `--seeds N` runs N seeds and prints onset-to-classified
 and onset-to-identified latency per signal. `--rule1 on|off` and `--rule2 on|off` switch the two
-weak-signal admission rules for A/B runs (SCANNER.md, admission).
+[weak-signal admission rules](../docs/engineering/scanner-rules.md#admission) for A/B runs.
 
 **Usage:**
 
@@ -84,7 +84,7 @@ node output/bench/scanner-quality.mjs --file capture.cu8 --rate 2400000 --centre
 `--file` replays a CU8 capture. With no ground truth it prints counts only: tracks, gate passes,
 discoveries, labels and planned trials.
 
-`--truth <dir>` is the truth scorecard ([SCANNER.md](../docs/SCANNER.md#truth-scorecard)): the
+`--truth <dir>` is the [truth scorecard](../docs/engineering/scanner-rules.md#truth-scorecard): the
 synthetic truth scenes plus the labelled captures of `<dir>` (`*.truth.json`), with the analog
 recorder in the loop. It prints the scorecard JSON and one summary line and exits 1 when it is
 worse than `scripts/bench/scanner-quality/truth-thresholds.json`. Labels are proposed by
@@ -214,7 +214,7 @@ scanner's own replay chain: `wavekit-iqcap run` cuts a 48 kHz capture per channe
 window, `wavekit-iqcap replay` filters it to the decoder's channel, and acarsdec or dumpvdl2
 runs with the replay transport's configuration. Every decoder line is printed with the
 scanner's verdict (CRC-clean or not, identity), then one result per channel. See
-[Decode a stored snapshot offline](../docs/SCANNER.md#iq-capture-on-detection).
+[Decode a stored snapshot offline](../docs/engineering/scanner-rules.md#decode-a-stored-snapshot-offline).
 
 **Usage** (bundle first; run where `wavekit-iqcap` and the decoder are on `PATH`, for example
 inside the core image):

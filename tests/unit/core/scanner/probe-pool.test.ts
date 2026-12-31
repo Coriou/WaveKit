@@ -15,6 +15,7 @@ import type { ProbePoolDeps } from "../../../../src/core/scanner/probes/probe-po
 import {
 	FakeEngineView,
 	PROBE_STORAGE_DIR,
+	confirmingDecoder,
 	flushAsync,
 	poolHarness,
 	probeRequest,
@@ -104,7 +105,9 @@ describe("ProbePool", () => {
 
 	it("records dsd-fme probe calls into a per-probe directory with pruning off", async () => {
 		const h = poolHarness()
-		const res = h.pool.request(probeRequest({ record: true }))
+		const res = h.pool.request(
+			probeRequest({ record: true, protocols: ["nxdn96"] }),
+		)
 		if (!("started" in res)) throw new Error("not started")
 		// the launch awaits a real mkdir of the recording dir: more than one setImmediate
 		await vi.waitFor(() =>
@@ -128,7 +131,7 @@ describe("ProbePool", () => {
 			timestamp: new Date(1_000_500),
 			data: {
 				callId: "c1",
-				protocol: "dmr",
+				protocol: "nxdn96",
 				startedAt: new Date(1_000_100).toISOString(),
 				endedAt: new Date(1_000_400).toISOString(),
 				talkgroup: 9,
@@ -239,6 +242,7 @@ describe("ProbePool", () => {
 				probeRequest({
 					jobId: "low",
 					priority: 10,
+					protocols: ["nxdn96"],
 					record: true,
 					holdMs: 60_000,
 				}),
@@ -561,7 +565,11 @@ describe("ProbePool", () => {
 		const late = poolHarness()
 		late.engine.push(2000)
 		const r2 = late.pool.request(
-			probeRequest({ preRollFromSample: 1000, record: true }),
+			probeRequest({
+				preRollFromSample: 1000,
+				record: true,
+				protocols: ["nxdn96"],
+			}),
 		)
 		if (!("started" in r2)) throw new Error("not started")
 		late.engine.newStream()
@@ -718,7 +726,7 @@ describe("ProbePool", () => {
 		expect(h.states.filter(s => s.state === "stopped")).toHaveLength(1)
 	})
 
-	it("keeps every mode's recorded calls across a mode step", async () => {
+	it("starts native recording only on the explicit step after auto", async () => {
 		// fake setTimeout only: the mode hold is driven by the test, the real mkdir still completes
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 		try {
@@ -735,15 +743,6 @@ describe("ProbePool", () => {
 			h.pool.on("recordings", (r: { calls: { callId: string }[] }) =>
 				recordings.push(r),
 			)
-			const confirming = async (notDecoder: string | null): Promise<string> => {
-				for (let i = 0; i < 10_000; i++) {
-					const p = h.pool.status()[0]
-					if (p?.state === "confirming" && p.decoderId !== notDecoder)
-						return p.decoderId
-					await flushAsync()
-				}
-				throw new Error("probe never reached confirming")
-			}
 			const callEnd = (decoderId: string, callId: string): void =>
 				h.decoders.emitOutput(decoderId, {
 					type: "call_end",
@@ -755,13 +754,23 @@ describe("ProbePool", () => {
 						encrypted: false,
 					},
 				})
-			const firstDecoder = await confirming(null)
+			const firstDecoder = await confirmingDecoder(h.pool, res.started)
+			expect(
+				h.decoders.created.get(firstDecoder)?.config.options,
+			).not.toHaveProperty("enablePerCallRecording")
 			callEnd(firstDecoder, "c1")
 			await vi.advanceTimersByTimeAsync(1001)
-			const secondDecoder = await confirming(firstDecoder)
+			const secondDecoder = await confirmingDecoder(
+				h.pool,
+				res.started,
+				firstDecoder,
+			)
 			expect(
-				h.decoders.created.get(secondDecoder)?.config.options["mode"],
-			).toBe("nxdn")
+				h.decoders.created.get(secondDecoder)?.config.options,
+			).toMatchObject({
+				mode: "nxdn",
+				enablePerCallRecording: true,
+			})
 			callEnd(secondDecoder, "c2")
 			await h.pool.release(res.started)
 			expect(recordings).toHaveLength(1)
@@ -1413,7 +1422,7 @@ describe("NC2 original failure versus later missing-map completion", () => {
 			},
 		)
 		const result = h.pool.request(
-			probeRequest({ record: true, holdMs: 60_000 }),
+			probeRequest({ record: true, protocols: ["nxdn96"], holdMs: 60_000 }),
 		)
 		if (!("started" in result))
 			throw new WaveKitError("Probe not admitted", "TEST")

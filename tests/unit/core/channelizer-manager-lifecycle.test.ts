@@ -20,6 +20,11 @@ import type {
 	ChannelizerEvent,
 } from "../../../src/core/channelizer/protocol.js"
 import { FanoutManager } from "../../../src/core/fanout-manager.js"
+import {
+	ABSORBER_RELEASE_STEP_BLOCKS,
+	createBurstAbsorber,
+} from "../../../src/core/link-burst/absorber.js"
+import { ABSORBER_RELEASE_BYTES } from "../../../src/core/link-burst/contract.js"
 
 const root = `/tmp/wkc-life-${process.pid}`
 const logger = pino({ level: "silent" })
@@ -139,7 +144,7 @@ class Process extends EventEmitter implements ChannelizerProcessLike {
 	}
 }
 const managers: ChannelizerManager[] = []
-function harness() {
+function harness(managerLogger = logger) {
 	const sources = new Sources()
 	const fanout = new FanoutManager(logger)
 	const processes: Process[] = []
@@ -158,7 +163,7 @@ function harness() {
 		sourceManager: sources as never,
 		routing: { getFanout: () => fanout, releaseUnused: () => {} },
 		config: ChannelizerConfigSchema.parse({ enabled: true, socketDir: root }),
-		logger,
+		logger: managerLogger,
 		openNow: Date.now,
 		connect,
 		createProcess: (o: ChannelizerProcessOptions) => {
@@ -170,6 +175,7 @@ function harness() {
 	managers.push(m)
 	return {
 		...h,
+		fanout,
 		m,
 		h,
 		acquire: (id = "target", signal?: AbortSignal) =>
@@ -191,6 +197,206 @@ afterEach(async () => {
 	expect(vi.getTimerCount()).toBe(0)
 	vi.useRealTimers()
 	rmSync(root, { recursive: true, force: true })
+})
+
+describe("channelizer input gaps through the burst absorber", () => {
+	async function setup(capacity = 4) {
+		const { fanout, acquire, processes, sources, m, h } = harness()
+		const absorber = createBurstAbsorber({
+			fanout,
+			recorder: null,
+			frameBytes: 2,
+			monoNow: Date.now,
+			log: logger,
+		})
+		absorber.configure(capacity)
+		expect((await acquire()).ok).toBe(true)
+		const proc = processes[0]!
+		const input: Buffer[] = []
+		proc.input.on("data", (chunk: Buffer) => input.push(chunk))
+		const gaps = () => proc.sent.filter(r => r.type === "mark-gap")
+		const slow = () => fanout.addBranch({ id: "slow", highWaterMark: 4 })
+		const release = () => fanout.removeBranch("slow")
+		const feed = (...bytes: number[]) => absorber.ingest(Buffer.from(bytes))
+		return {
+			absorber,
+			fanout,
+			sources,
+			m,
+			proc,
+			input,
+			gaps,
+			slow,
+			release,
+			feed,
+			h,
+		}
+	}
+
+	it("marks the 7 to 10 jump once for each open channel in samples", async () => {
+		const { absorber, fanout, m, h, input, gaps, slow, release, feed } =
+			await setup()
+		expect((await m.requestChannel("rtl", "other", request, caps())).ok).toBe(
+			true,
+		)
+		const events: unknown[][] = []
+		m.on("channel-discontinuity", (...args: unknown[]) => events.push(args))
+		// The same pass-through channel model as fake-wavekit-chan.
+		const onSend = h.onSend
+		h.onSend = (p, r) => {
+			onSend(p, r)
+			if (r.type === "mark-gap")
+				for (const { id } of p.opens)
+					p.event({
+						v: 1,
+						type: "discontinuity",
+						generation: p.generation,
+						id,
+						sampleIndex: r.atInputByte! / 2,
+						droppedSamples: r.droppedInputBytes! / 2,
+						cause: "input-gap",
+					})
+		}
+		slow()
+		feed(0, 1, 2, 3)
+		feed(4, 5, 6, 7, 8, 9)
+		expect(gaps()).toEqual([])
+		release()
+		feed(10, 11)
+		expect([...Buffer.concat(input)]).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 10, 11])
+		expect(absorber.counters().overflowBytesTotal).toBe(2)
+		expect(
+			fanout.getBranchTelemetry("channelizer-rtl")?.droppedBytesTotal,
+		).toBe(0)
+		expect(gaps()).toEqual([
+			{ v: 1, type: "mark-gap", atInputByte: 8, droppedInputBytes: 2 },
+		])
+		expect(events).toEqual([
+			["target-g1", 1, 4, 1, "input-gap"],
+			["other-g1", 1, 4, 1, "input-gap"],
+		])
+		absorber.dispose()
+	})
+
+	it("reports the last loss even when disconnect overtakes the reply", async () => {
+		const lines: string[] = []
+		const { acquire, fanout, sources, processes, m } = harness(
+			pino({ level: "info" }, { write: line => lines.push(line) }),
+		)
+		expect((await acquire()).ok).toBe(true)
+		const event = vi.fn()
+		m.on("channel-discontinuity", event)
+		fanout.distribute(Buffer.alloc(4), 2)
+		fanout.distribute(Buffer.alloc(8), 6)
+		sources.emit("disconnected", "rtl")
+		processes[0]!.event({
+			v: 1,
+			type: "discontinuity",
+			generation: 1,
+			id: "target-g1",
+			sampleIndex: 6,
+			droppedSamples: 3,
+			cause: "input-gap",
+		})
+		expect(event).not.toHaveBeenCalled()
+		expect(lines.map(line => JSON.parse(line) as unknown)).toContainEqual(
+			expect.objectContaining({
+				msg: "Channelizer torn down",
+				sourceId: "rtl",
+				generation: 1,
+				droppedInputBytes: 8,
+				lastGapAtInputByte: 12,
+			}),
+		)
+	})
+
+	it("joins consecutive overflow at the first held block and marks it before close", async () => {
+		const { absorber, sources, gaps, slow, release, feed } = await setup(5)
+		slow().write(Buffer.alloc(4))
+		feed(0, 1, 2, 3, 4, 5)
+		feed(6, 7, 8, 9)
+		release()
+		sources.emit("disconnected", "rtl")
+		expect(gaps()).toEqual([
+			{ v: 1, type: "mark-gap", atInputByte: 4, droppedInputBytes: 6 },
+		])
+		absorber.dispose()
+	})
+
+	it("keeps two seams distinct when the ring wraps during a partial release", async () => {
+		const step = ABSORBER_RELEASE_BYTES * ABSORBER_RELEASE_STEP_BLOCKS
+		const { absorber, gaps, slow, release, input } = await setup(step + 4)
+		slow().write(Buffer.alloc(4))
+		absorber.ingest(Buffer.alloc(step + 6, 1))
+		release()
+		expect(gaps()).toEqual([])
+		absorber.ingest(Buffer.alloc(step + 4, 2))
+		await settle(0)
+		const expected = Buffer.concat([
+			Buffer.alloc(step + 4, 1),
+			Buffer.alloc(step, 2),
+		])
+		expect(Buffer.concat(input).equals(expected)).toBe(true)
+		expect(gaps()).toEqual([
+			{ v: 1, type: "mark-gap", atInputByte: step + 4, droppedInputBytes: 2 },
+			{
+				v: 1,
+				type: "mark-gap",
+				atInputByte: 2 * step + 4,
+				droppedInputBytes: 4,
+			},
+		])
+		absorber.dispose()
+	})
+
+	it.each(["drain", "close"])(
+		"joins laggard and overflow loss at %s",
+		async end => {
+			const { absorber, fanout, gaps, feed } = await setup()
+			const onGap = vi.fn()
+			const laggard = fanout.addBranch({
+				id: "laggard",
+				highWaterMark: 4,
+				onGap,
+			})
+			feed(0, 1, 2, 3)
+			feed(4, 5, 6, 7, 8, 9)
+			await settle(500)
+			expect(fanout.getBranchTelemetry("laggard")?.droppedBytesTotal).toBe(4)
+			expect(gaps()).toEqual([
+				{ v: 1, type: "mark-gap", atInputByte: 8, droppedInputBytes: 2 },
+			])
+			if (end === "drain") {
+				laggard.resume()
+				await settle(0)
+				expect(onGap.mock.calls).toEqual([[4, 6]])
+			}
+			fanout.removeBranch("laggard")
+			expect(onGap.mock.calls).toEqual([[4, 6]])
+			absorber.dispose()
+		},
+	)
+
+	it("does not mark a lossless sibling when a laggard drops or a hold is flushed", async () => {
+		const { absorber, fanout, input, gaps, slow, release, feed } = await setup()
+		slow()
+		feed(0, 1, 2, 3)
+		feed(4, 5)
+		await settle(500)
+		expect(fanout.getBranchTelemetry("slow")?.droppedBytesTotal).toBe(2)
+		release()
+		slow()
+		feed(6, 7, 8, 9)
+		feed(10, 11, 12, 13, 14, 15)
+		absorber.flush("disconnect")
+		release()
+		feed(16, 17)
+		expect([...Buffer.concat(input)]).toEqual([
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17,
+		])
+		expect(gaps()).toEqual([])
+		absorber.dispose()
+	})
 })
 
 describe("channelizer acquisition ownership", () => {

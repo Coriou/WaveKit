@@ -78,12 +78,30 @@ describe("recording text", () => {
 		expect(recordingTitle(call({ talkgroup: null, callType: null }))).toBe(
 			"Voice call",
 		)
+		// a decoder writes 0 for an id it did not read: nobody is named, a known other party stays
+		const zero = { talkgroup: "0", source: "0" }
+		expect(recordingTitle(call({ ...zero, callType: "group" }))).toBe(
+			"Voice call",
+		)
+		expect(recordingTitle(call({ ...zero, callType: "private" }))).toBe(
+			"Private call",
+		)
+		expect(recordingTitle(call({ ...zero, callType: "unit" }))).toBe(
+			"Unit call",
+		)
+		expect(recordingMeta(call(zero))).not.toContain("radio")
+		expect(recordingMeta(call({ talkgroup: "0", source: "9" }))).toContain(
+			"radio 9",
+		)
+		expect(recordingTitle(call({ talkgroup: "10", source: "0" }))).toBe("TG 10")
 		// a scanner recording is a transmission, never "Recording <Hz>"; the frequency moves to the meta line
-		expect(recordingTitle(scan())).toBe("FM voice")
+		expect(recordingTitle(scan({ speech: "heard" }))).toBe("FM voice")
+		// nothing says it holds speech
+		expect(recordingTitle(scan())).toBe("FM transmission")
 		expect(
 			recordingTitle(scan({ kind: "scanner-dv", frequencyHz: 161_150_000 })),
 		).toBe("Digital voice")
-		expect(recordingTitle(scan({ frequencyHz: null }))).toBe("FM voice")
+		expect(recordingTitle(scan({ frequencyHz: null }))).toBe("FM transmission")
 	})
 
 	it("names a scanner recording by its channel's saved name, matched by raster frequency", () => {
@@ -92,10 +110,10 @@ describe("recording text", () => {
 			// the measured carrier sits 0.4 kHz off the saved channel
 			const r = scan({ frequencyHz: 156_800_400, bytes: 2_900_000 })
 			expect(recordingTitle(r)).toBe("Harbour ops")
-			expect(recordingMeta(r)).toBe("FM voice · 156.8000 · 2.9 MB")
+			expect(recordingMeta(r)).toBe("FM transmission · 156.8000 · 2.9 MB")
 			// a neighbouring channel 12.5 kHz away keeps its own name
 			expect(recordingTitle(scan({ frequencyHz: 156_812_500 }))).toBe(
-				"FM voice",
+				"FM transmission",
 			)
 		} finally {
 			savedNames.set([])

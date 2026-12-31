@@ -26,11 +26,10 @@ import {
 } from "../../src/features/activity/fold.ts"
 import type { FoldFamily } from "../../src/features/activity/fold.ts"
 import {
-	AUTO_FILL_PAGES,
+	endIsNear,
 	channelsText,
 	foldedText,
 	heldText,
-	shouldAutoFill,
 	stackAction,
 	stackBadge,
 	toggleControls,
@@ -41,6 +40,7 @@ import {
 	otherChannels,
 	withoutUnknownType,
 } from "../../src/features/activity/ActivityDetail.tsx"
+import { displayStore } from "../../src/features/display.ts"
 import { stackEntries } from "../../src/features/activity/rows.ts"
 import { MAX_ITEMS, mergeNewest } from "../../src/data/activity-feed.ts"
 
@@ -888,6 +888,35 @@ describe("activity stacks", () => {
 		expect(heldText(1, 1)).toBe("1 row from 1 new decode.")
 	})
 
+	it("formats one date for 877 past minute groups and rechecks the day on the next pass", () => {
+		const items = Array.from({ length: 877 }, (_, i) =>
+			row(i * 60_000, { entityKey: `icao:${String(i).padStart(6, "0")}` }),
+		)
+		const stacks = foldActivity(items.reverse())
+		const groups = (now: number) =>
+			stackEntries(stacks, now, new Set()).flatMap(e =>
+				e.type === "group" ? [e.label] : [],
+			)
+		const before = displayStore.getLocal()
+		const dates = vi.spyOn(Date.prototype, "toLocaleDateString")
+		try {
+			displayStore.setLocal({ timeFormat: "utc" })
+			const older = groups(T0 + 86_400_000)
+			expect(dates).toHaveBeenCalledTimes(1)
+			expect(older).toHaveLength(877)
+			expect(older[0]).toBe("17 Oct 22:36Z")
+			expect(older.at(-1)).toBe("17 Oct 08:00Z")
+			const today = groups(T0 + 876 * 60_000)
+			expect(today[0]).toBe("Just now")
+			expect(today[1]).toBe("22:35Z")
+			expect(today.at(-1)).toBe("08:00Z")
+			expect(dates).toHaveBeenCalledTimes(1)
+		} finally {
+			dates.mockRestore()
+			displayStore.setLocal(before)
+		}
+	})
+
 	it("expands with → and collapses with ← on the stack under the cursor", () => {
 		const items = [row(2000), row(1000), row(0)]
 		const [stack] = foldActivity(items)
@@ -1008,27 +1037,13 @@ describe("activity stack explanations", () => {
 })
 
 describe("activity list and detail bounds", () => {
-	const base = {
-		live: true,
-		more: true,
-		loadingMore: false,
-		full: false,
-		pages: 0,
-		contentPx: 100,
-		viewportPx: 600,
-	}
-
-	it("loads older pages by itself only while the folded list is short, at most AUTO_FILL_PAGES", () => {
-		expect(shouldAutoFill(base)).toBe(true)
-		expect(shouldAutoFill({ ...base, pages: AUTO_FILL_PAGES - 1 })).toBe(true)
-		expect(shouldAutoFill({ ...base, pages: AUTO_FILL_PAGES })).toBe(false)
-		// MORE_PX (600) past the viewport's end is enough
-		expect(shouldAutoFill({ ...base, contentPx: 1199 })).toBe(true)
-		expect(shouldAutoFill({ ...base, contentPx: 1200 })).toBe(false)
-		expect(shouldAutoFill({ ...base, full: true })).toBe(false)
-		expect(shouldAutoFill({ ...base, more: false })).toBe(false)
-		expect(shouldAutoFill({ ...base, loadingMore: true })).toBe(false)
-		expect(shouldAutoFill({ ...base, live: false })).toBe(false)
+	it("knows when the list ends within 600 px of the view, wherever it is scrolled", () => {
+		const base = { contentPx: 100, scrollTop: 0, viewportPx: 600 }
+		expect(endIsNear(base)).toBe(true)
+		expect(endIsNear({ ...base, contentPx: 1199 })).toBe(true)
+		expect(endIsNear({ ...base, contentPx: 1200 })).toBe(false)
+		expect(endIsNear({ ...base, contentPx: 5000 })).toBe(false)
+		expect(endIsNear({ ...base, contentPx: 5000, scrollTop: 4000 })).toBe(true)
 	})
 
 	it("lists at most 50 folded rows in the detail and counts the rest", () => {

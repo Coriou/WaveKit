@@ -734,6 +734,8 @@ function oracle(
 	}
 	const binding = new Map<string, Binding>()
 	const encrypted = new Set<string>()
+	const liveEnds = new Map<string, Publication>()
+	const ended = new Set<string>()
 	for (const p of [...pubs].sort((a, b) => a.seq - b.seq)) {
 		if (p.protocol !== "dmr") continue
 		if (!first.has(p.callId)) {
@@ -752,6 +754,55 @@ function oracle(
 			continue
 		}
 		const life = lives.get(p.callId)
+		// A deferred output may only repeat its own independently checked
+		// live end, with no privacy in that terminator's remaining lines.
+		const live = liveEnds.get(p.callId)
+		if (p.kind === "call_end") ended.add(p.callId)
+		if (
+			life &&
+			p.kind === "call_end" &&
+			live &&
+			live.seq === life.end &&
+			p.seq > life.end &&
+			p.source === live.source &&
+			p.talkgroup === live.talkgroup &&
+			p.slot === live.slot &&
+			p.startedAtMs === live.startedAtMs
+		) {
+			liveEnds.delete(p.callId)
+			const lane = life.lane === 0 ? "ms" : String(life.lane)
+			let until = lines[Math.floor(life.end) - 1]!.atMs + 105
+			let named = false
+			for (const l of lines) {
+				if (l.seq <= life.end) continue
+				if (
+					l.seq >= p.seq ||
+					l.atMs > until ||
+					l.foreign ||
+					(l.sync && l.lane === lane && (l.kind !== "tlc" || named))
+				)
+					break
+				if (l.lane === lane && !named) {
+					if (l.kind === "tlc") until = Math.max(until, l.atMs + 105)
+					else if (l.errored && !l.sync) until = Math.max(until, l.atMs + 700)
+					else if (
+						l.plausible &&
+						l.key === `${p.talkgroup}/${p.source}` &&
+						l.printed === undefined
+					)
+						named = true
+				}
+				if (
+					l.lane === "-" ||
+					(l.privacy &&
+						(l.lane === lane || l.printed === lane || l.lane === "x"))
+				)
+					failures.push(
+						`(c) clear end after interruption or trailer privacy at ${l.seq}`,
+					)
+			}
+			continue
+		}
 		if (!life || p.seq < life.born || p.seq > life.end) {
 			failures.push(`(b) ${p.kind} at ${p.seq} clear outside call lifetime`)
 			continue
@@ -768,6 +819,8 @@ function oracle(
 			failures.push(`(b-d) ${p.kind} at ${p.seq} clear without a settled chain`)
 		else {
 			binding.set(p.callId, chain)
+			if (p.kind === "voice-call" && p.ending && !ended.has(p.callId))
+				liveEnds.set(p.callId, p)
 		}
 	}
 	return failures
@@ -950,6 +1003,20 @@ describe("dsd-fme DMR clearance oracle", () => {
 			]
 			const named2 = run(named)
 			expect(everClear(named2)).toBe(true)
+		})
+
+		it("rejects a second clear end beyond the call lifetime", () => {
+			const { pubs, check } = replayTrace([
+				[0, MS("VLC")],
+				[1, LC()],
+				[60, MS("VC*")],
+				[420, MS("VC*")],
+				[780, MS("TLC")],
+				[840, MS("IDLE")],
+			])
+			const end = pubs.find(p => p.kind === "call_end")!
+			expect(end.encryptionKnown).toBe(true)
+			expect(check({ ...end, seq: end.seq + 1 })).not.toEqual([])
 		})
 
 		it("rejects a clear publication with no chain", () => {
@@ -1654,6 +1721,9 @@ describe("dsd-fme DMR clearance oracle", () => {
 					vi.setSystemTime(T0 + atMs)
 					internals.handleOutputLine(text)
 				}
+				expect(ends).toHaveLength(0)
+				vi.setSystemTime(T0 + 840)
+				internals.handleOutputLine(MS("IDLE"))
 				expect(ends).toHaveLength(1)
 				expect(ends[0]!.encryptionKnown).toBe(true)
 				// dsd-fme closes the recording after the call_end: the async

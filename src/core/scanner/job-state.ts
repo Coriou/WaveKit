@@ -31,8 +31,8 @@ export type JobEvent =
 	 * as does a sweep that would otherwise reacquire the tuner on its own (preempted-*, core-restart).
 	 */
 	| { type: "source-up"; plain?: boolean }
-	| { type: "preemptor-idle"; impactGrew: boolean }
-	| { type: "resume"; takeover: boolean }
+	| { type: "preemptor-idle"; impactGrew: boolean; current?: () => boolean }
+	| { type: "resume"; takeover: boolean; current?: () => boolean }
 	/** `reason`: the core cancelled it (an identify on a paused feed); absent for the operator. */
 	| { type: "cancel"; reason?: CancelReason }
 	| { type: "stop-condition" }
@@ -211,12 +211,15 @@ export function transition(
 			// never hops it again (only the operator's Resume scan does).
 			if (pausedFor("resumed-without-retune"))
 				return to("paused", ["release-lease"], "resumed-without-retune")
-			return pausedFor("operator") || pausedFor("source-down")
+			if (pausedFor("operator"))
+				return to("paused", ["release-lease"], "operator")
+			return pausedFor("source-down")
 				? to("paused", ["release-lease"], "preempted-job")
 				: INVALID
 		case "preemptor-lost":
-			// The job that took the lease lost it to an operator or relay write (S1-B final review,
-			// finding 3): a waiter keeps waiting but frees the configured decoders; preemptor-idle re-holds.
+			// The successor has its own decoder key or the transfer ended.
+			if (pausedFor("operator"))
+				return to("paused", ["release-decoders"], "operator")
 			return pausedFor("preempted-job")
 				? to("paused", ["release-decoders"], "preempted-job")
 				: INVALID

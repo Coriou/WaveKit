@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { SCANNER_PROBE_DECODER_TYPES } from "@wavekit/api-types"
-import { SCAN_JOB } from "../test/fixtures.js"
+import { SCAN_JOB, SCAN_STATUS } from "../test/fixtures.js"
 import { guardScan } from "./scanner-guards.js"
 import { proofSummary } from "./scanner-proof.js"
+
+it("keeps unavailable scanner job counts distinct from zero", () => {
+	const jobs = { active: null, total: null }
+	expect(guardScan("status", { ...SCAN_STATUS, jobs })?.jobs).toEqual(jobs)
+})
 
 describe("identify unavailable decoder proof", () => {
 	it.each(SCANNER_PROBE_DECODER_TYPES)("retains proof naming %s", decoder => {

@@ -89,13 +89,14 @@ export interface DecoderSettingsViewInput {
 	overrideIgnored?: boolean
 	revision: number
 	pendingRestart: boolean
+	channelListPatchable?: boolean | undefined
 }
 
 /** The settings view of one configured decoder (requirement 2.7). */
 export function buildDecoderSettingsView(
 	input: DecoderSettingsViewInput,
 ): DecoderSettingsView {
-	const { config } = input
+	const { config, channelListPatchable = config.useChannelizer === true } = input
 	const retyped =
 		input.overrideIgnored === true ||
 		(input.override !== undefined && input.override.type !== config.type)
@@ -113,9 +114,10 @@ export function buildDecoderSettingsView(
 				? "config"
 				: "default"
 		const present = Object.hasOwn(effective.options, d.key)
-		// A frequency key a higher-priority source shadows is not patchable for this decoder.
+		// Instance restrictions apply even when the type supports the option.
 		const patchable =
 			isPatchableOption(config.type, d.key) &&
+			(d.key !== "channelsHz" || channelListPatchable) &&
 			!isFrequencyKeyShadowed(d.key, config.frequencies, effective.options)
 		const setting: DecoderOptionSetting = {
 			key: d.key,

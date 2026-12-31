@@ -18,7 +18,6 @@ describe("the chip when the core does not accept the page's address", () => {
 			connectionNotice(
 				"closed",
 				refused("HOST_FORBIDDEN"),
-				false,
 				"http://localhost:5199/?x=1#/map",
 			),
 		).toEqual({
@@ -26,14 +25,12 @@ describe("the chip when the core does not accept the page's address", () => {
 			detail: "Open 127.0.0.1:5199 instead",
 			busy: false,
 			tone: "amber",
-			pair: false,
 			href: "http://127.0.0.1:5199/?x=1#/map",
 		})
 		expect(
 			connectionNotice(
 				"connecting",
 				refused("ORIGIN_FORBIDDEN"),
-				false,
 				"http://127.0.0.1:5199/",
 			),
 		).toMatchObject({
@@ -46,7 +43,6 @@ describe("the chip when the core does not accept the page's address", () => {
 		const notice = connectionNotice(
 			"closed",
 			refused("HOST_FORBIDDEN"),
-			false,
 			"https://radio.example/",
 		)
 		expect(notice).toMatchObject({
@@ -61,7 +57,6 @@ describe("the chip when the core does not accept the page's address", () => {
 		const notice = connectionNotice(
 			"closed",
 			refused("HOST_FORBIDDEN"),
-			false,
 			"http://127.0.0.1:5199/#/map",
 			// arrived by the chip's link on the other name
 			"http://localhost:5199/",
@@ -76,7 +71,6 @@ describe("the chip when the core does not accept the page's address", () => {
 			connectionNotice(
 				"closed",
 				refused("HOST_FORBIDDEN"),
-				false,
 				"http://127.0.0.1:5199/",
 				"https://example.org/",
 			)?.href,
@@ -88,7 +82,6 @@ describe("the chip when the core does not accept the page's address", () => {
 			connectionNotice(
 				"closed",
 				{ access: null, error: "Network error", code: null, session: null },
-				false,
 				"http://localhost:5199/",
 			),
 		).toMatchObject({

@@ -6,8 +6,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useReadOnly, useServices } from "../../app/context.ts"
 import type { ActivityFeed } from "../../data/activity-feed.ts"
 import { useStore } from "../../data/index.ts"
+import { NEAR_END_PX } from "../../ui/virtual-rows.ts"
 import { ActivityDisc } from "../activity/ActivityPlayback.tsx"
 import { foldedOf } from "../activity/fold.ts"
+import { OlderFoot } from "../activity/OlderFoot.tsx"
 import {
 	activityListKey,
 	activityQueue,
@@ -42,7 +44,8 @@ export interface CardsBoardProps {
 // search, the categories, Live / Paused and the notices; Details opens the event in the drawer.
 export function CardsBoard({ feed, label, onOpen }: CardsBoardProps) {
 	const items = useStore(feed, s => s.items)
-	const more = useStore(feed, s => s.nextPageToken !== null)
+	const status = useStore(feed, s => s.status)
+	const more = useStore(feed, s => s.nextPageToken)
 	const loadingMore = useStore(feed, s => s.loadingMore)
 	const query = useStore(feed, s => s.query)
 	const readOnly = useReadOnly()
@@ -85,28 +88,37 @@ export function CardsBoard({ feed, label, onOpen }: CardsBoardProps) {
 		if (scroller.current) scroller.current.scrollTop = 0
 	}, [query])
 
-	// the end in view: draw more cards, then fetch an older page once every card is drawn
-	const wantMore = useRef(() => {})
-	wantMore.current = () => {
-		if (shown < items.length) setShown(n => n + GALLERY_STEP)
-		else if (more && !loadingMore) void feed.loadMore()
-	}
+	// The observer follows both the viewport and the grid. Observe afresh after a page,
+	// even an empty one whose continuation changed without moving the end.
 	useEffect(() => {
 		const el = end.current
-		if (!el || typeof IntersectionObserver === "undefined") return
+		const root = scroller.current
+		if (!el || !root || typeof IntersectionObserver === "undefined") return
 		const io = new IntersectionObserver(
-			e => {
-				if (e.some(x => x.isIntersecting)) wantMore.current()
+			entries => {
+				if (!root.clientHeight || !entries.some(e => e.isIntersecting)) return
+				if (shown < items.length) setShown(shown + GALLERY_STEP)
+				else void feed.loadMore("auto")
 			},
-			{ root: scroller.current, rootMargin: "600px 0px" },
+			{ root, rootMargin: `${NEAR_END_PX}px 0px` },
 		)
 		io.observe(el)
 		return () => io.disconnect()
-	}, [])
+	}, [feed, shown, items.length, status, more, loadingMore])
 
-	// scrolled down, live cards wait above instead of pushing the board around
-	const onScroll = () =>
-		feed.setHolding((scroller.current?.scrollTop ?? 0) > 40)
+	const scrolledTo = useRef(0)
+	const onScroll = () => {
+		const el = scroller.current
+		if (!el) return
+		feed.setHolding(el.scrollTop > 40)
+		if (
+			el.scrollTop > scrolledTo.current &&
+			shown >= items.length &&
+			el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END_PX
+		)
+			void feed.loadMore()
+		scrolledTo.current = el.scrollTop
+	}
 	useEffect(() => () => feed.setHolding(false), [feed])
 
 	const cols = galleryColumns(width)
@@ -158,7 +170,7 @@ export function CardsBoard({ feed, label, onOpen }: CardsBoardProps) {
 				))}
 			</div>
 			<div ref={end} className="wkg-end" aria-hidden="true" />
-			{loadingMore && <p className="wka-foot">Loading older events…</p>}
+			<OlderFoot feed={feed} />
 		</div>
 	)
 }

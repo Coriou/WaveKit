@@ -239,7 +239,10 @@ describe("the Listen card's head states", () => {
 			status: LISTEN_CORE,
 			level: { squelchOpen: true, autoSquelch: { state: "waiting" } },
 		})
-		expect(html).toContain("<b>Waiting for voice</b>")
+		// a phone's short line leaves the end of the title out, never the button
+		expect(html).toContain(
+			'<b>Waiting<span class="wkf-title-rest"> for voice</span></b>',
+		)
 		expect(html).toContain("Play anyway")
 		// what Play anyway does is its description, out of the reading flow
 		const button = /<button[^>]*wkf-play-anyway[^>]*>/.exec(html)?.[0] ?? ""
@@ -436,6 +439,16 @@ describe("the Listen card's head states", () => {
 			expect(html).not.toContain("checking…")
 			expect(html).toContain("NFM · 161.150")
 		}
+	})
+
+	it("keeps its whole title once stopped here while the core still waits on a carrier", () => {
+		const html = head({
+			phase: "off",
+			status: LISTEN_CORE,
+			level: { squelchOpen: true, autoSquelch: { state: "waiting" } },
+		})
+		expect(html).toContain("<b>Not listening</b>")
+		expect(html).not.toContain("Play anyway")
 	})
 
 	it("an old core (no voiceOnly) waits for voice as before, with no Play anyway", () => {

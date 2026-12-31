@@ -230,18 +230,40 @@ describe.each(GATES)("a sweep over a $gate gate", ({ protocols }) => {
 })
 
 describe("a sweep's gate candidates through the real pipeline", () => {
-	it("a tone the gate cannot measure gets no wait: its hop keeps its cadence", async () => {
-		// Exactly on an FFT bin the channel reads no finite SNR, so no gate run can start.
+	it("a tone in a raster gap is read on its half slot: it qualifies like any carrier, bounded", async () => {
+		// 447.000 MHz lies between the 12.5 kHz raster channels 446.99375 and 447.00625 of the
+		// range's entry: its narrow span fits in the 3.5 kHz gap their 9 kHz slots leave and meets
+		// neither. Before half-raster slots no slot read it (idle, no finite SNR, so no wait). The
+		// half slot centred on the gap (446.9955–447.0045 MHz) now measures it, and it passes. Every
+		// narrow tone this world can open is now read by a raster, half or default slot (masked bins
+		// open no track), so the "a channel the gate cannot measure gets no wait" rule is covered at
+		// the scheduler (scheduler-qualification.test.ts).
 		const hz = CENTRE_HZ + 800_000 + 100_000
 		const w = await sweep(
 			[{ hz, kind: "carrier", fromMs: 0, toMs: 60_000 }],
 			undefined,
 		)
-		await w.advance(3_000)
+		await w.advance(11_000)
 		const tracks = w.tracks.filter(t => Math.abs(t.centreHz - hz) < 15_000)
-		expect(tracks.length).toBeGreaterThan(0)
-		expect(tracks.every(t => t.gate !== "passed")).toBe(true)
-		for (const v of hopVisits(w, SIGNAL_HOP))
+		const passed = tracks.find(t => t.gate === "passed")
+		expect(passed).toBeDefined()
+		expect(passed!.centreOfVisit).toBe(SIGNAL_HOP)
+		const visit = w.visits.find(
+			v =>
+				v.centreHz === SIGNAL_HOP &&
+				v.atMs <= passed!.atMs &&
+				v.endMs !== null &&
+				passed!.atMs <= v.endMs,
+		)
+		expect(visit).toBeDefined()
+		// The confirm watch of 8 s bounds the qualifying visit, as for an off-gap carrier.
+		expect(visit!.endMs! - visit!.atMs).toBeLessThanOrEqual(
+			8_000 + EMPTY_VISIT_MS + QUALIFY_MS + CHUNK_MS,
+		)
+		// Then its frequency rests: the hop keeps the cadence with it still on air.
+		const later = hopVisits(w, SIGNAL_HOP).filter(v => v.atMs > visit!.endMs!)
+		expect(later.length).toBeGreaterThan(0)
+		for (const v of later)
 			expect(v.endMs! - v.atMs).toBeLessThanOrEqual(EMPTY_VISIT_MS + CHUNK_MS)
 	}, 120_000)
 

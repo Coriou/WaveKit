@@ -206,6 +206,13 @@ const kept = (patch: Partial<RecordingKeptEvent> = {}): RecordingKeptEvent => ({
 })
 
 describe("kept scanner recordings", () => {
+	it("drops invalid signal timing without losing the recording", () => {
+		const signal = { startedAt: "invalid", durationMs: -1 }
+		expect(recordingChangeOf(kept({ signal }))).toEqual(
+			recordingChangeOf(kept()),
+		)
+	})
+
 	it("become a recording-change payload keyed by the file's keep key", () => {
 		expect(recordingChangeOf(kept())).toEqual({
 			change: "finalized",

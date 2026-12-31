@@ -1,23 +1,18 @@
 // The shell's fixed numbers and the tuned card's anchors (docs/web/DESIGN.md, "Layout: rails and stage"). Every
-// rectangle is computed by ./layout/compute.ts; this module holds the gutter, the drawer widths and the eight card
+// rectangle is computed by ./layout/compute.ts; this module holds the gutter, the drawer's two widths and the eight card
 // anchors (above Listen by default) with their names, keys and drag snapping. Pure, so it tests in node.
-import type { DrawerId } from "./store.ts"
 
 export const G = 16
 export const DOCK_H = 64
 export const CARD_W = 340
 /** From this width a drawer is a column on the right under the Receiver; below it a sheet between the rails. */
 export const FULL_MIN_VW = 1100
+/** Every drawer column fills the room right of the dock when that leaves it this much. */
 export const DR_MIN = 360
-export const DR_MAX = 640
+/** Else every drawer column is this wide and stands on the bottom rail. */
+export const DR_RAIL_W = 420
 /** Below this width the dock is hidden (board media rule). */
 export const DOCK_MIN_VW = 761
-export const DRAWER_W: Readonly<Record<DrawerId, number>> = {
-	activity: 420,
-	scanner: 420,
-	recordings: 420,
-	settings: 560,
-}
 
 export interface Point {
 	readonly x: number

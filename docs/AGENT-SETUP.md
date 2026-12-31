@@ -70,11 +70,13 @@ node scripts/ui-check.mjs [--route=#/scanner] [--gpu=on|off|software] [--screens
 
 It starts the real core as a child process fed by a fake receiver, in protected mode, behind the
 Vite dev server, all on loopback ports it picks. It pairs a headless Chrome through the pairing
-sheet (the device is named `ui-check` and is signed out when the run ends), loads the route and
+page (the device is named `ui-check` and is signed out when the run ends), loads the route and
 prints a JSON report, one section per line: `healthy`, a one-line `summary` (e.g. `spectrum:
 webgl2, 412 frames received, 410 drawn, waterfall moving`), the target, the access state, console
 errors, failed requests, the spectrum's health readout with whether the trace is drawn and the
-waterfall moving, the notes and chips on screen, and the screenshots. It exits 0 when healthy, 1
+waterfall moving, the notes and chips on screen, and the screenshots. A view left saying it could
+not load (`data-wk-load-failed` in the app, listed in `loadFailures`) is not healthy; an empty list,
+a feature that is off or a view that recovers within 10 s is. It exits 0 when healthy, 1
 when not, 2 when it could not run. It needs a local Chrome or Chromium
 (`PLAYWRIGHT_CHROMIUM_PATH` names one).
 

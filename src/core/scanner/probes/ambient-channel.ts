@@ -113,6 +113,7 @@ export function channelPassbandOf(
 
 /** The observation fields the association reads (structural subset of LiveObservation). */
 export interface ChannelCandidate {
+	epoch?: number
 	observationId: string
 	sourceId: string
 	startedAt: number

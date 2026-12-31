@@ -361,6 +361,32 @@ describe("decoder settings store load", () => {
 		expect((await open()).store.snapshot().decoders).toEqual({})
 	})
 
+	it("keeps the old recovery copy and refuses edits after a failed corrupt-file move", async () => {
+		await put("{broken")
+		const old = join(dir, `${FILE}.corrupt-${NOW}`)
+		await writeFile(old, "old")
+		let fail = true
+		const { store } = await open({
+			...nodeFs,
+			readdir: path => nodeFs.readdir(path),
+			rename: async (from, to) => {
+				if (fail)
+					throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
+				await nodeFs.rename(from, to)
+			},
+		})
+		fail = false
+		await expect(store.write(valid(seeded + 1))).rejects.toMatchObject({
+			code: "DECODER_SETTINGS_STORE_UNAVAILABLE",
+		})
+		expect(await readFile(old, "utf8")).toBe("old")
+		expect(await readFile(join(dir, FILE), "utf8")).toBe("{broken")
+		await store.close()
+		const reopened = await open()
+		expect(await corruptCopies()).toEqual([`${FILE}.corrupt-${NOW + 1}`])
+		await reopened.store.close()
+	})
+
 	it("quarantine keeps one copy", async () => {
 		await writeFile(join(dir, `${FILE}.corrupt-1`), "x")
 		await writeFile(join(dir, `${FILE}.corrupt-2`), "y")

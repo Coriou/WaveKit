@@ -517,7 +517,7 @@ describe("Multimon-ng Decoder Property-Based Tests", () => {
 			)
 		})
 
-		it("should default to POCSAG modes for empty mode array", () => {
+		it("should default to POCSAG and FLEX for an empty mode array", () => {
 			fc.assert(
 				fc.property(decoderIdArb, decoderId => {
 					// Creating with empty modes should not throw

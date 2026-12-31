@@ -84,6 +84,16 @@ function trial(at: number): ProofTrialInput {
 function agree(store: DiscoveryStore): void {
 	const listed = store.list({ sort: "confidence", limit: 500 }).items
 	expect(listed).toHaveLength(store.snapshot().discoveries.length)
+	const near = store.near(BASE + 10_000_000, 10_000_000, "src-1")
+	expect(store.activityNear(BASE + 10_000_000, 10_000_000, "src-1")).toEqual(
+		near.map(({ id, frequencyHz, protocol, confidence, proof }) => ({
+			id,
+			frequencyHz,
+			protocol,
+			confidence,
+			...(proof ? { proof: { kind: proof.kind, at: proof.at } } : {}),
+		})),
+	)
 	let previous = Number.POSITIVE_INFINITY
 	for (const item of listed) {
 		const shown = store.get(item.id)
@@ -95,6 +105,13 @@ function agree(store: DiscoveryStore): void {
 			protocol: item.protocol,
 			confidence: item.confidence,
 		})
+		expect(store.confirmationOf(item.id)).toEqual({
+			id: item.id,
+			confidence: item.confidence,
+			class: item.class,
+		})
+		expect(store.isLockedOut(item.id)).toBe(Boolean(item.operator?.lockout))
+		expect(store.isKept(item.id)).toBe(item.operator?.keep === true)
 		const next = rank(item.confidence)
 		expect(next).toBeLessThanOrEqual(previous)
 		previous = next

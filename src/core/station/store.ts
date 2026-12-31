@@ -245,11 +245,17 @@ async function quarantine(
 	stateDir: string,
 	now: number,
 	log: Logger,
-): Promise<void> {
+): Promise<boolean> {
 	try {
 		const entries = await readdir(stateDir)
 		const old = entries.filter(name => name.startsWith(CORRUPT_PREFIX)).sort()
-		// Keep STATION_STORE_CORRUPT_KEEP copies including the one about to be made.
+		let suffix = now
+		while (old.includes(CORRUPT_PREFIX + suffix)) suffix++
+		await rename(
+			join(stateDir, STATION_STORE_FILE),
+			join(stateDir, CORRUPT_PREFIX + suffix),
+		)
+		// Expire older copies only once the new recovery file exists.
 		const remove = old.slice(
 			0,
 			Math.max(0, old.length - (STATION_STORE_CORRUPT_KEEP - 1)),
@@ -257,12 +263,10 @@ async function quarantine(
 		for (const name of remove) {
 			await unlink(join(stateDir, name)).catch(() => undefined)
 		}
-		await rename(
-			join(stateDir, STATION_STORE_FILE),
-			join(stateDir, `${CORRUPT_PREFIX}${now}`),
-		)
+		return true
 	} catch (error: unknown) {
 		log.warn({ err: error }, "Could not move the corrupt station store aside")
+		return false
 	}
 }
 
@@ -276,10 +280,11 @@ export async function loadStationStore(
 	stateDir: string,
 	log: Logger,
 	now: () => number = Date.now,
-): Promise<StationStoreState> {
+	readOnly = false,
+): Promise<StationStoreState & { readOnly?: true }> {
 	const path = join(stateDir, STATION_STORE_FILE)
 	const entries = await listStateDir(stateDir)
-	await sweepTmp(stateDir, entries, Date.now(), log)
+	if (!readOnly) await sweepTmp(stateDir, entries, Date.now(), log)
 	let bytes: Buffer | null | "oversized"
 	try {
 		bytes = await readBounded(path)
@@ -288,7 +293,11 @@ export async function loadStationStore(
 			{ err: error },
 			"Station store unreadable; using an empty UI layer",
 		)
-		return { revision: seedStationRevision(now(), undefined), fields: {} }
+		return {
+			revision: seedStationRevision(now(), undefined),
+			fields: {},
+			readOnly: true,
+		}
 	}
 	if (bytes === null) {
 		// Missing, but a quarantined copy is left: the store was lost before (a restart
@@ -314,9 +323,10 @@ export async function loadStationStore(
 		"Station store is corrupt; ignoring it and starting empty",
 	)
 	const at = now()
-	await quarantine(stateDir, at, log)
+	const moved = !readOnly && (await quarantine(stateDir, at, log))
 	return {
 		revision: seedStationRevision(at, lostRevisionOf(bytes)),
+		...(moved ? {} : { readOnly: true as const }),
 		fields: {},
 	}
 }

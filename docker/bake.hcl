@@ -10,16 +10,18 @@
 #     silently per Req 4.3 (no auth error if the contributor isn't logged
 #     in to ghcr.io).
 #   - `cache-to` writes are gated by CACHE_FROM_ONLY. Defaults to "true"
-#     so local builds never push cache. CI on main flips it to "false" to
+#     so local builds never push cache. Release tags set it to "false" to
 #     publish `mode=max` cache for cold-build hits on every other machine.
 #
-# Variables can be overridden via `--set` on the CLI:
-#   docker buildx bake --file docker/bake.hcl default --set "REGISTRY=..."
+# Override variables in the environment. CI sets TAG to the release version.
+#   TAG=v1.2.3 docker buildx bake --file docker/bake.hcl --print default
 
 variable "REGISTRY" {
 	default = "ghcr.io/coriou/wavekit"
 }
 
+# The local default matches Compose. Each target has just one tag so CI can
+# promote the versioned manifests separately after the entire bake succeeds.
 variable "TAG" {
 	default = "latest"
 }
@@ -150,8 +152,8 @@ target "ci-core" {
 	inherits = ["final-core"]
 }
 
-# Default group: built locally by `make docker-build` and pushed by CI on
-# main. Demod tooling is opt-in via the separate demod group.
+# Default group: built locally by `make docker-build` and pushed on release
+# tags. Demod tooling is opt-in via the separate demod group.
 group "default" {
 	targets = ["final", "final-core", "final-sdrpp"]
 }

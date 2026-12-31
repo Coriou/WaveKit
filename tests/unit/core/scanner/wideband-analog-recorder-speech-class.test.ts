@@ -1,6 +1,6 @@
 /**
  * The recorder's second own-audio class, next to the tone (WidebandAnalogRecorder.classBySpeech,
- * docs/SCANNER.md "Own-audio class"): an untoned voiced shadow whose spectrum reads carrier is
+ * docs/engineering/scanner-rules.md#own-audio-class): an untoned voiced shadow whose spectrum reads carrier is
  * classed when the file so far reads strong speech (speech-content.ts strongSpeech) on a channel
  * whose analog trials heard voice (recording-verdict.ts trialsVoiceChannel), with no strong prior
  * and no digital spectral class; each file is checked again over the whole file at its finish.
@@ -433,3 +433,47 @@ describe("an untoned voice the spectrum reads as a carrier", () => {
 		])
 	}, 600_000)
 })
+
+it("a carrier still open after the digital owner closes can qualify on untoned speech", async () => {
+	const h = low(trials(262, 339))
+	await h.feed(1, false)
+	const start = h.engine.liveEdge()
+	const track = (id: string) => snapshot(id, start, h.engine.liveEdge(), LOW)
+	const join = () => h.rec.track(input("b", track("b"), CARRIER))
+	await h.feed(2, true, () => {
+		h.rec.track(input("a", track("a"), { ...CARRIER, spectralDigital: true }))
+		join()
+	})
+	h.rec.closed("a", track("a"), null, NOT_ANALOG)
+	await h.feed(6, true, join)
+	const end = track("b")
+	await h.feed(0.6, false)
+	h.rec.closed("b", end, null, NOT_ANALOG)
+	await h.feed(3.5, false)
+	await h.rec.idle()
+	expect(h.ops.map(o => o.outcome)).toEqual(["finalized"])
+}, 60_000)
+
+it.each([true, false])(
+	"the final spectral reading overrides the previous one for untoned speech (digital %s)",
+	async spectralDigital => {
+		const h = low(trials(262, 339))
+		await h.feed(1, false)
+		const start = h.engine.liveEdge()
+		const track = () => snapshot("a", start, h.engine.liveEdge(), LOW)
+		await h.feed(8, true, () =>
+			h.rec.track(input("a", track(), { ...CARRIER, spectralDigital: true })),
+		)
+		// Only the close can judge the remaining speech after this last update.
+		h.rec.track(
+			input("a", track(), { ...CARRIER, spectralDigital: !spectralDigital }),
+		)
+		h.rec.closed("a", track(), null, { ...NOT_ANALOG, spectralDigital })
+		await h.feed(3.5, false)
+		await h.rec.idle()
+		expect(h.ops.map(o => o.outcome)).toEqual(
+			spectralDigital ? [] : ["finalized"],
+		)
+	},
+	60_000,
+)

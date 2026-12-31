@@ -63,11 +63,16 @@ describe("a held recording in a sweep", () => {
 			class: "fsk4-12k5",
 			analogVoice: () => false,
 		})
+		const reportWaits: number[] = []
 		const graces: { atMs: number; ms: number }[] = []
 		const timer = rec.deps.timer
 		if (timer === undefined)
 			throw new Error("the settled harness sets the timer")
 		rec.deps.timer = (ms, run) => {
+			if (ms <= 2000) {
+				reportWaits.push(ms)
+				return timer(ms, run)
+			}
 			graces.push({ atMs: w.nowMs(), ms })
 			return timer(ms, run)
 		}
@@ -83,6 +88,12 @@ describe("a held recording in a sweep", () => {
 		} as never)
 		await w.advance(END_MS + SETTLED_MS)
 		expect(codes()).toContain("voiced")
+		expect(reportWaits).toEqual([500])
+		// The last report covers 500 ms beyond the cut. At 9 s the
+		// remaining wait still has the hop's 50 ms settle left to run.
+		expect(graces).toEqual([])
+		expect(rec.held.size).toBe(0)
+		await w.advance(50)
 		expect(graces).toHaveLength(1)
 		expect(graces[0]!.ms).toBe(LATE_VERDICT_GRACE_MS)
 		expect(rec.held.size).toBe(1)

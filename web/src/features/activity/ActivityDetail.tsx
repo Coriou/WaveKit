@@ -16,6 +16,10 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useReadOnly, useServices } from "../../app/context.ts"
 import { fetchActivityRecord, queryParams } from "../../data/activity-feed.ts"
 import { errorMessage, useStore } from "../../data/index.ts"
+import {
+	noteRecordingRecord,
+	useRecordingNames,
+} from "../../data/recording-names.ts"
 import { useSavedNames } from "../naming.ts"
 import { shellStore } from "../../shell/store.ts"
 import { Button } from "../../ui/Button.tsx"
@@ -134,6 +138,7 @@ export function ActivityDetail({
 			r => {
 				if (abort.signal.aborted) return
 				noteRecordStart(r)
+				noteRecordingRecord(r)
 				setRecord(r)
 				setState(r === null ? "gone" : "ready")
 			},
@@ -236,6 +241,7 @@ export function ActivityDetail({
 
 	const aircraft = useRowAircraft(item?.entityKey)
 	useSavedNames() // a saved name renames the channel
+	useRecordingNames() // what a recording holds names it
 	useAircraftFleet(aircraftKey(item?.entityKey))
 	const v = item ? rowView(item, aircraft) : null
 	const hz = item?.frequencyHz ?? null
@@ -332,7 +338,9 @@ export function ActivityDetail({
 					</p>
 				)}
 				{state === "error" && (
-					<p className="wkf-warn">Could not load the event: {error}</p>
+					<p className="wkf-warn" data-wk-load-failed="">
+						Could not load the event: {error}
+					</p>
 				)}
 
 				<Label>Heard</Label>

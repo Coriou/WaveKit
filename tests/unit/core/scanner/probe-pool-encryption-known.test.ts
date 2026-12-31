@@ -22,7 +22,9 @@ async function recordedCall(
 	extra: Record<string, unknown>,
 ): Promise<RecordedCalls[]> {
 	const h = poolHarness()
-	const res = h.pool.request(probeRequest({ record: true }))
+	const res = h.pool.request(
+		probeRequest({ record: true, protocols: ["nxdn96"] }),
+	)
 	if (!("started" in res)) throw new Error("not started")
 	await vi.waitFor(() => expect(h.decoders.created.has(res.started)).toBe(true))
 	const recordings: RecordedCalls[] = []
@@ -32,7 +34,7 @@ async function recordedCall(
 		timestamp: new Date(1_000_500),
 		data: {
 			callId: "c1",
-			protocol: "dmr",
+			protocol: "nxdn96",
 			startedAt: new Date(1_000_100).toISOString(),
 			endedAt: new Date(1_000_400).toISOString(),
 			talkgroup: 9,

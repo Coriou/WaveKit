@@ -172,6 +172,7 @@ async function run(
 	const decoder: DsdFmeDecoder = createDecoder(
 		held
 			? {
+					mode: "dstar",
 					enablePerCallRecording: true,
 					perCallRecordingDir: root,
 					perCallRecordingPrune: false,

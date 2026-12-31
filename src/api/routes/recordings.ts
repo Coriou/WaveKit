@@ -26,6 +26,8 @@ import {
 	RECORDINGS_ROUTE,
 } from "@wavekit/api-types"
 import type {
+	ResolvedBandPlanView,
+	SavedFrequency,
 	RecordingInventoryErrorBody,
 	RecordingInventoryErrorCode,
 	RecordingKeepErrorBody,
@@ -44,6 +46,7 @@ import type {
 	RecordingInventory,
 } from "../../core/recordings/inventory.js"
 import { safeErrorFields } from "../../decoders/safe-error-fields.js"
+import { frequencyName } from "../../core/recordings/frequency-groups.js"
 import { parseInventoryQuery } from "../../core/recordings/cursor.js"
 import {
 	validationFieldsSchema,
@@ -52,6 +55,11 @@ import {
 
 export interface RecordingRoutesOptions {
 	inventory: RecordingInventory
+	savedFrequencies?: () => readonly Pick<
+		SavedFrequency,
+		"name" | "frequencyHz"
+	>[]
+	bandPlan?: () => ResolvedBandPlanView | undefined
 	authorize: (request: FastifyRequest) => DeniedAdmission | undefined
 	access: Pick<FastifyAccessController, "leaseDownload">
 	/** WG9: Keep and delete routes are registered only when both of these are present. */
@@ -128,6 +136,9 @@ const ERRORS: Record<RecordingInventoryErrorCode, string> = {
 
 /** What each recordings list parameter accepts (static text for the 400). */
 const QUERY_EXPECTED: Readonly<Record<string, string>> = Object.freeze({
+	groupBy: '"frequency", one value, not with groupHz',
+	groupHz: 'integer Hz (0 to 1e12) or "unknown", one value, not with groupBy',
+	sort: "date, frequency or duration for recordings, latest, count or frequency for groups",
 	limit: `integer (1 to ${RECORDINGS_PAGE_LIMIT_MAX}), one value`,
 	cursor: "the nextCursor string of the previous page, one value",
 	kind: `one of ${RECORDING_INVENTORY_KINDS.map(k => JSON.stringify(k)).join(" | ")}, one value`,
@@ -165,7 +176,14 @@ function queryFields(query: unknown): ValidationField[] {
 	for (const [key, expected] of Object.entries(QUERY_EXPECTED))
 		if (
 			Object.hasOwn(raw, key) &&
-			parseInventoryQuery({ [key]: raw[key] }) === null
+			parseInventoryQuery({
+				...((key === "sort" || key === "cursor") &&
+				raw["groupBy"] === "frequency"
+					? { groupBy: "frequency" }
+					: {}),
+				...(key === "cursor" ? { sort: raw["sort"] } : {}),
+				[key]: raw[key],
+			}) === null
 		)
 			fields.push({ field: key, expected })
 	return fields.length > 0
@@ -179,6 +197,12 @@ const LIST_SCHEMA: FastifySchema = {
 	querystring: {
 		type: "object",
 		properties: {
+			groupBy: { type: "string", enum: ["frequency"] },
+			groupHz: { type: "string", pattern: "^(unknown|[0-9]{1,13})$" },
+			sort: {
+				type: "string",
+				enum: ["date", "frequency", "duration", "latest", "count"],
+			},
 			limit: {
 				type: "integer",
 				minimum: 1,
@@ -357,7 +381,19 @@ export async function recordingRoutes(
 			if (denied) return sendDenial(reply, denied)
 			try {
 				const started = performance.now()
-				const page = await inventory.list(request.query)
+				const query = request.query as Record<string, unknown>
+				const grouped =
+					query["groupBy"] !== undefined || query["groupHz"] !== undefined
+				const plan = grouped ? options.bandPlan?.() : undefined
+				const page = grouped
+					? await inventory.list(request.query, plan)
+					: await inventory.list(request.query)
+				if (page.groups?.length) {
+					const saved = options.savedFrequencies?.() ?? []
+					for (const group of page.groups)
+						if (group.frequencyHz !== null)
+							group.name = frequencyName(group.frequencyHz, saved, plan)
+				}
 				// Core time of the listing (catalogue wait + page), for smokes that separate core,
 				// network and render.
 				const dur = (performance.now() - started).toFixed(1)

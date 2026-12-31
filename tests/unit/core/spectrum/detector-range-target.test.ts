@@ -171,6 +171,41 @@ describe("per-range CFAR target", () => {
 		expect(restored.stats().map(s => s.k)).toEqual([TABLE_K + 0.5])
 	})
 
+	it("imports distinct keys in linear work and updates every target with the last finite value", () => {
+		const d = make(1)
+		arm(d, [rangeA(0.25), { ...rangeA(2), startBin: 128, endBin: 256 }])
+		const internal = d as unknown as { publicKey(key: string): string }
+		const keyOf = internal.publicKey.bind(internal)
+		let visits = 0
+		internal.publicKey = key => {
+			visits++
+			return keyOf(key)
+		}
+		const rows = Array.from({ length: 500 }, (_, i) => ({
+			key: String(i),
+			k: 5,
+		}))
+		d.importK([
+			{ key: "a", k: 7 },
+			...rows,
+			{ key: "a", k: 6 },
+			{ key: "a", k: Number.NaN },
+		])
+		expect(visits).toBeLessThan(3 * rows.length)
+		expect(d.kFor(10)).toBe(6)
+		expect(d.kFor(200)).toBe(6)
+		expect(d.stats().map(s => s.key)).toEqual([
+			"a",
+			"a",
+			...rows.map(r => r.key),
+		])
+		d.importK([{ key: "0", k: 99 }])
+		expect(d.kFor(10)).toBe(6)
+		expect(d.stats().find(s => s.key === "0")?.k).toBe(TABLE_K + 4)
+		arm(d, [rangeA(3)])
+		expect(d.kFor(10)).toBe(6)
+	})
+
 	it("restores a persisted k onto a range that sets its own target", () => {
 		const d = make(1)
 		d.importK([{ key: "same", k: 5 }])

@@ -148,7 +148,7 @@ Landed on 2026-10-18 (core only, [spec](specs/web-gaps-11/requirements.md)):
   about 10.6 s in, inside the default 15 s); a discovery's known decoded protocol is
   tried first and forgotten after 2 full-hold misses; a cancel of an ended job is a
   200 no-op.
-- **Band-scan DMR root cause** (see [SCANNER.md](SCANNER.md#why-a-dmr-band-scan-found-only-heard-signals)):
+- **Band-scan DMR root cause** (see [the DMR investigation](engineering/scanner-rules.md#why-a-dmr-band-scan-found-only-heard-signals)):
   young sweep tracks were classified as OOK bursts (no probe mode) because sweeps
   saw no band ISM prior; the dsd-fme `auto` hold was 600 ms, under a DMR late
   entry. Both fixed (band prior outside the OOK SRD allocations; 1 800 ms hold).
@@ -686,7 +686,7 @@ without renewal or online-presence claims. See the
       reviewed numeric paths that the sensitive-name pattern matched by
       accident.
 - [x] Audio streams across origins ([spec](specs/web-gaps-7/requirements.md)): in legacy mode the live and
-      digital-voice audio servers send `Access-Control-Allow-Origin: *`
+      digital-voice audio servers echo [accepted origins](API.md#cors)
       (no credentials) and answer `OPTIONS` preflights. Protected mode is
       unchanged (allowed origins only).
 - [x] Bounded numeric decoder options ([spec](specs/web-gaps-7/requirements.md)): every adapter clamps or falls back
@@ -851,23 +851,23 @@ useful combined turnover, physical analog cleanup/reuse and guarded IQ remain
 open. Missing proof retains ownership rather than admitting a successor.
 
 - [x] Scan an operator-selected frequency range or the receiver's supported tuning
-      range with explicit steps, bandwidth, dwell time and exclusions. (S1: docs/SCANNER.md)
+      range with explicit steps, bandwidth, dwell time and exclusions. (S1: [job settings](engineering/scanner-rules.md#jobs))
 - [x] Offer protocol-specific searches, such as finding DMR activity, using suitable
-      demodulators/decoders and distinguishing a candidate from a confirmed decode. (S1: docs/SCANNER.md)
+      demodulators/decoders and distinguishing a candidate from a confirmed decode. (S1: [identification](engineering/scanner-rules.md#identify-a-signal))
 - [x] Combine spectrum/activity detection with targeted decoding; report frequency,
       bandwidth, observed protocol, confidence, timestamps, signal measurements and
-      available decoded metadata. Retain evidence and avoid duplicate discoveries. (S1: docs/SCANNER.md)
+      available decoded metadata. Retain evidence and avoid duplicate discoveries. (S1: [discovery rules](engineering/scanner-rules.md#detection-quality-admission-association-and-data-bursts))
 - [ ] Schedule efficient coarse searches and focused revisits, with bounded CPU,
       memory and retuning overhead. Test weak, intermittent and overlapping signals
       using recorded fixtures and measured detection/false-positive rates. (measured rates and hardware limits: scanner plan S4, Tasks 47–50)
 - [x] Define background scanning ownership: a single tuner cannot scan other bands
       while maintaining an unrelated live stream. Expose pause/resume, priorities,
-      compatible in-window searches and additional-receiver options explicitly. (S1: docs/SCANNER.md)
+      compatible in-window searches and additional-receiver options explicitly. (S1: [tuner ownership](engineering/scanner-rules.md#takeover-and-impact))
 - [x] Expose scan jobs, progress, cancellation and discovery reports through the
-      shared API/events so CLI and future web clients have equivalent capabilities. (S1: docs/SCANNER.md)
+      shared API/events so CLI and future web clients have equivalent capabilities. (S1: [job lifecycle](engineering/scanner-rules.md#lifecycle))
 - [x] Ignore (lockout) skips sweeps ([spec](specs/web-gaps-2/requirements.md), D2): a locked discovery becomes a runtime
       exclusion on sweeps of its sources, at most 256 per job, never emptying a
-      plan; probe, recording and monitor gating unchanged. (docs/SCANNER.md)
+      plan; probe, recording and monitor gating unchanged. ([lockout rules](engineering/scanner-rules.md#ignore-skips-sweeps))
 - [x] Per-job hit statistics ([spec](specs/web-gaps-2/requirements.md)): hits per discovery, `GET /api/scanner/jobs/:id/hits`,
       `hitStats` on progress and `jobHits` on discovery events; in memory,
       best-effort past 2,000 discoveries or 4,096 credited observations.

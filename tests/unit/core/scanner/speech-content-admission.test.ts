@@ -22,6 +22,9 @@ import {
 	ADMISSION_MIN_LOUD_LEVEL_DBFS,
 	admissionBranch,
 	admissionNoise,
+	recordingContent,
+	strongQuietedSpeech,
+	strongSpeech,
 	SPEECH_FRAME_SAMPLES,
 	SPEECH_WINDOW_FRAMES,
 	SpeechContentMeter,
@@ -110,6 +113,71 @@ const buzz = (over: Partial<SpeechContent> = {}): SpeechContent => ({
 	maxTopSpreadDb: 3.3,
 	maxLoudLevelDbfs: -4.7,
 	...over,
+})
+
+it("names recordings from positive evidence and leaves ambiguous audio unclassified", () => {
+	expect(recordingContent(content(), null, false)).toBe("unknown")
+	const flat = buzz({ maxRangeDb: 3, periodicShare: 0, maxBurstFrames: 0 })
+	expect(recordingContent(flat, null, false)).toBe("data-burst")
+	expect(recordingContent(flat, null, true)).toBe("pager-burst")
+	expect(recordingContent(buzz(), null, false)).toBe("unknown")
+	expect(recordingContent(buzz(), 0.3, false)).toBe("speech")
+	expect(recordingContent(buzz(), 0.3, true)).toBe("unknown")
+	expect(recordingContent(buzz({ toneDominated: true }), 0.3, false)).toBe(
+		"unknown",
+	)
+	expect(
+		recordingContent(
+			buzz({ periodicShare: 0, maxLoudLevelDbfs: -20 }),
+			null,
+			false,
+		),
+	).toBe("unknown")
+})
+
+it("only strong speech with pitched quieted frames escapes the data-buzz branch", () => {
+	const branch = (c: SpeechContent, share: number | null) =>
+		admissionBranch(c, ADMISSION_DEFAULTS, share)
+	expect(branch(buzz(), 0.1)).toBeNull()
+	expect(branch(buzz(), 0.099)).toBe("data-buzz")
+	expect(branch(buzz(), null)).toBe("data-buzz")
+	expect(branch(buzz({ maxRangeDb: 14.9 }), 0.6)).toBe("data-buzz")
+	expect(branch(buzz({ periodicShare: 0.049 }), 0.6)).toBe("data-buzz")
+	expect(branch(content({ maxRangeDb: 20, periodicShare: 0.08 }), 0.6)).toBe(
+		"noise",
+	)
+})
+
+describe("periodic tones surrounded by static", () => {
+	// 12 pitched frames, 16 quiet pauses and 72 loud static frames.
+	function check(hz: number, second = 0, keyed = true) {
+		const pcm = noise(100, -8, 118)
+		pcm.set(noise(28, -55, 27))
+		for (let i = 0; i < 28 * N; i++) {
+			if (keyed ? Math.floor(i / N) % 10 >= 4 : i >= 12 * N) continue
+			const t = (2 * Math.PI * i) / FS
+			pcm[i] = 3_200 * (Math.sin(t * hz) + Math.sin(t * second))
+		}
+		const meter = new SpeechContentMeter({ quieting: true })
+		meter.push(pcm)
+		const c = meter.result()
+		const share = meter.quieting()!.quietedPeriodicShare
+		expect(share).toBeGreaterThan(0.1)
+		expect(strongSpeech(c)).toBe(true)
+		expect(strongQuietedSpeech(c, share)).toBe(false)
+		expect(recordingContent(c, share, meter.hasPagerBurst)).toBe("unknown")
+		expect(admissionBranch(c, ADMISSION_DEFAULTS, share)).toBe("data-buzz")
+	}
+
+	it("does not rescue keyed 750 Hz marks or a steady test tone", () => {
+		check(750)
+		check(1_000, 0, false)
+	})
+
+	it("does not rescue DTMF pairs", () => {
+		for (const low of [697, 770, 852, 941])
+			for (const high of [1_209, 1_336, 1_477, 1_633]) check(low, high)
+	})
 })
 
 describe("admission: the rule's bounds (each at and past its value)", () => {
@@ -271,6 +339,49 @@ describe("admission: the meter's data-buzz features (modelled PCM)", () => {
 		return out
 	}
 
+	it("leaves a 1,200 baud page followed 200 ms later by four seconds of speech neutral", () => {
+		const meter = new SpeechContentMeter({ quieting: true })
+		const preamble = new Int16Array(15 * N)
+		for (let i = 0; i < preamble.length; i++)
+			preamble[i] = 18_000 * Math.sin((2 * Math.PI * 600 * i) / FS)
+		meter.push(preamble)
+		meter.push(fsk(24, 1_200))
+		meter.push(new Int16Array(FS / 5))
+		meter.push(speech(125))
+		expect(meter.hasPagerBurst).toBe(true)
+		expect(
+			recordingContent(
+				meter.result(),
+				meter.quieting()!.quietedPeriodicShare,
+				meter.hasPagerBurst,
+			),
+		).toBe("unknown")
+	})
+
+	it("requires both a sustained preamble and the following data spectrum", () => {
+		const preamble = new Int16Array(15 * N)
+		for (let i = 0; i < preamble.length; i++)
+			preamble[i] = 18_000 * Math.sin((2 * Math.PI * 600 * i) / FS)
+		const body = fsk(24, 1_200)
+		const meter = new SpeechContentMeter()
+		meter.push(preamble)
+		expect(meter.hasPagerBurst).toBe(false)
+		for (let i = 0; i < body.length; i += 73)
+			meter.push(body.subarray(i, i + 73))
+		expect(meter.hasPagerBurst).toBe(true)
+		for (const tail of [noise(24, -10), preamble, new Int16Array(N)]) {
+			const other = new SpeechContentMeter()
+			other.push(preamble)
+			other.push(tail)
+			expect(other.hasPagerBurst).toBe(false)
+		}
+		const gap = new SpeechContentMeter()
+		gap.push(preamble)
+		gap.push(new Int16Array(N))
+		gap.push(body)
+		expect(gap.hasPagerBurst).toBe(false)
+	})
+
 	it("under one whole level window: 0, 0 and -Infinity (not measured)", () => {
 		for (const frames of [0, 15, 40, 93])
 			expect(measure(noise(frames, -10))).toMatchObject({
@@ -289,6 +400,7 @@ describe("admission: the meter's data-buzz features (modelled PCM)", () => {
 		expect(c.maxLoudLevelDbfs).toBeGreaterThan(-12)
 		expect(c.maxLoudLevelDbfs).toBeLessThan(-9)
 		expect(admissionBranch(c)).toBe("noise")
+		expect(recordingContent(c, null, false)).toBe("unknown")
 	})
 
 	it("speech-like syllables: their loud frames are pitched and their top is peaked, kept", () => {
@@ -299,6 +411,7 @@ describe("admission: the meter's data-buzz features (modelled PCM)", () => {
 		// Peaked too (about 10 dB here), though the pitch alone keeps it.
 		expect(c.maxTopSpreadDb).toBeGreaterThan(6)
 		expect(admissionBranch(c)).toBeNull()
+		expect(recordingContent(c, null, false)).toBe("speech")
 	})
 
 	it("3 s of 2FSK bursts, then 1.5 s of a quieted carrier: RA-2 keeps it, data-buzz discards it", () => {

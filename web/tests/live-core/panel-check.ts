@@ -110,6 +110,32 @@ export async function settlePanel(
 	return look
 }
 
+/**
+ * What the views on screen say they could not load: every visible `data-wk-load-failed` (the app marks a failed
+ * read with it, never an empty list, a feature that is off, a load still running or a planned reconnection).
+ */
+export function readLoadFailures(page: Page): Promise<string[]> {
+	return page.evaluate(() =>
+		[...document.querySelectorAll("[data-wk-load-failed]")]
+			.filter(el => el.getClientRects().length > 0)
+			.map(el => el.textContent?.replace(/\s+/g, " ").trim() ?? ""),
+	)
+}
+
+/** The failures still on screen after `ms`: a view that retries by itself has that long to recover. */
+export async function settleLoadFailures(
+	page: Page,
+	ms: number,
+): Promise<string[]> {
+	const end = Date.now() + ms
+	let failures = await readLoadFailures(page)
+	while (failures.length > 0 && Date.now() < end) {
+		await page.waitForTimeout(250)
+		failures = await readLoadFailures(page)
+	}
+	return failures
+}
+
 export interface Stats {
 	runs: number
 	p50: number | null

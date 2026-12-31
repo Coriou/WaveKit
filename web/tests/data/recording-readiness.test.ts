@@ -190,6 +190,41 @@ describe("recording readiness against a skewed or late link", () => {
 describe("the file of a recording still being saved", () => {
 	afterEach(() => vi.useRealTimers())
 
+	it("retries a fresh scanner keep opened from REST one second after a 20 s transmission", async () => {
+		vi.useFakeTimers({ now: T0 })
+		const id = "scan:d_1~analog-1.wav"
+		const item: ActivitySummary = {
+			...row(iso(T0 - 21_000), id),
+			kind: "recording-change",
+			protocol: "analog",
+			decoderId: null,
+			receivedAt: iso(T0 - 1_000),
+			recording: { id, durationMs: 20_000 },
+		}
+		const { api } = scripted(() =>
+			json(200, {
+				items: [item],
+				nextPageToken: null,
+				replayCursor: "c:1",
+				snapshot: { lowBarrier: "0", highWater: "1" },
+			}),
+		)
+		const events = new EventsClient({ createSocket: fakeSockets().factory })
+		const feed = new ActivityFeed(api, events)
+		try {
+			await feed.setQuery({})
+			expect(recordingReadiness.isSaving(id)).toBe(true)
+			expect(recordingReadiness.retryIn(id)).toBe(RECORDING_SETTLE_MS - 1_000)
+			vi.advanceTimersByTime(RECORDING_SETTLE_MS - 1_000)
+			expect(recordingReadiness.isSaving(id)).toBe(false)
+			expect(recordingReadiness.retryIn(id)).not.toBeNull()
+		} finally {
+			feed.dispose()
+			events.disconnect()
+			recordingReadiness.reset()
+		}
+	})
+
 	it("is fetched again until served: the 404 of a file being finalised never reaches the player", async () => {
 		vi.useFakeTimers({ now: T0 })
 		const r = new RecordingReadiness()

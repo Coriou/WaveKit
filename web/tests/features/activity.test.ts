@@ -5,6 +5,7 @@ import {
 	fieldText,
 	groupLabel,
 	listEntries,
+	stackEntries,
 	rowView,
 } from "../../src/features/activity/rows.ts"
 import {
@@ -201,7 +202,7 @@ describe("activity rows", () => {
 		expect(v).toMatchObject({
 			icon: "voice",
 			title: "NFM 160.625 MHz",
-			subtitle: "NFM · Analog voice · CTCSS 88.5 Hz",
+			subtitle: "FM transmission · CTCSS 88.5 Hz",
 			readings: "9 s",
 		})
 		expect(durationText(72_000)).toBe("1 min 12 s")
@@ -239,6 +240,74 @@ describe("activity rows", () => {
 			"row",
 			"row",
 		])
+	})
+
+	it("never repeats a group when decodes arrive late", () => {
+		const now = Date.parse("2026-10-17T08:05:30Z")
+		const items = [
+			at("2026-10-17T08:05:20Z"),
+			at("2026-10-17T08:02:50Z"),
+			at("2026-10-17T08:05:10Z"),
+			at("2026-10-17T08:02:40Z"),
+			at("2026-10-17T08:03:10Z"),
+			at("2026-10-17T08:02:05Z"),
+		]
+		const labels = (entries: ReturnType<typeof listEntries>) =>
+			entries.flatMap(e => (e.type === "group" ? [e.label] : []))
+		const three = [
+			"Just now",
+			groupLabel("2026-10-17T08:03:10Z", now),
+			groupLabel("2026-10-17T08:02:05Z", now),
+		]
+		const list = listEntries(items, now)
+		expect(labels(list)).toEqual(three)
+		// the rows keep the order they came in
+		expect(list.flatMap(e => (e.type === "row" ? [e.item] : []))).toEqual(items)
+		const stacks = items.map((latest, i) => ({
+			key: `s${i}`,
+			latest,
+			members: [latest],
+		})) as unknown as Parameters<typeof stackEntries>[0]
+		expect(labels(stackEntries(stacks, now, new Set()))).toEqual(three)
+	})
+
+	it("a time ahead of the clock groups its own row alone", () => {
+		const now = Date.parse("2026-10-17T20:15:00Z")
+		const items = [
+			at("2026-10-17T20:12:00Z"),
+			at("2026-10-17T20:10:00Z"),
+			at("2026-10-17T21:00:00Z"),
+		]
+		expect(
+			listEntries(items, now).flatMap(e =>
+				e.type === "group" ? [e.label] : [],
+			),
+		).toEqual([
+			groupLabel("2026-10-17T20:12:00Z", now),
+			groupLabel("2026-10-17T20:10:00Z", now),
+			"Just now",
+		])
+	})
+
+	it("a wrong clock keeps to its own row once this clock has caught up", () => {
+		const items = [
+			at("2026-10-17T20:12:00Z"),
+			at("2026-10-17T20:10:00Z"),
+			// received at 20:09, stamped a minute and more ahead
+			at("2026-10-17T20:15:10Z", { receivedAt: "2026-10-17T20:09:00Z" }),
+		]
+		for (const clock of ["2026-10-17T20:15:00Z", "2026-10-17T20:15:30Z"]) {
+			const now = Date.parse(clock)
+			expect(
+				listEntries(items, now).flatMap(e =>
+					e.type === "group" ? [e.label] : [],
+				),
+			).toEqual([
+				groupLabel("2026-10-17T20:12:00Z", now),
+				groupLabel("2026-10-17T20:10:00Z", now),
+				"Just now",
+			])
+		}
 	})
 })
 

@@ -33,6 +33,7 @@ import type {
 	DecoderStartMode,
 	DecoderSuspensionReasonCode,
 } from "@wavekit/api-types"
+import type { ActivityDecoderBinding } from "../core/activity/types.js"
 import type { DecoderRateAdapter } from "./rate-resolver.js"
 import type { DecoderBandDeclaration } from "./band-resolver.js"
 import type { BandOverrideInput } from "./band-defaults.js"
@@ -279,6 +280,10 @@ export type DecoderOutputType =
  * All decoder output is normalized to this format.
  */
 export interface DecoderOutput {
+	/** Internal RF snapshot from the call's first line. Null explicitly forbids a later lookup. */
+	callBinding?: ActivityDecoderBinding | null | undefined
+	/** Internal socket owner before placement output is published under the parent id. */
+	voiceOwner?: string
 	/** Placement context for the RF binding resolver; payload frequencies still win. */
 	provenanceBinding?: { sourceId: string; channelHz: number | null }
 	/** Timestamp when the output was produced */

@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 import {
 	SpectrumEngine,
+	type NavTraceEngine,
 	type SpectrumEngineStatus,
 	type SpectrumHealth,
 } from "./engine.ts"
@@ -57,6 +58,8 @@ export interface SpectrumCanvasProps {
 	onWebglBack?: () => void
 	/** Filled with the engine's level probe while mounted (hover readout); null otherwise. */
 	probeRef?: RefObject<SpectrumProbe | null>
+	/** Dev and test builds: filled with the engine while mounted, for the navigation trace (null otherwise). */
+	traceEngineRef?: RefObject<NavTraceEngine | null> | undefined
 	className?: string
 }
 
@@ -122,6 +125,8 @@ export function SpectrumCanvas(props: SpectrumCanvasProps) {
 		const probeRef = initial.probeRef
 		if (probeRef)
 			probeRef.current = (startHz, endHz) => engine.probe(startHz, endHz)
+		const navRef = import.meta.env.DEV ? initial.traceEngineRef : undefined
+		if (navRef) navRef.current = engine
 		const offMeta = engine.onFrameMeta(meta =>
 			propsRef.current.onFrameMeta?.(meta),
 		)
@@ -176,6 +181,7 @@ export function SpectrumCanvas(props: SpectrumCanvasProps) {
 			observer.disconnect()
 			themeObserver.disconnect()
 			if (probeRef) probeRef.current = null
+			if (navRef?.current === engine) navRef.current = null
 			offMeta()
 			offStatus()
 			engine.dispose()

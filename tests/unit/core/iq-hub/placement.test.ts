@@ -587,7 +587,9 @@ describe("SourceManager receipts at the hub's placements", () => {
 							await front.whenCommandBytes(before + 5)
 						}
 					}
-					// Everything produced reaches Node; every receipt then records.
+					// A command at byte zero waits for the first payload to open the
+					// ledger session. Also make the last command's stamp observable.
+					front.produce(2)
 					delivered += front.deliver(Number.MAX_SAFE_INTEGER)
 					await nodeAt(delivered)
 					await until(() => receipts.every(r => r.receipt !== null), 5000)
@@ -608,7 +610,10 @@ describe("SourceManager receipts at the hub's placements", () => {
 					}
 				},
 			),
-			{ numRuns: 200 },
+			{
+				numRuns: 201,
+				examples: [[[{ kind: "command", before: 0 }]]],
+			},
 		)
 	}, 120_000)
 })

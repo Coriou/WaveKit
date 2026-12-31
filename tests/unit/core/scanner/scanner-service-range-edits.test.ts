@@ -2,7 +2,10 @@ import { rm } from "node:fs/promises"
 import { describe, expect, it } from "vitest"
 import type { ScanJob } from "@wavekit/api-types"
 import type { Bandplan } from "../../../../src/core/scanner/bandplan/index.js"
-import type { LiveObservation } from "../../../../src/core/scanner/job-runner.js"
+import type {
+	JobDriver,
+	LiveObservation,
+} from "../../../../src/core/scanner/job-runner.js"
 import type {
 	ScannerProtocol,
 	ScanRange,
@@ -57,7 +60,263 @@ function pinned(job: ScanJob | undefined) {
 	return { spec: job.spec, plan: job.plan }
 }
 
+function lockoutRuntime(h: Harness) {
+	return h.service as unknown as {
+		store: {
+			lockouts(): {
+				discoveryId: string
+				centreHz: number
+				bandwidthHz: number
+			}[]
+		}
+		replanLockouts(): Promise<void>
+		drivers: Map<string, JobDriver>
+		arbiter: { holder(source: string): unknown }
+	}
+}
+
+const temporaryLockout = () => [
+	{ discoveryId: "locked", centreHz: 135_005_000, bandwidthHz: 69_990_000 },
+]
+
 describe("ScannerService range edits (SF1 req 1, 2, 6)", () => {
+	it.each(["source-up", "preemptor-idle"] as const)(
+		"keeps an invalidated sweep paused on %s",
+		async event => {
+			const h = serviceHarness({
+				patch: s => {
+					noPassive(s)
+					s.detection.dcGuardHz = 88_000
+				},
+			})
+			try {
+				await h.service.start()
+				const runtime = lockoutRuntime(h)
+				runtime.store.lockouts = temporaryLockout
+				const { id } = await h.service.createJob({
+					...sweep,
+					ranges: [{ startHz: 100_000_000, endHz: 170_000_000, rasters: [] }],
+					tuner: { sampleRateHz: 256_000 },
+					fftSize: 16384,
+				})
+				await untilRunning(h, id)
+				expect(h.service.getJob(id)?.state).toBe("running")
+				if (event === "source-up") h.sources.emit("disconnected", "rtl")
+				else h.tuner.external("rtl", "set-frequency", 433_920_000, "rest")
+				await settled(h.service)
+				expect(h.service.getJob(id)?.state).toBe("paused")
+				runtime.store.lockouts = () => []
+				await runtime.replanLockouts()
+				const paused = h.service.getJob(id)!
+				expect(paused.plan.hops).toHaveLength(0)
+				expect(paused.issues).toContainEqual(
+					expect.objectContaining({ code: "plan-empty" }),
+				)
+				const mark = h.tuner.sent.length
+				if (event === "source-up") {
+					h.sources.emit("connected", "rtl")
+					h.sources.emit("payload-started", "rtl")
+				} else {
+					await runtime.drivers
+						.get(id)!
+						.dispatch({ type: event, impactGrew: false })
+					expect.soft(runtime.arbiter.holder("rtl")).toBeFalsy()
+				}
+				await settled(h.service)
+				// Reconnect restores only the pre-scan centre, never the stale visit.
+				const reconnect = event === "source-up"
+				expect(scannerTunes(h, mark)).toEqual(reconnect ? [CENTRE] : [])
+				expect(runtime.arbiter.holder("rtl")).toBeUndefined()
+				expect(h.decoders.isSourceHeld("rtl")).toBe(false)
+				expect(h.service.getJob(id)).toMatchObject({
+					state: "paused",
+					reason: reconnect ? "resume-blocked" : paused.reason,
+					issues: paused.issues,
+				})
+			} finally {
+				await h.service.stop()
+				await rm(h.dir, { recursive: true, force: true })
+			}
+		},
+		60_000,
+	)
+
+	it("keeps an oversized saved sweep paused, editable and resumable after rollback", async () => {
+		const first = serviceHarness({ patch: noPassive })
+		try {
+			await first.service.start()
+			const { id } = await first.service.createJob({
+				...sweep,
+				ranges: [{ startHz: 100_000_000, endHz: 170_000_000, rasters: [] }],
+				tuner: { sampleRateHz: 256_000 },
+				fftSize: 16384,
+				resume: { onBoot: true },
+			})
+			await untilRunning(first, id)
+			await first.service.pauseJob(id)
+			await first.service.stop()
+			const oversized = () =>
+				serviceHarness({
+					dir: first.dir,
+					patch: s => {
+						noPassive(s)
+						s.detection.dcGuardHz = 88_000
+					},
+				})
+			const second = oversized()
+			try {
+				await second.service.start()
+				await settled(second.service)
+				expect(second.service.getJob(id)).toMatchObject({
+					state: "paused",
+					issues: [
+						{ code: "plan-empty", message: expect.stringContaining("16384") },
+					],
+				})
+				// Temporarily exclude most of the band, then restore the oversized plan.
+				const runtime = lockoutRuntime(second)
+				runtime.store.lockouts = temporaryLockout
+				await runtime.replanLockouts()
+				const fitted = second.service.getJob(id)!
+				expect(fitted.plan.hops.length).toBeGreaterThan(0)
+				expect.soft(fitted.issues).toEqual([])
+				runtime.store.lockouts = () => []
+				await runtime.replanLockouts()
+				expect.soft(second.service.getJob(id)?.plan.hops).toHaveLength(0)
+				await expect(
+					second.service.resumeJob(id, { takeover: true }),
+				).rejects.toMatchObject({
+					code: "SCANNER_PLAN_TOO_LARGE",
+				})
+				expect(scannerTunes(second)).toEqual([])
+			} finally {
+				await second.service.stop()
+			}
+			// A planner that fits the original ranges must still see a resumable job.
+			const rollback = serviceHarness({ dir: first.dir, patch: noPassive })
+			try {
+				await rollback.service.start()
+				await rollback.service.resumeJob(id, { takeover: true })
+				await untilRunning(rollback, id)
+				expect(rollback.service.getJob(id)?.state).toBe("running")
+				await rollback.service.pauseJob(id)
+			} finally {
+				await rollback.service.stop()
+			}
+			const edited = oversized()
+			try {
+				await edited.service.start()
+				const result = await edited.service.patchJob(id, {
+					exclusions: [{ startHz: 100_010_000, endHz: 170_000_000 }],
+				})
+				expect(result.job.state).toBe("paused")
+				expect(result.plan.hops.length).toBeGreaterThan(0)
+				await edited.service.resumeJob(id, { takeover: true })
+				await untilRunning(edited, id)
+				expect(edited.service.getJob(id)?.state).toBe("running")
+			} finally {
+				await edited.service.stop()
+			}
+		} finally {
+			await first.service.stop()
+			await rm(first.dir, { recursive: true, force: true })
+		}
+	}, 60_000)
+
+	it.each([
+		[2_048_000, 250_000],
+		[250_000, 2_048_000],
+	])(
+		"replans before the first resumed tune at %i → %i Hz",
+		async (before, after) => {
+			const h = serviceHarness({ patch: noPassive })
+			try {
+				await h.tuner.setSampleRate("rtl", before, { origin: "rest" })
+				await h.service.start()
+				const range = { startHz: 100_000_000, endHz: 100_200_000, rasters: [] }
+				const { id } = await h.service.createJob({
+					...sweep,
+					ranges: [range],
+					fftSize: 2048,
+				})
+				await untilRunning(h, id)
+				expect(h.service.getJob(id)!.state).toBe("running")
+				await h.tuner.setSampleRate("rtl", after, { origin: "rest" })
+				await settled(h.service)
+				expect(h.service.getJob(id)!.state).toBe("paused")
+				const mark = h.tuner.sent.length
+				await h.service.resumeJob(id, { takeover: true })
+				await settled(h.service)
+				const { plan, progress } = h.service.getJob(id)!
+				expect(plan.usableHalfSpanHz).toBe(after * 0.4)
+				expect(plan.hops).toHaveLength(after === 250_000 ? 2 : 1)
+				expect(progress.hopCount).toBe(plan.hops.length)
+				expect(scannerTunes(h, mark)[0]).toBe(plan.hops[0]!.centreHz)
+				for (let hz = range.startHz; hz <= range.endHz; hz += 100)
+					expect(
+						plan.hops.some(hop => {
+							const d = Math.abs(hz - hop.centreHz)
+							return d <= after * 0.4 && d > plan.dcGuardHz
+						}),
+					).toBe(true)
+			} finally {
+				await h.service.stop()
+				await rm(h.dir, { recursive: true, force: true })
+			}
+		},
+	)
+
+	it.each(["threshold", "threshold twice", "threshold then ranges"])(
+		"resumes on the edited visit after a rate change and %s while preempted",
+		async edit => {
+			const h = serviceHarness({ patch: noPassive })
+			try {
+				await h.tuner.setSampleRate("rtl", 2_048_000, { origin: "rest" })
+				await h.service.start()
+				const first = { startHz: 100_000_000, endHz: 100_020_000, rasters: [] }
+				const second = { startHz: 102_000_000, endHz: 102_020_000, rasters: [] }
+				const { id } = await h.service.createJob({
+					...sweep,
+					ranges: [first, { ...second, enabled: false }],
+					fftSize: 2048,
+				})
+				await untilRunning(h, id)
+				expect(h.service.getJob(id)!.progress.coverage).toBe(1)
+				await h.tuner.setSampleRate("rtl", 250_000, { origin: "rest" })
+				await settled(h.service)
+				expect(h.service.getJob(id)!.reason).toBe("preempted-operator")
+				const mark = h.tuner.sent.length
+				await h.service.patchJob(id, { thresholdDb: 9 })
+				await settled(h.service)
+				if (edit === "threshold twice")
+					await h.service.patchJob(id, { thresholdDb: 8 })
+				if (edit === "threshold then ranges")
+					await h.service.patchJob(id, {
+						ranges: [{ ...first, enabled: false }, second],
+					})
+				await settled(h.service)
+				expect(scannerTunes(h, mark)).toEqual([])
+				await h.service.resumeJob(id, { takeover: true })
+				await settled(h.service)
+				const { plan, progress } = h.service.getJob(id)!
+				expect(plan.hops).toHaveLength(1)
+				expect(plan.usableHalfSpanHz).toBe(100_000)
+				const tuned = scannerTunes(h, mark)[0]!
+				expect(tuned).toBe(plan.hops[progress.hopIndex]!.centreHz)
+				const target = edit === "threshold then ranges" ? second : first
+				expect(
+					Math.max(target.startHz - tuned, tuned - target.endHz),
+				).toBeGreaterThan(plan.dcGuardHz)
+				expect(
+					Math.max(target.endHz - tuned, tuned - target.startHz),
+				).toBeLessThanOrEqual(plan.usableHalfSpanHz)
+			} finally {
+				await h.service.stop()
+				await rm(h.dir, { recursive: true, force: true })
+			}
+		},
+	)
+
 	it("applies live range edits at the next hop, keeps them across restart and later patches", async () => {
 		const first = serviceHarness({ patch: noPassive })
 		try {

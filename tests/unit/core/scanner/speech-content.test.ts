@@ -78,8 +78,8 @@ describe("speech-content: bounds", () => {
 })
 
 describe("speech-content: the burst veto (clearlyNoise only)", () => {
-	// The burst veto (SPEECH_NOISE_MAX_BURST_FRAMES) of docs/SCANNER.md, "Analog voice
-	// recordings" (the content check); not from a spec, so no property trace.
+	// The burst veto (SPEECH_NOISE_MAX_BURST_FRAMES) of
+	// docs/engineering/scanner-rules.md#known-digital-or-paging-channels (the content check); not from a spec, so no property trace.
 	/**
 	 * 8 s of band noise at a steady level with `burst` consecutive frames 12 dB louder (four times
 	 * the amplitude) from frame 120: frame-aligned, so the meter sees exactly `burst` loud frames.

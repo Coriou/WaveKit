@@ -12,7 +12,7 @@ export function useServices(): AppServices {
 	return services
 }
 
-/** A protected core without a session for this browser: the app shows data but changes nothing. */
+/** A protected core without a session for this browser: the core serves it nothing, and the app shows the pairing page. */
 export function isReadOnly(state: AccessStoreState): boolean {
 	return state.access?.mode === "protected" && state.session === null
 }

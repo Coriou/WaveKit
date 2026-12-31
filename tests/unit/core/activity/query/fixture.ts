@@ -188,7 +188,10 @@ export async function createFixture(
 			const frequencyHz = row.frequencyHz ?? null
 			const entityKey = row.entityKey ?? null
 			const title = row.title ?? null
+			// The writer stores the recording link in both the refs and the summary.
+			const link = row.refs?.find(ref => ref.type === "recordingId")
 			const summary = {
+				...(link ? { recording: { id: link.value, durationMs: null } } : {}),
 				eventId: row.eventId,
 				commitSeq: "0",
 				kind,

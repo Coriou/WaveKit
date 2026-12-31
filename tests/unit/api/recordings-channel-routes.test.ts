@@ -9,11 +9,19 @@ import { join } from "node:path"
 import Fastify from "fastify"
 import pino from "pino"
 import { afterEach, describe, expect, it } from "vitest"
-import type { RecordingInventoryPage } from "@wavekit/api-types"
+import type {
+	RecordingInventoryPage,
+	ResolvedBandPlanView,
+} from "@wavekit/api-types"
 import {
 	recordingRoutes,
 	type RecordingRoutesOptions,
 } from "../../../src/api/routes/recordings.js"
+import {
+	projectBuiltinPacks,
+	builtinPackIdFor,
+} from "../../../src/core/bandplans/builtin-packs.js"
+import { resolveBandPlans } from "../../../src/core/bandplans/resolve.js"
 import { createRecordingInventory } from "../../../src/core/recordings/inventory.js"
 
 const logger = pino({ level: "silent" })
@@ -44,6 +52,91 @@ function wav(): Buffer {
 }
 
 describe("recordings route: verdict and channel", () => {
+	it("keys drift and midpoint neighbours to the active region's raster in both views", async () => {
+		const root = await mkdtemp(join(tmpdir(), "recording-plan-"))
+		cleanups.push(() => rm(root, { recursive: true, force: true }))
+		const centres = [
+			145611000, 145612400, 145612600, 145618749, 145618751, 446012499,
+			446012501, 446006250, 446018750, 466024900, 466025100, 466018750,
+			466021875, 466037500, 466031150, 466031350, 466034375, 466040625,
+		]
+		const packs = new Map(projectBuiltinPacks().map(p => [p.id, p]))
+		let region: "EU" | "US" = "EU"
+		const bandPlan = (): ResolvedBandPlanView => ({
+			...resolveBandPlans({
+				packs,
+				stack: [{ packId: builtinPackIdFor(region), enabled: true }],
+				operatorBands: [],
+				edits: [],
+			}),
+			store: { state: "unavailable" },
+			context: { region, effectiveCountry: null },
+		})
+		for (const i of centres.keys()) {
+			const dir = join(root, "analog", `d_${i}`)
+			await mkdir(dir, { recursive: true })
+			await writeFile(join(dir, "call.wav"), wav())
+		}
+		const inventory = createRecordingInventory({
+			dsdFmeDirs: () => [],
+			scannerRecordingsDir: () => root,
+			discoveryCentreHz: id => centres[Number(id.slice(2))] ?? null,
+			now: () => Date.now() + 60000,
+			logger,
+		})
+		cleanups.push(() => inventory.close?.())
+		const app = Fastify({ logger: false })
+		await app.register(recordingRoutes, {
+			inventory,
+			bandPlan,
+			authorize: () => undefined,
+			savedFrequencies: () => [
+				{ frequencyHz: 145611000, name: "Offset" },
+				{ frequencyHz: 145612500, name: "Centre" },
+			],
+			access: {
+				leaseDownload: () => ({ kind: "rejected", reason: "capacity" }),
+			},
+		} satisfies RecordingRoutesOptions)
+		cleanups.push(() => app.close())
+		const get = async (q: string) => {
+			const res = await app.inject({ url: `/api/recordings?${q}` })
+			expect(res.statusCode).toBe(200)
+			return res.json<RecordingInventoryPage>()
+		}
+		const summary = () => get("groupBy=frequency&sort=frequency")
+		expect((await summary()).groups).toMatchObject([
+			{ frequencyHz: 145612500, count: 4, name: "Centre" },
+			{ frequencyHz: 145625000, count: 1 },
+			{ frequencyHz: 446006250, count: 1 },
+			{ frequencyHz: 446009375, count: 1 },
+			{ frequencyHz: 446015625, count: 1 },
+			{ frequencyHz: 446018750, count: 1 },
+			{ frequencyHz: 466018750, count: 1 },
+			{ frequencyHz: 466021875, count: 1 },
+			{ frequencyHz: 466025000, count: 2 },
+			{ frequencyHz: 466031250, count: 2 },
+			{ frequencyHz: 466034375, count: 1 },
+			{ frequencyHz: 466037500, count: 1 },
+			{ frequencyHz: 466040625, count: 1 },
+		])
+		expect(
+			(await get("groupHz=466025000&sort=frequency")).items.map(
+				x => x.frequencyHz,
+			),
+		).toEqual([466024900, 466025100])
+		expect(
+			(await get("groupHz=145612500&sort=frequency")).items.map(
+				x => x.frequencyHz,
+			),
+		).toEqual(centres.slice(0, 4))
+		region = "US"
+		expect((await summary()).groups?.[0]?.frequencyHz).toBe(145605000)
+		expect((await get("groupHz=145612500")).matched).toBe(0)
+		region = "EU"
+		expect((await get("groupHz=145612500")).matched).toBe(4)
+	})
+
 	it("serves the verdict facts and the channel scopes", async () => {
 		const root = await mkdtemp(join(tmpdir(), "wk-rec-route-"))
 		cleanups.push(() => rm(root, { recursive: true, force: true }))
@@ -79,6 +172,7 @@ describe("recordings route: verdict and channel", () => {
 		const app = Fastify({ logger: false })
 		await app.register(recordingRoutes, {
 			inventory,
+			savedFrequencies: () => [{ frequencyHz: DISCOVERY.hz, name: "Local" }],
 			authorize: () => undefined,
 			access: {
 				leaseDownload: () => ({
@@ -111,6 +205,34 @@ describe("recordings route: verdict and channel", () => {
 			startedAt: "2026-11-16T10:00:00.000Z",
 			observationId: "o_ROUTE",
 		})
+		const summary = await get("groupBy=frequency&sort=count&q=446")
+		expect(summary.status).toBe(200)
+		expect(summary.body.groups).toEqual([
+			{
+				frequencyHz: DISCOVERY.hz,
+				name: "Local",
+				count: 1,
+				kept: 0,
+				analog: 1,
+				digital: 0,
+				data: 0,
+				durationMs: 100,
+				unknownDurations: 0,
+				latest: exact.body.items[0]?.modifiedAt,
+			},
+		])
+		const group = await get(`groupHz=${DISCOVERY.hz}&sort=duration&q=446`)
+		expect(group.body.items).toEqual(exact.body.items)
+		for (const invalid of [
+			"groupBy=bad",
+			"groupBy=frequency&groupHz=1",
+			"groupHz=bad",
+			"sort=count",
+			"sort=date&sort=date",
+			"groupBy=frequency&sort=duration",
+		]) {
+			expect((await get(invalid)).status).toBe(400)
+		}
 		const near = await get(`nearHz=${DISCOVERY.hz + 10_000}&toleranceHz=12500`)
 		expect(near.status).toBe(200)
 		expect(near.body.matched).toBe(1)

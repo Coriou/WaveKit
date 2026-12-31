@@ -6,7 +6,7 @@
 //!
 //! Chain (all blocks reused from the crate library, `stages.rs` / `design.rs` / `convert.rs`):
 //!
-//! 1. CU8 → float (`convert::cu8_to_f32`).
+//! 1. CU8 → float (the same `convert::CU8_TABLE` as `InputAssembler`).
 //! 2. Frequency translation by a complex NCO, e^{-j2π·Δf·n/fs} (`stages::Nco`; Lyons,
 //!    "Understanding DSP", 3rd ed., §13.1 "Frequency translation without multiplication" /
 //!    §8.9 complex down-conversion). The NCO phase is a function of the absolute sample index.
@@ -30,7 +30,6 @@
 //! Every block keeps state keyed to absolute sample indices, so any chunking of the same input
 //! yields bit-identical output (Property 12).
 
-use crate::convert::cu8_to_f32;
 use crate::design::{kaiser_len_checked, lowpass, lowpass_bounded};
 use crate::stages::{Nco, RationalFir};
 use std::sync::atomic::AtomicBool;
@@ -159,14 +158,16 @@ impl ChainDesign {
     }
 }
 
+// Two seconds of ring history can arrive in one call. Bound the full-rate
+// input appended to the filter history to 32 KiB per block.
+const BLOCK_PAIRS: usize = 4096;
+
 /// One capture's DSP state.
 #[derive(Debug, Clone)]
 pub struct CaptureDsp {
     nco: Nco,
     stage1: Option<RationalFir>,
     stage2: RationalFir,
-    i: Vec<f32>,
-    q: Vec<f32>,
     i1: Vec<f32>,
     q1: Vec<f32>,
     i2: Vec<f32>,
@@ -186,8 +187,6 @@ impl CaptureDsp {
                 design.plan.m2 as usize,
                 &design.stage2,
             ),
-            i: Vec::new(),
-            q: Vec::new(),
             i1: Vec::new(),
             q1: Vec::new(),
             i2: Vec::new(),
@@ -199,29 +198,27 @@ impl CaptureDsp {
     /// (I, Q, I, Q …) to `out`.
     pub fn push_cu8(&mut self, bytes: &[u8], out: &mut Vec<f32>) {
         debug_assert!(bytes.len().is_multiple_of(2));
-        self.i.clear();
-        self.q.clear();
-        for s in bytes.as_chunks::<2>().0 {
-            self.i.push(cu8_to_f32(s[0]));
-            self.q.push(cu8_to_f32(s[1]));
-        }
-        self.nco.mix(&mut self.i, &mut self.q);
-        let (si, sq) = match self.stage1.as_mut() {
-            Some(s1) => {
+        // Engine owns the odd byte across stdin reads. Every block here starts
+        // on I, while the mixer and both filters continue across all blocks.
+        for block in bytes.chunks(2 * BLOCK_PAIRS) {
+            let pairs = block.as_chunks::<2>().0;
+            self.i2.clear();
+            self.q2.clear();
+            if let Some(s1) = self.stage1.as_mut() {
                 self.i1.clear();
                 self.q1.clear();
-                s1.process(&self.i, &self.q, &mut self.i1, &mut self.q1);
-                (&self.i1, &self.q1)
+                s1.process_cu8(&mut self.nco, pairs, &mut self.i1, &mut self.q1);
+                self.stage2
+                    .process(&self.i1, &self.q1, &mut self.i2, &mut self.q2);
+            } else {
+                self.stage2
+                    .process_cu8(&mut self.nco, pairs, &mut self.i2, &mut self.q2);
             }
-            None => (&self.i, &self.q),
-        };
-        self.i2.clear();
-        self.q2.clear();
-        self.stage2.process(si, sq, &mut self.i2, &mut self.q2);
-        out.reserve(self.i2.len() * 2);
-        for (a, b) in self.i2.iter().zip(&self.q2) {
-            out.push(*a);
-            out.push(*b);
+            out.reserve(self.i2.len() * 2);
+            for (a, b) in self.i2.iter().zip(&self.q2) {
+                out.push(*a);
+                out.push(*b);
+            }
         }
     }
 }
@@ -403,6 +400,49 @@ pub fn replay_shape_ok_at(bandwidth_hz: f64, transition_hz: f64, rate: u64) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_capture_matches_one_full_rate_conversion_and_its_continuation() {
+        let bytes: Vec<u8> = (0..2 * (9 * BLOCK_PAIRS + 71))
+            .map(|k| (k * 73 + k / 257) as u8)
+            .collect();
+        for rate in CAPTURE_RATES {
+            let bw = capture_bandwidth(47_424.0, rate);
+            let design = ChainDesign::with_output(1_024_000, rate, bw).unwrap();
+            for offset in [-102_214.0, 0.0, 17_201.25] {
+                // Reference path keeps the separate conversion, in-place mix and FIRs.
+                let mut reference = CaptureDsp::new(&design, offset);
+                let (mut i, mut q): (Vec<_>, Vec<_>) = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[a, b]| (crate::convert::cu8_to_f32(a), crate::convert::cu8_to_f32(b)))
+                    .unzip();
+                reference.nco.mix(&mut i, &mut q);
+                if let Some(first) = &mut reference.stage1 {
+                    first.process(&i, &q, &mut reference.i1, &mut reference.q1);
+                    (i, q) = (reference.i1, reference.q1);
+                }
+                let (mut oi, mut oq) = (Vec::new(), Vec::new());
+                reference.stage2.process(&i, &q, &mut oi, &mut oq);
+                let expected = oi.into_iter().zip(oq).flat_map(|(a, b)| [a, b]);
+
+                let mut capture = CaptureDsp::new(&design, offset);
+                let mut actual = Vec::new();
+                // A wrapped pre-roll, then live input out of phase with the NCO resync.
+                let (ring, live) = bytes.split_at(2 * (7 * BLOCK_PAIRS - 1));
+                capture.push_cu8(&ring[..6], &mut actual);
+                capture.push_cu8(&ring[6..], &mut actual);
+                capture.push_cu8(&[], &mut actual);
+                capture.push_cu8(live, &mut actual);
+                assert!(capture.nco.same_state(&reference.nco));
+                assert!(actual
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .eq(expected.map(f32::to_bits)));
+            }
+        }
+    }
 
     #[test]
     fn rational_replay_rejects_malformed_and_over_budget_shapes() {

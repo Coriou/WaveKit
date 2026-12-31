@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { chmod, readFile, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, rmdir, writeFile } from "node:fs/promises"
+import type * as FsPromises from "node:fs/promises"
 import { join } from "node:path"
 import type { StationUpdate } from "@wavekit/api-types"
 import { ConfigSchema } from "../../../../src/config.js"
@@ -8,11 +9,25 @@ import { StationUpdateError } from "../../../../src/core/station/errors.js"
 import { openStationService } from "../../../../src/core/station/station-service.js"
 import { makeTmp, removeTmp, stubLogger } from "./helpers.js"
 
+const fault = vi.hoisted(() => ({ failRename: false }))
+vi.mock("node:fs/promises", async importOriginal => {
+	const fs = await importOriginal<typeof FsPromises>()
+	return {
+		...fs,
+		rename: async (...args: Parameters<typeof fs.rename>) => {
+			if (fault.failRename)
+				throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
+			return fs.rename(...args)
+		},
+	}
+})
+
 let dir: string
 beforeEach(async () => {
 	dir = await makeTmp()
 })
 afterEach(async () => {
+	fault.failRename = false
 	await chmod(dir, 0o755).catch(() => undefined)
 	await removeTmp(dir)
 })
@@ -45,6 +60,44 @@ async function rejection(
 }
 
 describe("StationService", () => {
+	it("keeps the previous copy and refuses edits after a failed station quarantine", async () => {
+		const old = join(dir, "station.json.corrupt-17")
+		const file = join(dir, "station.json")
+		await writeFile(old, "old")
+		await writeFile(file, "{broken")
+		fault.failRename = true
+		const service = await open({}, { now: () => 17 })
+		fault.failRename = false
+		expect(service.identity().writable).toBe(false)
+		await expect(service.update({ name: "new" })).rejects.toMatchObject({
+			statusCode: 503,
+			code: "STATION_STORE_UNAVAILABLE",
+		})
+		expect(await readFile(file, "utf8")).toBe("{broken")
+		expect(await readFile(old, "utf8")).toBe("old")
+		await service.close()
+		const reopened = await open({}, { now: () => 17 })
+		expect(reopened.identity().writable).toBe(true)
+		expect(await readFile(join(dir, "station.json.corrupt-18"), "utf8")).toBe(
+			"{broken",
+		)
+		await reopened.close()
+	})
+
+	it("does not overwrite a station file that becomes readable after startup", async () => {
+		const path = join(dir, "station.json")
+		await mkdir(path)
+		const service = await open()
+		await rmdir(path)
+		await writeFile(path, "restored")
+		await expect(service.update({ name: "new" })).rejects.toMatchObject({
+			statusCode: 503,
+		})
+		expect(await readFile(path, "utf8")).toBe("restored")
+		expect(service.identity().writable).toBe(false)
+		await service.close()
+	})
+
 	it("without a UI layer reports today's identity", async () => {
 		const service = await open({ name: "Yard", country: "GB" })
 		const id = service.identity()

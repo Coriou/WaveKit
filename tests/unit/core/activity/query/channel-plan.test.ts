@@ -368,6 +368,28 @@ describe("channel and frequency candidate sets answer as the scope reads", () =>
 		await store.close()
 	})
 
+	it("keeps withheld calls in the no-audio channel candidates and excludes scanner links in SQL", async () => {
+		store.reset()
+		const hidden = "dsd~20261012_100000_12345_DMR_CC_1_GROUP_TGT_9_SRC_2001.wav"
+		const scanner = "scan:d_01JTESTDISCOVERY~analog-x.wav"
+		for (const [eventId, value] of [
+			["call", hidden],
+			["scan", scanner],
+		] as const)
+			store.insert({
+				eventId,
+				frequencyHz: CHANNEL_HZ,
+				refs: [{ type: "recordingId", value }],
+			})
+		const query = { channelHz: CHANNEL_HZ, hasRecording: false }
+		const page = await service.search({ query, limit: 1 })
+		expect(page.items.map(row => row.eventId)).toEqual(["call"])
+		expect(page.nextPageToken).toBeNull()
+		expect(page.items[0]?.recording).toBeUndefined()
+		const facets = await service.facets({ query, dimensions: ["category"] })
+		expect(facets.scanned).toBe(0)
+	})
+
 	// Feature: activity channels, Property 1: index-driven channel and frequency scopes are exact
 	// Validates: Requirements C2 M1 (same matches, order, facet counts and channelMatch)
 	it("search order, channel facet counts and channelMatch equal the model", async () => {

@@ -235,6 +235,26 @@ const timeout: Outcome = {
 }
 
 describe("activity lifecycle", () => {
+	it("passes a refused recording link on from the open store", async () => {
+		const h = harness([{ kind: "ready" }], { hold: true })
+		const refused = (id: string) =>
+			h.life.recordingLinks?.()?.recordingLinkRefused?.(id)
+		expect(refused("dsd~a.wav")).toBe(false)
+		h.held.shift()!()
+		await h.life.settled()
+		h.opened[0]!.runtime.recordingLinks = () => ({
+			admitRecording: () => undefined,
+			link: () => undefined,
+			recordingEventId: () => null,
+			recordingLinkRefused: id => id === "dsd~a.wav",
+			linkedRecordings: () => [],
+			onLinks: () => () => undefined,
+		})
+		expect(refused("dsd~a.wav")).toBe(true)
+		expect(refused("dsd~b.wav")).toBe(false)
+		await h.life.close()
+	})
+
 	it("starts opening without blocking, then reports available", async () => {
 		const h = harness([{ kind: "ready" }], { hold: true })
 		expect(h.life.lifecycle()).toEqual({

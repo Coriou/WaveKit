@@ -83,6 +83,9 @@ describe("recordingRoutes", () => {
 		expect(res.statusCode).toBe(401)
 		expect(res.json()).toEqual({ code: "AUTH_REQUIRED" })
 		expect(res.headers["x-test"]).toBe("1")
+		const summary = await get("/api/recordings?groupBy=frequency&sort=bad")
+		expect(summary.statusCode).toBe(401)
+		expect(summary.json()).toEqual({ code: "AUTH_REQUIRED" })
 		expect(list).not.toHaveBeenCalled()
 	})
 
@@ -91,6 +94,7 @@ describe("recordingRoutes", () => {
 		expect(res.statusCode).toBe(200)
 		expect(res.headers["cache-control"]).toBe("no-store")
 		expect(list).toHaveBeenCalledWith({ limit: "5", kind: ["a", "b"] })
+		expect(authorize).toHaveBeenCalledOnce()
 	})
 
 	it("maps RecordingInventoryError to 400 with fixed text", async () => {

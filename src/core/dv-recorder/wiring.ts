@@ -12,7 +12,8 @@
  * No timer: every bound below is checked on the next event.
  */
 
-import { join, resolve } from "node:path"
+import { dvCallRecordingDir } from "./directories.js"
+export { dvCallRecordingDir } from "./directories.js"
 import type { DvRecordCallsConfigSchema } from "../../config.js"
 import type { DecoderOutput } from "../../decoders/types.js"
 import { createComponentLogger } from "../../utils/logger.js"
@@ -26,6 +27,8 @@ import type {
 	DvTapCallEnd,
 	DvTapCallRef,
 } from "../dv-tap/types.js"
+import { pruneCallRecordings } from "../../decoders/builtin/call-recordings.js"
+import { boundCall } from "./binding.js"
 import type { DvCallNameInfo } from "./names.js"
 import { createDvCallRecorder } from "./recorder.js"
 import type {
@@ -39,14 +42,6 @@ type RecordCallsConfig = ReturnType<(typeof DvRecordCallsConfigSchema)["parse"]>
 /** The catalogue label of the recorder's directory (its items carry their own decoder). */
 export const DV_CALL_SOURCE_LABEL = "dv-calls"
 
-/** `digitalVoice.recordCalls.dir`, or `<stateDir>/recordings/dv-calls`, absolute. */
-export function dvCallRecordingDir(
-	config: Pick<RecordCallsConfig, "dir">,
-	stateDir: string,
-): string {
-	return resolve(config.dir ?? join(stateDir, "recordings", "dv-calls"))
-}
-
 /** The recorder's directory as one more dsd source of the catalogue (kind `dv-call`). */
 export function dvCallRecordingSource(dir: string): RecordingDsdSourceConfig {
 	return { decoderId: DV_CALL_SOURCE_LABEL, dir, kind: "dv-call" }
@@ -59,7 +54,7 @@ export function dvCallRecordingSource(dir: string): RecordingDsdSourceConfig {
 export function dvCallTapSourceOf(service: object): DvCallTapSource | null {
 	const add = (service as { addCallTap?: unknown }).addCallTap
 	if (typeof add !== "function") return null
-	return { addCallTap: tap => add.call(service, tap) as () => void }
+	return service as DvCallTapSource
 }
 
 /** What the decoder ids are read from (DecoderManager, structurally). */
@@ -216,7 +211,7 @@ export interface DvCallRecorderWiringOptions {
 	inventory: { touchCallRecordings?(decoderId?: string): Promise<void> }
 	/** Links a file to its call's row (an Activity call recording linker). */
 	ingress: Pick<CallRecordingLinker, "linkRecording"> &
-		Partial<Pick<CallRecordingLinker, "noteOutput">>
+		Partial<Pick<CallRecordingLinker, "noteOutput" | "reserveEnd">>
 	/** The decoder ids a file can belong to (dvCallDecoderIds). */
 	decoderIds: () => readonly string[]
 	/** Decoder outputs: the name book and the linker's end-seen record read them. */
@@ -271,10 +266,13 @@ export function createDvCallRecorderWiring(
 		}
 	}
 
-	function link(r: DvRecordingFinalized): void {
+	function link(
+		r: DvRecordingFinalized,
+		reserved?: (key: string, durationMs: number) => void,
+	): void {
 		book.forget(r)
-		// The catalogue names a file's decoder only among these ids; any other file stays unlinked.
-		if (!known(r.decoderId)) {
+		// A completed call already passed this gate while its decoder was present.
+		if (!reserved && !known(r.decoderId)) {
 			unknownDecoder++
 			return
 		}
@@ -287,7 +285,14 @@ export function createDvCallRecorderWiring(
 				// A failed refresh is retried by the catalogue's own sweep; the link still goes.
 			}
 			try {
-				options.ingress.linkRecording(r.decoderId, r.callId, key, r.durationMs)
+				if (reserved) reserved(key, r.durationMs)
+				else
+					options.ingress.linkRecording(
+						r.decoderId,
+						r.callId,
+						key,
+						r.durationMs,
+					)
 			} catch {
 				// The linker never throws; a foreign one must not reach the recorder.
 			}
@@ -328,6 +333,7 @@ export function createDvCallRecorderWiring(
 			: {
 					addCallTap(tap: DvCallTap) {
 						return source.addCallTap({
+							acceptsBlocks: tap.acceptsBlocks === true,
 							start: e => tap.start(e),
 							state: e => tap.state(e),
 							pcm: e => tap.pcm(e),
@@ -354,10 +360,27 @@ export function createDvCallRecorderWiring(
 						retentionDays: s.retentionDays,
 					},
 					source: observed,
+					count: result => source?.countRecording?.(result),
 					logger: options.logger,
 					callInfo: ref => book.lookup(ref),
 					onFinalized: finalized,
+					reserveLink: ref => {
+						const reserved = options.ingress.reserveEnd?.(
+							ref.decoderId,
+							ref.callId,
+						)
+						return reserved ? r => link(r, reserved) : undefined
+					},
 					protectionInstalled: options.protectionInstalled,
+					// Limit the app recorder’s retention to its own namespace.
+					prune: (directory, retention, now) =>
+						pruneCallRecordings(
+							[directory],
+							retention,
+							now,
+							undefined,
+							name => boundCall(name) !== null,
+						),
 					...(options.recorder ?? {}),
 				})
 
@@ -365,6 +388,7 @@ export function createDvCallRecorderWiring(
 		try {
 			book.noteOutput(decoderId, output)
 			options.ingress.noteOutput?.(decoderId, output)
+			source?.noteCallOutput?.(decoderId, output)
 		} catch {
 			// Never into the decoder path.
 		}

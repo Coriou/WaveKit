@@ -283,7 +283,8 @@ function pausedLine(
 			break
 		case "preempted-job": {
 			const name = job.preemptedBy?.name?.trim()
-			parts.push(name ? `Paused by ${name}` : "Paused by another scan")
+			if (!job.preemptedBy) parts.push("Paused")
+			else parts.push(name ? `Paused by ${name}` : "Paused by another scan")
 			break
 		}
 		case "source-down":

@@ -68,7 +68,7 @@ export interface StationServiceOptions {
 	region: StationIdentity["region"]
 	stateDir: string
 	logger: Logger
-	/** Whether PATCH is mounted (reported as `identity().writable`). */
+	/** Whether PATCH is mounted. A read-only store also clears `identity().writable`. */
 	writable: boolean
 	/**
 	 * Applies a changed effective location (Main wires the coverage manager's `setStation`).

@@ -31,6 +31,7 @@ import { Readable } from "node:stream"
 import type { ReadableStream as WebReadableStream } from "node:stream/web"
 import { pipeline } from "node:stream/promises"
 import type { Logger } from "@wavekit/shared"
+import { WaveKitError } from "../utils/errors.js"
 import { createComponentLogger } from "../utils/logger.js"
 import type { AircraftTracker } from "../core/aircraft-tracker.js"
 import type {
@@ -118,6 +119,22 @@ const QUEUE_FULL_RETRY_MS = 60_000
 export const LOCAL_DB_FIRST_CHECK_MS = 20_000
 /** Expired cache rows are dropped this often (hourly: the shortest TTL is 12 h). */
 export const CACHE_PRUNE_INTERVAL_MS = 60 * 60_000
+
+const MAX_DB_DOWNLOAD_BYTES = 32 * 1024 * 1024
+
+/** Enforce the limit on the bytes sent to disk, even without a reliable Content-Length. */
+async function* limitDownload(chunks: AsyncIterable<Uint8Array>) {
+	let bytes = 0
+	for await (const chunk of chunks) {
+		bytes += chunk.byteLength
+		if (bytes > MAX_DB_DOWNLOAD_BYTES)
+			throw new WaveKitError(
+				"Aircraft database download exceeds 32 MiB",
+				"AIRCRAFT_DB_DOWNLOAD",
+			)
+		yield chunk
+	}
+}
 
 const DEFAULT_DB_URL =
 	"https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
@@ -1037,6 +1054,7 @@ export class AircraftEnrichmentService extends EventEmitter<AircraftEnrichmentEv
 					)
 				await pipeline(
 					Readable.fromWeb(response.body as WebReadableStream),
+					limitDownload,
 					createWriteStream(tmp),
 				)
 				await rename(tmp, file)

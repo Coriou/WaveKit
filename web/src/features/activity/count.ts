@@ -1,6 +1,6 @@
 // The Activity list header's count: events the core counts for the search, in the same unit as the category
-// chips (the facets read), never the folded rows on screen. A column (its own search, no facets read) and a
-// core without facets fall back to the loaded events, "+" while older ones are not loaded.
+// chips (the facets read), never the folded rows on screen. A column (its own search, no facets read),
+// With audio and a core without facets fall back to the loaded events, "+" while older ones are not loaded.
 
 export interface HeaderCountInput {
 	/** Per chip, the core's count for the search without its chip; null until read. */
@@ -11,8 +11,9 @@ export interface HeaderCountInput {
 	chip: string | null
 	/** The core stopped counting at its scan cap: the counts are lower bounds ("50,000+"). */
 	truncated?: boolean
-	/** The list shows a column's search (no facets read for it). */
-	column: boolean
+	/** Count the loaded events: a column's search (no facets read for it), or With audio (the facets also count
+	 * events the list leaves out). */
+	loaded: boolean
 	/** Events loaded in the list. */
 	events: number
 	/** Older events are not loaded yet. */
@@ -34,7 +35,7 @@ const plural = (n: number, word: string) =>
 
 export function headerCount(i: HeaderCountInput): HeaderCount {
 	const core =
-		i.column || i.total === null
+		i.loaded || i.total === null
 			? null
 			: i.chip === null
 				? i.total

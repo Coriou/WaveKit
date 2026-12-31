@@ -65,6 +65,7 @@ export function Dock({
 						type="button"
 						className="wk-icon-btn wk-tipw"
 						data-size="touch"
+						data-labelled={label || undefined}
 						aria-label={n.label}
 						aria-pressed={on}
 						onClick={() => onView(n.id)}

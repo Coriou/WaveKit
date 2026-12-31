@@ -191,10 +191,13 @@ describe("TunerController", () => {
 	})
 
 	it("syncs control mode with relay activity", () => {
+		expect(controller.getControlMode("rtl-1")).toBeUndefined()
 		controller.initializeSource("rtl-1", makeCaps())
 		controller.syncExternalControl("rtl-1", true)
+		expect(controller.getControlMode("rtl-1")).toBe("external")
 		expect(controller.getState("rtl-1")?.controlMode).toBe("external")
 		controller.syncExternalControl("rtl-1", false)
+		expect(controller.getControlMode("rtl-1")).toBe("internal")
 		expect(controller.getState("rtl-1")?.controlMode).toBe("internal")
 	})
 

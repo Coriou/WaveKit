@@ -14,6 +14,8 @@ export interface PaneSlotProps {
 	ref?: Ref<HTMLDivElement>
 	/** Held out of sight while the tuned card glides through its rectangle (layout motion rule). */
 	held?: boolean
+	/** Where the pane ends short of the drawer's own end ("top", "bottom"): the inner corner there is rounded. */
+	fillet?: string | undefined
 }
 
 export function PaneSlot({
@@ -22,6 +24,7 @@ export function PaneSlot({
 	children,
 	ref,
 	held = false,
+	fillet,
 }: PaneSlotProps) {
 	return (
 		<div
@@ -37,6 +40,14 @@ export function PaneSlot({
 		>
 			<div className="wk-pane wk-shell-pane-bg" aria-hidden="true" />
 			<div className="wk-shell-pane-body">{children}</div>
+			{fillet?.split(" ").map(at => (
+				<span
+					key={at}
+					className="wk-shell-pane-fillet"
+					data-at={at}
+					aria-hidden="true"
+				/>
+			))}
 		</div>
 	)
 }

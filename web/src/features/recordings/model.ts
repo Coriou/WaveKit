@@ -9,6 +9,7 @@ import type {
 	StorageReport,
 } from "@wavekit/api-types"
 
+import { recordingName } from "../../data/recording-names.ts"
 import type { RecordingsQuery } from "../../data/recordings-store.ts"
 import { parseFrequency } from "../activity/search.ts"
 import {
@@ -23,24 +24,41 @@ import { channelMHz, savedNameAt, transmissionTitle } from "../naming.ts"
 export type RecordingIcon = "voice" | "scan"
 
 /**
+ * Who a call recording names. An id of zero only means the decoder read none (dv-recorder/names.ts, as dsd-fme
+ * writes them), so it is absent here. `target` is the called id; it is a talkgroup (`group`) for a group call only:
+ * a private or unit call's is a radio.
+ */
+export function callParties(
+	r: Pick<RecordingInventoryItem, "callType" | "talkgroup" | "source">,
+): { target: string | null; group: string | null; radio: string | null } {
+	const known = (id: string | null) =>
+		id === null || /^0*$/.test(id) ? null : id
+	const target = known(r.talkgroup)
+	const direct = r.callType === "private" || r.callType === "unit"
+	return { target, group: direct ? null : target, radio: known(r.source) }
+}
+
+/**
  * "TG 2081", "Private call to 2081012"; a scanner recording is a transmission (naming.ts): its channel's saved
- * name, else what it was ("FM voice", "Digital voice"), never "Recording <Hz>". The frequency is in the meta line.
+ * name, else what it holds ("FM voice", "Digital signal", "Digital voice"), never "Recording <Hz>". The frequency is in the meta line.
  */
 export function recordingTitle(r: RecordingInventoryItem): string {
 	if (isCallKind(r.kind)) {
+		const { target, group, radio } = callParties(r)
 		if (r.callType === "private")
-			return r.talkgroup ? `Private call to ${r.talkgroup}` : "Private call"
-		if (r.callType === "unit")
-			return r.source ? `Unit ${r.source}` : "Unit call"
-		if (r.talkgroup) return `TG ${r.talkgroup}`
+			return target ? `Private call to ${target}` : "Private call"
+		if (r.callType === "unit") return radio ? `Unit ${radio}` : "Unit call"
+		if (group) return `TG ${group}`
 		return "Voice call"
 	}
 	return savedNameAt(r.frequencyHz) ?? transmissionTitle({ what: whatOf(r) })
 }
 
-/** What a scanner recording holds, in content words. */
+/** What a scanner recording holds: the name Activity gives it (recording-names.ts). */
 function whatOf(r: RecordingInventoryItem): string {
-	return r.kind === "scanner-dv" ? "Digital voice" : "FM voice"
+	return r.kind === "scanner-dv"
+		? "Digital voice"
+		: recordingName(r.key ?? r.id, { content: r.content, speech: r.speech })
 }
 
 export const KIND_LABEL: Record<RecordingInventoryKind, string> = {
@@ -67,7 +85,7 @@ export function recordingIconOf(
 }
 
 /**
- * The line under the title: what it is (a call; "FM voice" when a saved name is the title), the channel
+ * The line under the title: what it is (a call; what it holds when a saved name is the title), the channel
  * frequency, who spoke, which decoder, size, and where it sits in its transmission.
  */
 export function recordingMeta(r: RecordingInventoryItem): string {
@@ -75,7 +93,8 @@ export function recordingMeta(r: RecordingInventoryItem): string {
 	if (isCallKind(r.kind)) parts.push(KIND_LABEL[r.kind])
 	else if (savedNameAt(r.frequencyHz) !== null) parts.push(whatOf(r))
 	if (r.frequencyHz !== null) parts.push(channelMHz(r.frequencyHz))
-	if (r.source && r.callType !== "unit") parts.push(`radio ${r.source}`)
+	const { radio } = callParties(r)
+	if (radio && r.callType !== "unit") parts.push(`radio ${radio}`)
 	if (r.decoderId) parts.push(r.decoderId)
 	parts.push(formatBytes(r.bytes))
 	const cut = recordingCutLabel(r)
@@ -188,13 +207,14 @@ export function storageLine(
 }
 
 /**
- * When it was recorded: the start of its audio (a scanner file's first sample, never the time it was kept),
+ * When its signal began, else the start of its audio (a scanner file's first sample),
  * else the start time in the file name (the core's local time, read as this browser's local time), else the
  * file's last write.
  */
 export function recordedAt(r: RecordingInventoryItem): Date {
-	if (r.startedAt) {
-		const d = new Date(r.startedAt)
+	for (const start of [r.signal?.startedAt, r.startedAt]) {
+		if (!start) continue
+		const d = new Date(start)
 		if (!Number.isNaN(d.getTime())) return d
 	}
 	if (r.startedAtLocal) {

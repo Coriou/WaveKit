@@ -49,7 +49,7 @@ export function resolveAbsorberSeconds(
 	)
 }
 export interface AbsorberFanoutPort {
-	distribute(chunk: Buffer): void
+	distribute(chunk: Buffer, droppedAfter?: number): void
 	congestedBranchIds(out: Set<string>): void
 	activeBranchIds(out: Set<string>): void
 	on(

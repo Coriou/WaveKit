@@ -1,4 +1,6 @@
 import fc from "fast-check"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { RecordingInventoryItem } from "@wavekit/api-types"
 
@@ -16,6 +18,7 @@ import {
 	recordingsUnavailable,
 } from "../../src/data/recordings-store.ts"
 import type { RecordingsState } from "../../src/data/recordings-store.ts"
+import { ListFoot } from "../../src/features/recordings/RecordingsDrawer.tsx"
 import { panelView } from "../../src/ui/panel-state.ts"
 import { json, scripted } from "./fake-fetch.ts"
 
@@ -44,6 +47,9 @@ const rec = (n: number) =>
 	item(`dsd:0~20261017_100000_${String(n).padStart(5, "0")}_DMR.wav`, {
 		modifiedAt: at(n),
 	})
+
+const foot = (recordings: RecordingsStore) =>
+	renderToStaticMarkup(createElement(ListFoot, { recordings }))
 
 const page = (
 	items: RecordingInventoryItem[],
@@ -125,6 +131,31 @@ afterEach(() => {
 })
 
 describe("RecordingsStore: pages and filters", () => {
+	it("reads the measurements without an Activity request and ignores a malformed signal", async () => {
+		const signal = { startedAt: at(1), durationMs: 500 }
+		const valid = item("scan:a", {
+			kind: "scanner-analog",
+			content: "pager-burst",
+			signal,
+		})
+		const { api, calls } = scripted(() =>
+			json(
+				200,
+				page([
+					valid,
+					{ ...valid, id: "scan:b", signal: { ...signal, durationMs: -1 } },
+				]),
+			),
+		)
+		const store = new RecordingsStore(api)
+		await store.show({})
+		expect(calls.map(c => c.url)).toEqual(["/api/recordings?limit=200"])
+		expect(store.get().items.find(i => i.id === valid.id)).toMatchObject(valid)
+		expect(
+			store.get().items.find(i => i.id === "scan:b")?.signal,
+		).toBeUndefined()
+	})
+
 	it("reads the head with the largest page, and the next page on demand", async () => {
 		const { api, calls } = scripted(call =>
 			call.url.includes("cursor=c1")
@@ -142,6 +173,110 @@ describe("RecordingsStore: pages and filters", () => {
 		])
 		expect(store.get().items.map(i => i.id)).toEqual([A, B])
 		expect(store.get().nextCursor).toBeNull()
+	})
+
+	it.each([false, true])(
+		"clears only the paging error on retry with another cursor (head failed: %s)",
+		async failHead => {
+			let retry = false
+			const more = Promise.withResolvers<Response>()
+			const { api } = scripted(call => {
+				if (call.url.includes("cursor="))
+					return retry ? more.promise : json(500, { message: "page failed" })
+				if (retry && failHead) return json(500, { message: "head failed" })
+				return json(200, page([item(A)], "c1"))
+			})
+			const store = new RecordingsStore(api)
+			await store.show({})
+			await store.loadMore()
+			expect(store.get()).toMatchObject({
+				pageError: "page failed",
+				error: null,
+			})
+			retry = true
+			const loading = store.loadMore()
+			if (failHead) await store.refresh()
+			more.resolve(json(200, page([item(B)], "c2")))
+			await loading
+			expect(store.get()).toMatchObject({
+				nextCursor: "c2",
+				pageError: null,
+				error: failHead ? "head failed" : null,
+				status: failHead ? "error" : "ready",
+			})
+			store.dispose()
+		},
+	)
+
+	it("drops a paging failure once new recordings fill the window", async () => {
+		let head = [rec(2), rec(1)]
+		const { api } = scripted(call =>
+			call.url.includes("cursor=")
+				? json(500, { message: "page failed" })
+				: json(200, page(head, "c1")),
+		)
+		const store = new RecordingsStore(api, null, { pageSize: 2, maxItems: 3 })
+		await store.show({})
+		await store.loadMore()
+		expect(foot(store)).toContain("Try again")
+		head = [rec(3), rec(2)]
+		await store.refresh()
+		expect(store.get()).toMatchObject({
+			nextCursor: "c1",
+			capped: true,
+			pageError: null,
+		})
+		expect(foot(store)).toBe("")
+		store.dispose()
+	})
+
+	it("ignores a paging failure that lands after the window filled", async () => {
+		const older = Promise.withResolvers<Response>()
+		let head = [rec(2), rec(1)]
+		const { api } = scripted(call =>
+			call.url.includes("cursor=")
+				? older.promise
+				: json(200, page(head, "c1")),
+		)
+		const store = new RecordingsStore(api, null, { pageSize: 2, maxItems: 3 })
+		await store.show({})
+		const more = store.loadMore()
+		head = [rec(3), rec(2)]
+		await store.refresh()
+		older.resolve(json(500, { message: "page failed" }))
+		await more
+		expect(store.get()).toMatchObject({
+			capped: true,
+			loadingMore: false,
+			pageError: null,
+		})
+		expect(foot(store)).toBe("")
+		store.dispose()
+	})
+
+	it("keeps the failure marked while the same page or the head is read again", async () => {
+		const older = Promise.withResolvers<Response>()
+		let retry = false
+		const { api } = scripted(call => {
+			if (call.url.includes("cursor="))
+				return retry ? older.promise : json(500, { message: "page failed" })
+			return json(200, page([item(A)], "c1"))
+		})
+		const store = new RecordingsStore(api)
+		await store.show({})
+		await store.loadMore()
+		expect(foot(store)).toContain("data-wk-load-failed")
+		const head = store.refresh()
+		expect(foot(store)).toContain("data-wk-load-failed")
+		await head
+		retry = true
+		const more = store.loadMore()
+		expect(foot(store)).toContain("Loading older recordings")
+		expect(foot(store)).toContain("data-wk-load-failed")
+		older.resolve(json(200, page([item(B)], null)))
+		await more
+		expect(foot(store)).toBe("")
+		store.dispose()
 	})
 
 	it("sends the search to the core and takes its counts", async () => {
@@ -255,6 +390,35 @@ describe("RecordingsStore: refresh and live notices", () => {
 		await store.refresh()
 		expect(store.get().items.map(i => i.modifiedAt)).toEqual([30, 29].map(at))
 		expect(store.get().nextCursor).toBe("c-head")
+	})
+
+	it("drops an older page that finishes after a held head opened a gap", async () => {
+		const older = Promise.withResolvers<Response>()
+		let refreshed = false
+		const { api } = scripted(call => {
+			if (call.url.includes("cursor=old")) return older.promise
+			if (call.url.includes("cursor=new"))
+				return json(200, page([rec(12), rec(11)], "middle"))
+			return refreshed
+				? json(200, page([rec(14), rec(13)], "new"))
+				: json(200, page([rec(10), rec(9)], "old"))
+		})
+		const store = new RecordingsStore(api, null, { pageSize: 2 })
+		await store.show({})
+		store.setHolding(true)
+		const pending = store.loadMore()
+		refreshed = true
+		await store.refresh()
+		store.release()
+		older.resolve(json(200, page([rec(8), rec(7)], null)))
+		await pending
+		expect(store.get()).toMatchObject({ loadingMore: false, nextCursor: "new" })
+		expect(store.get().items.map(i => i.modifiedAt)).toEqual([14, 13].map(at))
+		await store.loadMore()
+		expect(store.get().items.map(i => i.modifiedAt)).toEqual(
+			[14, 13, 12, 11].map(at),
+		)
+		store.dispose()
 	})
 
 	it("a cut at the window drops the cursor", async () => {
@@ -616,6 +780,18 @@ describe("paged feed merge", () => {
 	const id = (n: number) => String(n)
 	// newest first: larger first
 	const cmp = (a: number, b: number) => b - a
+	it("does not index held pages until a revision brings a newer candidate", () => {
+		const held = Array.from({ length: 988 }, (_, i) => 988 - i)
+		const readId = vi.fn(id)
+		expect(countNew(held, held.slice(0, 200), readId, cmp)).toBe(0)
+		expect(countNew(held, [987], readId, cmp)).toBe(0)
+		expect(countNew(held, [], readId, cmp)).toBe(0)
+		expect(readId).not.toHaveBeenCalled()
+		// An existing recording with a later modification time is still the same id.
+		const moved = (n: number) => id(n === 989 ? 1 : n)
+		expect(countNew(held, [990, 989, 988], moved, cmp)).toBe(1)
+	})
+
 	it("keeps the head, then the held rows older than it, only when the head reaches them", () => {
 		expect(mergeHead([9, 8, 7, 6], [11, 10, 8], false, id, cmp)).toEqual([
 			11, 10, 8, 7, 6,
@@ -650,8 +826,7 @@ describe("paged feed merge", () => {
 				const joins =
 					!complete && last !== undefined && top !== undefined && last <= top
 				if (joins) {
-					for (const h of held)
-						if (h < (last ?? 0)) expect(out).toContain(h)
+					for (const h of held) if (h < (last ?? 0)) expect(out).toContain(h)
 				} else expect(out).toEqual(head)
 			}),
 			{ numRuns: 200 },

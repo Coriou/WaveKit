@@ -27,7 +27,7 @@ const OTHER_HZ = TARGET_HZ - 25_000
 const ID_END_MS = 30_000
 /** A voice hold's end is seen at its next re-check (RECORD_RECHECK_MS) or sampled ask. */
 const RECHECK_MS = 250
-/** L on 2 hops (docs/SCANNER.md, Fair holds): 28 000 − 3450 − 5000; a cut hop leaves by then. */
+/** L on 2 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 3450 − 5000; a cut hop leaves by then. */
 const L2 = 19_550
 /** COMMITTED_CLOSED_LAPSE_MS: 2 × TRAFFIC_GAP_MS. */
 const LAPSE_MS = 2_000

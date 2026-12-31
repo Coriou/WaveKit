@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
 	EventsRelay,
@@ -46,6 +46,37 @@ const typeOf = (t: string) => (JSON.parse(t) as { type: string }).type
 const dataOf = (t: string) => (JSON.parse(t) as { data: unknown }).data
 
 describe("FleetThrottle", () => {
+	it("forwards a minute of non-fleet traffic in order without a second JSON parse", () => {
+		const texts = Array.from({ length: 60 }, (_, i) => [
+			msg("activity:records", { items: [{ commitSeq: String(i) }] }),
+			msg("recordings:changed", { revision: i }),
+			msg("scanner:progress", { n: i }),
+		]).flat()
+		const sent: string[] = []
+		const throttle = new FleetThrottle(text => sent.push(text))
+		const parse = vi.spyOn(JSON, "parse")
+		try {
+			texts.forEach((text, i) => throttle.push(text, Math.floor(i / 3) * 1000))
+			expect(parse).not.toHaveBeenCalled()
+		} finally {
+			parse.mockRestore()
+		}
+		expect(sent).toEqual(texts)
+	})
+
+	it("checks escaped fleet types and ignores a suffix inside unrelated data", () => {
+		const escaped = String.raw`{"data":{"icao":"A"},"type":"aircraft\u003aupdat\u0065"}`
+		const other = msg("activity:records", { title: "aircraft:update" })
+		const sent: string[] = []
+		const throttle = new FleetThrottle(text => sent.push(text))
+		throttle.push(plane("A", 1), 0)
+		throttle.push(escaped, 1)
+		throttle.push(other, 2)
+		expect(sent).toEqual([plane("A", 1), other])
+		throttle.sweep(UPDATE_EVERY_MS)
+		expect(sent.at(-1)).toBe(escaped)
+	})
+
 	it("passes the first update, then the newest once a window", () => {
 		const sent: string[] = []
 		const t = new FleetThrottle(x => sent.push(x), 1000)

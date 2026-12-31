@@ -56,7 +56,7 @@ const UNPROVEN = "20261016_120002_01232_YSF_1_GROUP_TGT_100_SRC_2002.wav"
 const NULL_FLAG = "20261016_120003_01233_YSF_1_GROUP_TGT_100_SRC_2003.wav"
 const NAMES = [CLEAR, UNPROVEN, NULL_FLAG]
 
-type Trust = "clear" | "unproven" | "null-flag"
+type Trust = "clear" | "unproven" | "null-flag" | "encrypted" | "missing"
 
 /** A dsd-fme YSF call_end row (with its callId ref unless legacy), with its trust fields. */
 function callEnd(
@@ -77,7 +77,7 @@ function callEnd(
 			protocol: "ysf",
 			talkgroup: 100,
 			duration: 2000,
-			// YSF carries no privacy field: clear unless the decoder said it cannot tell.
+			...(trust === "missing" ? {} : { encrypted: trust === "encrypted" }),
 			...(trust === "unproven" ? { encryptionKnown: false } : {}),
 			...(extra.wavFile !== undefined ? { wavFile: extra.wavFile } : {}),
 			// A JSON null encrypted flag: not a proof of clear (callTrustAdmits refuses it).
@@ -144,6 +144,9 @@ async function mount(
 		activityEventId: viaWiring
 			? key => wiring?.activityEventId(key) ?? null
 			: key => store.recordingEventId?.(key) ?? null,
+		recordingLinkRefused: viaWiring
+			? key => wiring?.recordingLinkRefused(key) === true
+			: key => store.recordingLinkRefused?.(key) === true,
 	})
 	keeps = await openRecordingKeepService({
 		stateDir: stateDir ?? (await tempDir()),
@@ -185,6 +188,7 @@ function storeLinks(store: ActivityStoreHandle): ActivityRecordingLinks {
 		admitRecording: () => undefined,
 		link: op => store.link?.(op),
 		recordingEventId: key => store.recordingEventId?.(key) ?? null,
+		recordingLinkRefused: key => store.recordingLinkRefused?.(key) === true,
 		linkedRecordings: () => store.linkedRecordings?.() ?? [],
 		onLinks: listener => store.onLinks?.(listener) ?? (() => undefined),
 	}
@@ -386,21 +390,24 @@ describe("recordings keep: a Kept clear call file outlives its link", () => {
 		expect(await fileStatus(`dsd:0~${CLEAR}`)).toBe(200)
 	})
 
-	it("an unproven call's file cannot be kept (404)", async () => {
-		const dsd = await callDir()
-		const store = await openStore()
-		store.admit(callEnd("c-2", "unproven"), undefined, {
-			id: `dsd~${UNPROVEN}`,
-			durationMs: 2000,
-		})
-		const { keeps } = await mount(dsd, store)
-		await expect(keeps.keep(`dsd:0~${UNPROVEN}`)).rejects.toMatchObject({
-			code: "RECORDING_NOT_FOUND",
-			status: 404,
-		})
-		expect(keeps.isCallClearKept?.(`dsd~${UNPROVEN}`)).toBe(false)
-		expect(await listedIds()).toEqual([])
-	})
+	it.each(["unproven", "encrypted", "missing"] as const)(
+		"a %s verdict cannot gain clearance by Keep",
+		async verdict => {
+			const dsd = await callDir()
+			const store = await openStore()
+			store.admit(callEnd("c-2", verdict), undefined, {
+				id: `dsd~${UNPROVEN}`,
+				durationMs: 2000,
+			})
+			const { keeps } = await mount(dsd, store)
+			await expect(keeps.keep(`dsd:0~${UNPROVEN}`)).rejects.toMatchObject({
+				code: "RECORDING_NOT_FOUND",
+				status: 404,
+			})
+			expect(keeps.isCallClearKept?.(`dsd~${UNPROVEN}`)).toBe(false)
+			expect(await listedIds()).toEqual([])
+		},
+	)
 
 	it("a keep made before the verdict was recorded admits nothing once unlinked", async () => {
 		const dsd = await callDir()
@@ -458,6 +465,69 @@ describe("recordings keep: the one-time stamp of keeps made before the verdict",
 		) as { revision: number; keeps: { key: string; callClear?: true }[] }
 	}
 
+	it("rechecks old true stamps and preserves all Keeps across a prune and restart", async () => {
+		const dsd = await callDir()
+		const keepDir = await tempDir()
+		const old = NAMES.map(name => ({
+			key: `dsd~${name}`,
+			keptAt: "2026-10-16T12:00:00.000Z",
+			bytes: BYTES.length,
+			callClear: true,
+		}))
+		await writeFile(
+			join(keepDir, "recording-keeps.json"),
+			JSON.stringify({ schemaVersion: 1, revision: 1, keeps: old }),
+		)
+		let clock = Date.parse("2026-10-12T00:00:30.000Z")
+		const store = await openStore({ now: () => clock })
+		store.admit(callEnd("clear", "clear"), undefined, {
+			id: `dsd~${CLEAR}`,
+			durationMs: 2000,
+		})
+		store.admit(callEnd("missing", "missing"), undefined, {
+			id: `dsd~${UNPROVEN}`,
+			durationMs: 2000,
+		})
+		// The third Keep has already lost its row. Neither it nor a refusal is proof.
+		const { keeps } = await mount(dsd, store, keepDir, true)
+		await expect.poll(() => keeps.isCallClearKept?.(`dsd~${CLEAR}`)).toBe(true)
+		await expectOnlyClear()
+		// The previous strict reader must see only its original fields and every Keep.
+		expect(await keepFile(keepDir)).toEqual({
+			schemaVersion: 1,
+			revision: 2,
+			keeps: old.map(({ callClear, ...entry }, i) =>
+				i === 0 ? { ...entry, callClear } : entry,
+			),
+		})
+		clock = Date.parse("2026-11-12T00:00:00.000Z")
+		store.admit(envelope({ receivedAt: new Date(clock).toISOString() }))
+		expect(store.linkedRecordings?.()).toEqual([])
+		await app?.close()
+		await keeps.close()
+		const reopened = await mount(dsd, store, keepDir, true)
+		await expectOnlyClear()
+		for (const name of NAMES) {
+			expect(reopened.keeps.isDsdFmeFileProtected(name)).toBe(true)
+			expect(await readFile(join(dsd, name))).toEqual(BYTES)
+		}
+	})
+
+	it("a present refusal overrides even a current proof", async () => {
+		const dsd = await callDir()
+		const store = await openStore()
+		const link = { id: `dsd~${CLEAR}`, durationMs: 2000 }
+		store.admit(callEnd("first", "clear"), undefined, link)
+		const { keeps } = await mount(dsd, store, undefined, true)
+		await keeps.keep(`dsd:0~${CLEAR}`)
+		store.admit(callEnd("second", "encrypted"), undefined, link)
+		expect(store.recordingLinkRefused?.(link.id)).toBe(true)
+		expect(await listedIds()).toEqual([])
+		expect(await fileStatus(link.id)).toBe(404)
+		expect(await fileStatus(`dsd:0~${CLEAR}`)).toBe(404)
+		expect(keeps.isDsdFmeFileProtected(CLEAR)).toBe(true)
+	})
+
 	it("stamps an admitted keep once the links loaded: it outlives its link; an unproven keep stays hidden", async () => {
 		const dsd = await callDir()
 		const store = await openStore()
@@ -512,6 +582,24 @@ describe("recordings keep: the one-time stamp of keeps made before the verdict",
 			status: 404,
 		})
 		expect((await keepFile(keepDir)).keeps[1]).not.toHaveProperty("callClear")
+	})
+
+	it("repeated keys cannot crowd a clear keep out of a stamp batch", async () => {
+		const dsd = await callDir()
+		const store = await openStore()
+		const keepDir = await tempDir()
+		await legacyKeeps(keepDir, [CLEAR, UNPROVEN])
+		const { keeps } = await mount(dsd, store, keepDir)
+		const denied = `dsd~${UNPROVEN}`
+		const allowed = `dsd~${CLEAR}`
+		await expect(
+			keeps.stampCallClear?.(key => key === allowed, [denied, denied, allowed]),
+		).resolves.toBe(1)
+		expect(keeps.isCallClearKept?.(denied)).toBe(false)
+		await expect(
+			keeps.stampCallClear?.(key => key === allowed, [allowed, allowed]),
+		).resolves.toBe(0)
+		expect((await keepFile(keepDir)).revision).toBe(2)
 	})
 
 	it("stamps a keep named deep in a links reset (past the keep cap), as a threaded writer sends it", async () => {

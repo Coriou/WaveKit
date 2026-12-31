@@ -19,7 +19,7 @@ import {
 } from "./devices.ts"
 import { SetIcon } from "./icons.tsx"
 
-export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
+export function DevicesPage() {
 	const { data } = useServices()
 	const store = data.devices
 	const devices = useStore(store, s => s.devices)
@@ -48,7 +48,10 @@ export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
 				{loading ? (
 					<Skeleton rows={3} label="devices" />
 				) : (
-					<p className="wkf-bp-lock">
+					<p
+						className="wkf-bp-lock"
+						data-wk-load-failed={error ? "" : undefined}
+					>
 						{error
 							? `Could not read the devices: ${error}`
 							: "Pair this browser to see the devices signed in to this WaveKit."}
@@ -65,12 +68,6 @@ export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
 		try {
 			if (all) await data.revokeAllDevices()
 			else await data.logout()
-			showAppToast(
-				all
-					? "Every device is signed out. This browser can watch until it is paired again."
-					: "This browser is signed out. It can watch until it is paired again.",
-			)
-			onSignedOut()
 		} catch (e) {
 			showAppToast(`Could not sign out: ${errorMessage(e)}`, { tone: "warn" })
 			setBusy(false)
@@ -92,9 +89,13 @@ export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
 		<div className="wkf-bp wkf-dv">
 			<p className="wkf-bp-desc">
 				Browsers and apps paired with this WaveKit. Each stays signed in until
-				it is signed out here or its session runs out unused.
+				it is signed out here or its session expires.
 			</p>
-			{error && <p className="wkf-bp-lock">Could not refresh: {error}</p>}
+			{error && (
+				<p className="wkf-bp-lock" data-wk-load-failed="">
+					Could not refresh: {error}
+				</p>
+			)}
 
 			<Section first label="This browser" />
 			{me && (
@@ -120,7 +121,7 @@ export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
 			)}
 			{confirm === "self" && (
 				<Confirm
-					text="Sign this browser out? It can still watch, but tuning, scans and settings need a new pairing code from the receiver."
+					text="Sign this browser out? You will need a new pairing code to use WaveKit here again."
 					action="Sign out"
 					busy={busy}
 					onCancel={() => setConfirm(null)}
@@ -185,8 +186,9 @@ export function DevicesPage({ onSignedOut }: { onSignedOut: () => void }) {
 			<p className="wkf-dv-note">
 				Locked out of every device? On the receiver,{" "}
 				<code>node dist/access-command.js devices revoke-all --yes</code> signs
-				them all out, and <code>node dist/access-command.js pair</code> gives a
-				new code.
+				them all out. Use <code>node dist/access-command.js pair</code> for a
+				new code. Add <code>--private-directory DIR --api-origin ORIGIN</code>{" "}
+				to both commands using your access directory and core address.
 			</p>
 		</div>
 	)

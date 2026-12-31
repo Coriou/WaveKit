@@ -725,6 +725,57 @@ describe("channel decode at a stored spectrum discovery", () => {
 		}
 	})
 
+	describe.each([acars(), vdl2()])("$protocol observation ownership", ev => {
+		it("keeps overlapping aircraft on their respective channels", () => {
+			const s = store()
+			const a = spectrum(s, "first", 0)
+			const b = spectrum(s, "second", CH_B - CH_A)
+			expect(a).not.toBe(b)
+			const first = { ...ev, at: PAIRED_AT }
+			const second =
+				ev.protocol === "acars"
+					? acars("TEST02", PAIRED_AT)
+					: vdl2("ABC002", PAIRED_AT)
+			s.anchorDecode("rtl", CH_B, second, "commanded")
+			s.anchorDecode("rtl", CH_A, first, "commanded")
+			expect(s.get(a)?.proof).toMatchObject({
+				identity: first.identity,
+				observationId: "first",
+			})
+			expect(s.get(b)?.proof).toMatchObject({
+				identity: second.identity,
+				observationId: "second",
+			})
+		})
+
+		it("credits the sole earlier match and keeps a repeat in both windows on the channel", () => {
+			const s = store()
+			const id = spectrum(s, "first", 0)
+			expect(
+				s.ingest(
+					makeObs({
+						id: "second",
+						centreHz: CH_A,
+						sourceId: "rtl",
+						startedAt: T0 - 8_500,
+					}),
+				).discoveryId,
+			).toBe(id)
+			// The second window starts at -10 500. Only the first covers -10 501.
+			const early = { ...ev, at: T0 - 10_501 }
+			const repeat = { ...ev, at: PAIRED_AT }
+			s.anchorDecode("rtl", CH_A, early, "commanded")
+			s.anchorDecode("rtl", CH_A, repeat, "commanded")
+			const rows = s.snapshot().observations
+			expect(rows.find(o => o.id === "second")?.decode ?? []).toEqual([])
+			expect(rows.find(o => o.id === "first")?.decode).toEqual([early])
+			expect(s.ownerLabel(id)).toMatchObject({
+				proofObservationId: `channel:${id}`,
+				proofAt: repeat.at,
+			})
+		})
+	})
+
 	it("M1: a channel decode at a turnaround (two overs on the air within the pairing window) names neither", () => {
 		const s = store()
 		try {
@@ -777,6 +828,34 @@ describe("channel decode at a stored spectrum discovery", () => {
 		} finally {
 			original.stopAnchorExpiry()
 			restored.stopAnchorExpiry()
+		}
+	})
+
+	it("an observation left open by a crash never names a later run's decode; one still tracked does", () => {
+		for (const live of [false, true]) {
+			const original = store()
+			let n = 0
+			const restored = new DiscoveryStore({
+				maxDiscoveries: 10,
+				now: () => T0 + DAY,
+				newId: () => `restored${n++}`,
+				observationOpen: () => live,
+			})
+			try {
+				const id = spectrum(original, "o1", 0)
+				const saved = structuredClone(original.snapshot())
+				for (const o of saved.observations) delete o.endedAt
+				restored.restore(saved)
+				const ev = acars("TEST01", T0 + DAY)
+				restored.anchorDecode("rtl", CH_A, ev, "commanded")
+				expect(restored.ownerLabel(id)).toMatchObject({
+					proofAt: ev.at,
+					proofObservationId: live ? "o1" : `decode:${id}`,
+				})
+			} finally {
+				original.stopAnchorExpiry()
+				restored.stopAnchorExpiry()
+			}
 		}
 	})
 

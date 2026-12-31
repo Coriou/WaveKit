@@ -13,6 +13,7 @@ import { errorMessage } from "../../data/api-client.ts"
 import { bandAt, channelAt, useStore } from "../../data/index.ts"
 import { heldFrequencyHz, isJobActive } from "../../data/scanner-format.ts"
 import { shellStore } from "../../shell/store.ts"
+import { setIgnored } from "../scanner/drawer/actions.ts"
 import { openPlan } from "../scanner/ui-store.ts"
 import { useLiveStatus, useNow, useSettledHz } from "../hooks.ts"
 import { modulationOf } from "./modes.ts"
@@ -129,7 +130,8 @@ export function ScanHoldRow() {
 }
 
 function HoldRow({ job }: { job: ScanJob }) {
-	const { data, decoders } = useServices()
+	const services = useServices()
+	const { data, decoders } = services
 	const { scanner } = data
 	const readOnly = useReadOnly()
 	const progress = useStore(scanner.progress, p =>
@@ -243,7 +245,9 @@ function HoldRow({ job }: { job: ScanJob }) {
 				)
 			case "ignore":
 				if (!held) return
-				return run(() => scanner.patchDiscovery(held.id, { lockout: true }))
+				// outside run(): Stop stays usable while the core saves, and the toast outlives this row
+				void setIgnored(services, held, true)
+				return
 			case "save": {
 				if (heldAt === null || saved) return
 				const band = bandAt(view, heldAt)

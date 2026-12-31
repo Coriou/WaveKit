@@ -233,7 +233,11 @@ export class ActivityController extends Store<ActivityViewState> {
 			audio: false,
 		})
 		this.data = data
-		this.feed = new ActivityFeed(data.api, data.events)
+		const countLater = () =>
+			this.scheduleCounts(
+				liveCountsDelayMs(this.countsReadMs, this.countsFailures),
+			)
+		this.feed = new ActivityFeed(data.api, data.events, { onRename: countLater })
 		// New live rows move the chip counts; refresh them at most every few seconds.
 		this.offFeed = this.feed.subscribe((s, prev) => {
 			if (
@@ -242,9 +246,7 @@ export class ActivityController extends Store<ActivityViewState> {
 				s.status === "live" &&
 				prev.status === "live"
 			)
-				this.scheduleCounts(
-					liveCountsDelayMs(this.countsReadMs, this.countsFailures),
-				)
+				countLater()
 		})
 	}
 

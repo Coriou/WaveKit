@@ -12,8 +12,12 @@ import type {
 	TrackSnapshot,
 	TuningTrust,
 } from "../types.js"
-import { DIP_FLOOR_FRACTION, DIP_SPLIT_DB } from "./segmenter.js"
-import type { Segment } from "./segmenter.js"
+import {
+	DIP_FLOOR_FRACTION,
+	DIP_SPLIT_DB,
+	resolvedBesideLine,
+} from "./segmenter.js"
+import type { MergeRules, Segment } from "./segmenter.js"
 import type { PersistentFeature } from "../retune-alarm.js"
 import { frameTrust } from "../retune-settle.js"
 import type { ImageCandidate } from "./iq-image.js"
@@ -62,6 +66,8 @@ export interface TrackerBlock {
 	 * the two tones of one emission (see `FSK_PAIR_DB`). Absent: no pairing.
 	 */
 	pairReachBins?: Uint16Array
+	/** Apply the same peak separation across a masked hole as in an unmasked run. */
+	mergeRules?: MergeRules
 }
 
 interface EpochInfo {
@@ -1944,7 +1950,6 @@ export class Tracker {
 		mask: Uint8Array,
 	): boolean {
 		if (!this.holeHasLine(p, q, mask)) return false
-		const verdict = this.oneAcrossLine(p, q, b, mask)
 		const taken = this.lineTaken
 		taken.clear()
 		const strong = p.peakDb >= q.peakDb ? p : q
@@ -1962,6 +1967,8 @@ export class Tracker {
 			onSecond !== undefined &&
 			(onFirst === undefined || onSecond.lastOnBlock > onFirst.lastOnBlock)
 		const t = secondLast ? onSecond : onFirst
+		const held = t?.lineJoin === "held"
+		const verdict = this.oneAcrossLine(p, q, b, mask, held)
 		if (t === undefined) return verdict
 		const piece = secondLast ? second : first
 		const across = secondLast ? first : second
@@ -2038,6 +2045,7 @@ export class Tracker {
 		q: Segment,
 		b: TrackerBlock,
 		mask: Uint8Array,
+		held: boolean,
 	): boolean {
 		const from = p.endBin
 		const to = q.startBin
@@ -2056,6 +2064,7 @@ export class Tracker {
 			from,
 			to,
 			b,
+			held && pairLevel(p, q),
 		)
 	}
 
@@ -2182,12 +2191,13 @@ export class Tracker {
 
 	/**
 	 * Whether the segmenter's rules would keep two peaks with the hole [from, to) between them apart,
-	 * on what the tracker knows. A peak over `LINE_SIDEBAND_DB` below the other and within reach is
-	 * its sideband: not apart. `pairReachBins` holds the plan's channel limit: peaks that far apart
+	 * on what the tracker knows. A resolved neighbour stays apart. Otherwise a peak within reach
+	 * more than `LINE_SIDEBAND_DB` below the other counts as its sideband.
+	 * `pairReachBins` holds the plan's channel limit: peaks that far apart
 	 * or more are apart, and closer ones are one emitter whatever the valley (two FSK tones with a
 	 * line between them), up to `LINE_WALK_MAX_HZ` where a burst range's far wider pair reach says
 	 * nothing about one channel. Otherwise a valley `DIP_SPLIT_DB` under the lower peak in the lower
-	 * `DIP_FLOOR_FRACTION` of its height over the floor parts them. O(hole x smoothing), no allocation.
+	 * `DIP_FLOOR_FRACTION` of its height over the floor parts them. O(peak distance + hole × smoothing), no allocation.
 	 */
 	private partedAcross(
 		aBin: number,
@@ -2197,10 +2207,25 @@ export class Tracker {
 		from: number,
 		to: number,
 		b: TrackerBlock,
+		heldPair = false,
 	): boolean {
 		const binHz = this.opts.binHz
 		const lower = Math.min(aDb, cDb)
 		const apart = Math.abs(aBin - cBin)
+		if (
+			// A deeper dip alone must not split the two tones of a held FSK pair.
+			!heldPair &&
+			b.mergeRules &&
+			resolvedBesideLine(
+				aDb <= cDb ? aBin : cBin,
+				lower,
+				aDb <= cDb ? cBin : aBin,
+				Math.max(aDb, cDb),
+				b.powerDb,
+				b.mergeRules,
+			)
+		)
+			return true
 		if (
 			Math.max(aDb, cDb) - lower > LINE_SIDEBAND_DB &&
 			apart <= Math.floor(LINE_SIDEBAND_REACH_HZ / binHz)

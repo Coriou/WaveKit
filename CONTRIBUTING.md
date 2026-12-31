@@ -77,14 +77,20 @@ when the check adds or changes them, under `fixtures/` too; commit them first th
 pull request. A branch with refreshed screenshots (`docs/**/*.png` from `docs:shots`) is refused
 by design: check the code before regenerating the screenshots, or commit them after the check.
 The runs always conclude as successful on GitHub; the verdict is in the summary, with the last
-lines of a failed step's output (lint, typecheck, build) under it. Changes to `native/`, its build inputs (`Makefile`, the lockfile, the esbuild script) or
-the TypeScript code the Wasm kernels are compared with also run the channelizer and kernel tests.
+lines of a failed step's output (lint, typecheck, build) under it. For workspace tests, the summary
+also keeps the last Vitest failure heading and the lines that follow it when Turbo's footer would
+hide them. Changes to `native/`, its build inputs (`Makefile`, the lockfile, the esbuild script) or
+the TypeScript code the Wasm kernels are compared with also start two parallel jobs. The
+native job checks the channelizer and kernels and runs the reference tests serially to isolate
+the channel activity benchmark. The recorder job runs the wideband recorder and recording tests
+on the NFM Wasm kernel with three workers. The root shards still test the JS path.
 The private deny-list `~/.config/wavekit-remote/denylist` is required: one regular expression per
 line (case-insensitive; blank and `#` lines skipped), at least one pattern, for names and addresses
 of your own the built-in rules do not know. The command refuses while it is missing, unreadable,
 empty or holds an invalid line. Shards are packed by the per-file seconds in
 `scripts/remote-check-durations.json` (files of 5 s or more), which the command never writes. A
-green check leaves its own per-file seconds in `.remote-check/<hash>/durations.json`; refreshing
+green summary shows the slowest Vitest file per job when timings and space are available.
+Only root shard times go in `.remote-check/<hash>/durations.json`. Refreshing
 the tracked table means copying that file over it by hand, only on explicit request. A flaky
 property test shows its fast-check seed for a replay.
 

@@ -1,13 +1,13 @@
 /**
- * The wasm NFM chain against the JS chain (the reference) over realistic scenes: pcm and tone
- * within ±1 LSB, and the recorder's verdicts on them (voice gate, on-air meter, CTCSS bank, tone
- * class evidence) identical. The wasm chain is fed odd chunk splits from 1 sample to
+ * The wasm NFM chain against JS and a test-only model of the previous f64 kernel.
+ * Require PCM and tone within ±1 LSB and identical voice, tone and noise verdicts.
+ * The wasm chain is fed odd chunk splits from 1 sample to
  * MAX_SLICE_SAMPLES; the JS chain the recorder's 25 ms slices. WAVEKIT_NFM_EVIDENCE=1 prints the
  * per-scene differences to stderr.
  */
 import process from "node:process"
 import fc from "fast-check"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import {
 	MAX_SLICE_SAMPLES,
 	WidebandNfmChain,
@@ -17,6 +17,7 @@ import {
 	CTCSS_TEST_HZ,
 	FskSource,
 	NfmSource,
+	dcsDeviation,
 } from "../wideband-nfm-fixtures.js"
 import {
 	WASM_LABEL,
@@ -29,6 +30,13 @@ import {
 	wasmChain,
 } from "./nfm-wasm-harness.js"
 import type { ChainOutput } from "./nfm-wasm-harness.js"
+import { previousChain } from "./nfm-previous.js"
+import {
+	CONTENT_CASES,
+	CONTENT_OFFSET_HZ,
+	HARD_SPEECH_CASES,
+	contentIq,
+} from "../speech-content-fixtures.js"
 
 const ODD_CHUNKS = [
 	1,
@@ -74,6 +82,23 @@ interface Scene {
 
 const SCENES: readonly Scene[] = [
 	{
+		name: "weak syllabic voice at 5 dB CNR in 12.5 kHz",
+		offsets: { 1_024_000: -187_533, 2_400_000: -187_533 },
+		segments: (fs, offsetHz) => {
+			const sigma = 0.12
+			const src = new NfmSource({
+				fs,
+				offsetHz,
+				syllables: true,
+				seed: 12,
+				amp: sigma * Math.sqrt(2 * (12_500 / fs) * 10 ** 0.5),
+				// NfmSource sums four centred uniforms (variance 1/3).
+				noiseSigma: sigma * Math.sqrt(3),
+			})
+			return [{ seconds: 2, draw: n => src.next(n, true) }]
+		},
+	},
+	{
 		name: "NFM QSO with CTCSS (two overs and a gap)",
 		offsets: { 1_024_000: 93_750, 2_400_000: -412_500 },
 		segments: (fs, offsetHz) => {
@@ -87,6 +112,22 @@ const SCENES: readonly Scene[] = [
 		expect: v => {
 			expect(v.gateVoiced).toBe(true)
 			expect(v.ctcssHz).toBe(CTCSS_TEST_HZ)
+		},
+	},
+	{
+		name: "DCS 023 voice after open-squelch static",
+		offsets: { 1_024_000: 96_000, 2_400_000: 112_500 },
+		segments: (fs, offsetHz) => {
+			const src = new NfmSource({ fs, offsetHz, syllables: true, ctcssHz: null })
+			src.setSubAudible(dcsDeviation("023"))
+			return [
+				{ seconds: 0.4, draw: n => src.next(n, false) },
+				{ seconds: 3.2, draw: n => src.next(n, true) },
+			]
+		},
+		expect: v => {
+			expect(v.dcs).toMatchObject({ code: "023", polarity: "normal" })
+			expect(v.onset.cutSamples).toBeGreaterThan(0)
 		},
 	},
 	{
@@ -157,14 +198,78 @@ function compare(
 	)
 	expect(pcm.max).toBeLessThanOrEqual(1)
 	expect(tone.max).toBeLessThanOrEqual(1)
+	// With the 1 LSB ceiling the squared error is the number of differing
+	// samples. Require at least 80 dB below the original audio, including gaps.
+	let power = 0
+	for (const x of js.pcm) power += x * x
+	expect(pcm.differing * 1e8).toBeLessThanOrEqual(power)
 	const vj = verdicts(js)
 	expect(verdicts(wasm)).toEqual(vj)
 	return vj
 }
 
+// Minutes of synchronous DSP starve vitest's worker RPC ("Timeout calling onTaskUpdate").
+afterEach(() => new Promise<void>(resolve => setImmediate(resolve)))
+
 describe.skipIf(!nfmWasmAvailable)(
 	`wideband NFM chain equivalence (${WASM_LABEL})`,
 	() => {
+		it("keeps a Nyquist interferer at the triangle null across oscillator resets", () => {
+			const opts = { inputRateHz: 2_400_000, offsetHz: 0 }
+			const iq = new Uint8Array(2 * 120_000)
+			for (let i = 0; i < iq.length; i += 4) {
+				iq[i] = iq[i + 1] = 170
+				iq[i + 2] = iq[i + 3] = 85
+			}
+			const { runtime } = testRuntime()
+			const old = runChain(previousChain(opts), iq, () => MAX_SLICE_SAMPLES)
+			// One piece, then cuts at resets inside ten-pair groups.
+			for (const size of [MAX_SLICE_SAMPLES, 4096]) {
+				const actual = runChain(wasmChain(runtime, opts), iq, () => size)
+				expect(actual.pcm).toEqual(old.pcm)
+				expect(actual.tone).toEqual(old.tone)
+			}
+			expect(runtime.faults).toBe(0)
+		})
+
+		it("keeps voice latch, noise and tone verdicts through a fade beside a strong carrier", () => {
+			const fs = 1_024_000
+			const offsetHz = 50_000
+			const opts = { inputRateHz: fs, offsetHz }
+			const n = Math.round(3.2 * fs)
+			const voice = new NfmSource({
+				fs,
+				offsetHz,
+				amp: 0.4,
+				syllables: true,
+				noiseSigma: 0,
+			}).next(n, true)
+			const iq = new NfmSource({
+				fs,
+				offsetHz: offsetHz + 12_500,
+				voice: false,
+				ctcssHz: null,
+				amp: 0.5,
+				noiseSigma: 0.15,
+			}).next(n, true)
+			// Fade only the wanted voice and its 67 Hz tone from 0.064 to
+			// 0.016 and back. The adjacent carrier and noise floor stay fixed.
+			for (let i = 0; i < iq.length; i += 2) {
+				const t = i / (2 * fs)
+				const gain = 0.04 + 0.12 * Math.min(1, Math.abs(t - 1.6) / 0.6)
+				for (let j = i; j < i + 2; j++)
+					iq[j] = Math.round(iq[j]! + gain * (voice[j]! - 127.5))
+			}
+			const { runtime } = testRuntime()
+			const old = runChain(previousChain(opts), iq, () => fs / 40)
+			const actual = runChain(wasmChain(runtime, opts), iq, () => 10_003)
+			const v = compare("adjacent carrier", old, actual)
+			expect(v.gateLatchFrame).not.toBeNull()
+			expect(v.noise).not.toBeNull()
+			expect(v.ctcssBlocks.length).toBeGreaterThan(0)
+			expect(runtime.faults).toBe(0)
+		}, 60_000)
+
 		for (const scene of SCENES)
 			for (const fs of [1_024_000, 2_400_000] as const)
 				it(`${scene.name} at ${fs} sps: ±1 LSB and identical verdicts`, () => {
@@ -185,8 +290,29 @@ describe.skipIf(!nfmWasmAvailable)(
 					expect(widebandNfmChainPath(chain)).toBe("wasm")
 					expect(runtime.faults).toBe(0)
 					const v = compare(`${scene.name} @ ${fs}`, js, wasm)
+					const old = runChain(
+						previousChain({ inputRateHz: fs, offsetHz }),
+						cu8,
+						() => fs / 40,
+					)
+					compare(`previous ${scene.name} @ ${fs}`, old, wasm)
 					scene.expect?.(v)
 				}, 120_000)
+
+		// The same speech, low-deviation, shallow, paging and open-squelch
+		// waveforms used by admission, sampled at the wideband input rate.
+		for (const { name, signal } of [...CONTENT_CASES, ...HARD_SPEECH_CASES]) {
+			it(`admission fixture ${name} keeps the previous verdicts`, () => {
+				const fs = 1_024_000
+				const opts = { inputRateHz: fs, offsetHz: CONTENT_OFFSET_HZ }
+				const iq = Buffer.concat(contentIq(signal, 2, fs))
+				const { runtime } = testRuntime()
+				const ref = runChain(previousChain(opts), iq, () => fs / 40)
+				const actual = runChain(wasmChain(runtime, opts), iq, () => 10_003)
+				compare(name, ref, actual)
+				expect(runtime.faults).toBe(0)
+			}, 60_000)
+		}
 
 		it.each([1_024_000, 2_400_000])(
 			"a retune mid-stream (new chains at a new offset) at %i sps keeps the verdicts",
@@ -230,11 +356,24 @@ describe.skipIf(!nfmWasmAvailable)(
 				compare(`retune first chain @ ${fs}`, js[0]!, wasm[0]!)
 				const v = compare(`retune second chain @ ${fs}`, js[1]!, wasm[1]!)
 				expect(v.ctcssHz).toBe(88.5)
+				const old = [
+					runChain(
+						previousChain({ inputRateHz: fs, offsetHz: 200_000 }),
+						first,
+						() => slice,
+					),
+					runChain(
+						previousChain({ inputRateHz: fs, offsetHz: -137_500 }),
+						second,
+						() => slice,
+					),
+				]
 				const joined = (o: ChainOutput[]): ChainOutput => ({
 					pcm: concat(o.map(x => x.pcm)),
 					tone: concat(o.map(x => x.tone)),
 				})
 				expect(verdicts(joined(wasm))).toEqual(verdicts(joined(js)))
+				compare(`previous retune @ ${fs}`, joined(old), joined(wasm))
 			},
 			120_000,
 		)
@@ -247,6 +386,8 @@ describe.skipIf(!nfmWasmAvailable)(
 			const opts = { inputRateHz: fs, offsetHz: 50_000, highPass: false }
 			const js = runChain(new WidebandNfmChain(opts), cu8, () => 25_600)
 			const wasm = runChain(wasmChain(runtime, opts), cu8, () => 9_999)
+			const ref = runChain(previousChain(opts), cu8, () => 25_600)
+			compare("previous high-pass off", ref, wasm)
 			expect(lsbDiff(js.pcm, wasm.pcm).max).toBeLessThanOrEqual(1)
 			expect(lsbDiff(js.tone, wasm.tone).max).toBeLessThanOrEqual(1)
 		})
@@ -264,6 +405,10 @@ describe.skipIf(!nfmWasmAvailable)(
 				)
 				const chain = wasmChain(runtime, { inputRateHz: fs, offsetHz })
 				const wasm = runChain(chain, cu8, () => MAX_SLICE_SAMPLES)
+				const old = previousChain({ inputRateHz: fs, offsetHz })
+				// These shapes still use f64. Cross-check the test model of the
+				// previous arithmetic against the unmodified arithmetic in wasm.
+				expect(runChain(old, cu8, () => 25_000)).toEqual(wasm)
 				expect(widebandNfmChainPath(chain)).toBe("wasm")
 				const d = lsbDiff(js.pcm, wasm.pcm)
 				evidence(`rate ${fs}: pcm max ${d.max} (${d.differing} differ)`)

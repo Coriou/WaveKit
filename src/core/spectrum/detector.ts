@@ -83,6 +83,19 @@ export function dcGuardBins(
 	return Math.ceil(Math.max(dcGuardHz, 2 * rbwHz) / binHz)
 }
 
+/** FFT bins whose centres fall inside an inclusive exclusion. */
+export function exclusionBins(
+	x: { startHz: number; endHz: number },
+	c: number,
+	binHz: number,
+	n: number,
+): [number, number] {
+	return [
+		Math.max(0, Math.ceil((x.startHz - c) / binHz + n / 2)),
+		Math.min(n - 1, Math.floor((x.endHz - c) / binHz + n / 2)),
+	]
+}
+
 /** Bins masked at each end so that only |offset| ≤ u·fs/2 stays usable. */
 export function usableEdgeBins(
 	fftSize: number,
@@ -311,6 +324,16 @@ export class Detector {
 
 	/** Restores persisted k values, clamped to [table, table + 4 dB]. */
 	importK(entries: { key: string; k: number }[]): void {
+		// Imported keys are public. Only pre-existing target variants need
+		// a separate update, and later variants inherit from restoredK.
+		const variants = new Map<string, RangeState[]>()
+		for (const [adaptationKey, state] of this.perKey) {
+			const key = this.publicKey(adaptationKey)
+			if (key === adaptationKey) continue
+			const group = variants.get(key)
+			if (group) group.push(state)
+			else variants.set(key, [state])
+		}
 		for (const e of entries) {
 			if (!Number.isFinite(e.k)) continue
 			const k = Math.min(
@@ -318,8 +341,8 @@ export class Detector {
 				Math.max(this.tableK, e.k),
 			)
 			this.restoredK.set(e.key, k)
-			for (const [adaptationKey, s] of this.perKey)
-				if (this.publicKey(adaptationKey) === e.key) s.k = k
+			const group = variants.get(e.key)
+			if (group) for (const state of group) state.k = k
 			this.rangeState(e.key).k = k
 		}
 		this.refreshK()

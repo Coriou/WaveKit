@@ -328,6 +328,7 @@ function resumeRefusalMessage(r: { detail: string; reason?: string }): string {
 function noDataRefusal(
 	record: JobRecord,
 	bootResumePending: boolean,
+	canHandBack: JobRunnerDeps["canHandBack"],
 ): ScannerApiError {
 	const { reason } = record
 	const preempted =
@@ -339,7 +340,7 @@ function noDataRefusal(
 		next = `No data from the source: this job continues by itself when data returns. Nothing to resume yet; cancel it to end it. ${KEEPS_PROGRESS}`
 	else if (bootResumePending)
 		next = `No data from the source: this job restarts by itself when data returns. Nothing to resume yet; cancel it to end it. ${KEEPS_PROGRESS}`
-	else if (reason === "preempted-job")
+	else if (reason === "preempted-job" && canHandBack?.())
 		next = `No data from the source: this job takes the tuner back by itself when data returns, if no other job holds it. Nothing to resume yet; cancel it to end it. ${KEEPS_PROGRESS}`
 	else if (preempted && record.spec.resume.autoAfterIdleMs !== null)
 		next = `No data from the source: this job resumes by itself once data returns and the tuner has been idle for its resume delay. Resume it again then to go sooner, or cancel it to end it. ${KEEPS_PROGRESS}`
@@ -414,9 +415,15 @@ export function undecodedForProbe(
 }
 
 export interface JobRunnerDeps {
+	planAtHeldRate?(halfSpanHz: number): HopPlan | undefined
 	leaseAnalogSession?: (sourceId: string) => (() => void) | undefined
 	/** Rechecked on the serial dispatch chain before an automatic acquisition. */
 	autoResumeReady?: () => boolean
+	operatorGuard?: () => () => boolean
+	canHandBack?: () => boolean
+	/** Transfer the outgoing hold to the source until hand-back settles. Never await from a job. */
+	handBack?: (holding: boolean) => boolean
+	acquired?: () => void
 	/** A boot resume of this job is still waiting for data: it restarts without the operator. */
 	bootResumePending?: () => boolean
 	record: JobRecord
@@ -962,8 +969,10 @@ export class JobRunner implements JobDriver {
 				(this.deps.autoResumeReady?.() ?? true) &&
 				!this.deps.arbiter.holder(this.sourceId)
 			) {
+				const current = this.deps.operatorGuard?.()
 				this.queueEvent({
 					type: "preemptor-idle",
+					current: () => this.record.reason === reason && current?.() !== false,
 					impactGrew: impactGrew(
 						this.deps.impact(),
 						this.record.consentedImpact,
@@ -1376,7 +1385,9 @@ export class JobRunner implements JobDriver {
 	private async releaseLease(
 		lease: Lease,
 		restore: boolean,
+		handBack = false,
 	): Promise<{ restored: string[]; unrestorable: string[] }> {
+		const owned = handBack && this.deps.arbiter.holder(this.sourceId) === lease
 		const res = await this.deps.arbiter.release(lease, { restore })
 		if (restore && res.restored.length > 0) {
 			await this.deps.awaitRestoredCaps(
@@ -1385,6 +1396,8 @@ export class JobRunner implements JobDriver {
 				res.restored,
 			)
 		}
+		if (owned && this.deps.handBack?.(this.holdingDecoders))
+			this.holdingDecoders = false
 		return res
 	}
 
@@ -1435,6 +1448,7 @@ export class JobRunner implements JobDriver {
 	 * the decoder hold, then the engine reference.
 	 */
 	private async rollback(
+		handBack: boolean,
 		before: { lease: boolean; holding: boolean; engine: boolean },
 		prev: {
 			state: JobState
@@ -1443,11 +1457,19 @@ export class JobRunner implements JobDriver {
 		},
 	): Promise<void> {
 		const { record } = this
+		// Releasing the lease snapshots every job. Save the original pause in that same write.
+		record.state = prev.state
+		this.noteUnprovenPause()
+		if (prev.reason === undefined) delete record.reason
+		else record.reason = prev.reason
+		if (prev.startedAt === undefined) delete record.startedAt
+		else record.startedAt = prev.startedAt
+		record.updatedAt = this.deps.now()
 		const released = !before.lease && this.lease !== null
 		if (!before.lease && this.lease) {
 			const lease = this.lease
 			this.lease = null
-			await this.releaseLease(lease, true).catch((err: unknown) =>
+			await this.releaseLease(lease, true, handBack).catch((err: unknown) =>
 				this.log.warn({ err }, "Releasing the lease on rollback failed"),
 			)
 		}
@@ -1471,13 +1493,6 @@ export class JobRunner implements JobDriver {
 				)
 		}
 		if (released) await this.refreshTuning()
-		record.state = prev.state
-		this.noteUnprovenPause()
-		if (prev.reason === undefined) delete record.reason
-		else record.reason = prev.reason
-		if (prev.startedAt === undefined) delete record.startedAt
-		else record.startedAt = prev.startedAt
-		record.updatedAt = this.deps.now()
 		this.deps.changed("state")
 	}
 
@@ -1499,15 +1514,38 @@ export class JobRunner implements JobDriver {
 
 	private async apply(e: JobEvent): Promise<void> {
 		const { record } = this
+		// Check on the chain: the displacement or its hand-back may have just run.
+		if (
+			e.type === "preemptor-lost" &&
+			(this.lease ||
+				!this.holdingDecoders ||
+				record.state !== "paused" ||
+				(record.reason !== "preempted-job" && record.reason !== "operator"))
+		)
+			return
+		if (e.type === "resume" && e.current?.() === false)
+			throw new ScannerApiError(
+				"Tuner control changed while resuming. Resume again to take the tuner.",
+				"SCANNER_INVALID_TRANSITION",
+				409,
+			)
 		if (e.type === "resume" && record.state === "paused") {
 			// A paused feed answers SOURCE_PAUSED in the service, before it gets here.
 			if (!this.deps.arbiter.isConnected(this.sourceId))
-				throw noDataRefusal(record, this.deps.bootResumePending?.() ?? false)
+				throw noDataRefusal(
+					record,
+					this.deps.bootResumePending?.() ?? false,
+					this.deps.canHandBack,
+				)
 			// The source is back and this job missed its source-up: the resume carries it on. It holds
 			// the lease through source-down, so there is no one new to ask consent for.
 			if (record.reason === "source-down")
 				return this.apply({ type: "source-up" })
 		}
+		// The operator can take over while an immediate hand-back waits on this chain.
+		if (e.type === "preemptor-idle" && e.current?.() === false) return
+		const current =
+			e.type === "preemptor-idle" ? this.deps.operatorGuard?.() : undefined
 		const operatorAutoResume =
 			e.type === "preemptor-idle" &&
 			(record.reason === "preempted-operator" ||
@@ -1526,7 +1564,7 @@ export class JobRunner implements JobDriver {
 			record.reason === "preempted-job" &&
 			!this.deps.arbiter.isConnected(this.sourceId)
 		)
-			throw noDataRefusal(record, false)
+			throw noDataRefusal(record, false, this.deps.canHandBack)
 		if (e.type === "resume" || e.type === "start")
 			this.autoResumeGuardActive = false
 		if (e.type === "preemptor-idle")
@@ -1575,6 +1613,16 @@ export class JobRunner implements JobDriver {
 				)
 		}
 		const actions = actionsForMode(record.spec.mode, t.actions)
+		// A lockout edit can empty a paused sweep's plan while the scheduler
+		// still remembers its last visit. Only resume with a valid plan.
+		if (actions.includes("resend-hop") && !record.plan.hops.length) {
+			if (e.type === "source-up") {
+				await this.run("restore")
+				await this.refreshTuning()
+				await this.blockResume()
+			}
+			return
+		}
 		const before = {
 			lease: this.lease !== null,
 			holding: this.holdingDecoders,
@@ -1637,17 +1685,37 @@ export class JobRunner implements JobDriver {
 		// Read before the actions change what is on the source; it counts only once they succeed.
 		const consented =
 			e.type === "resume" && e.takeover ? this.deps.impact() : null
+		let action: JobAction | undefined
 		try {
-			for (const action of this.ordered(actions)) {
+			if (
+				e.type === "preemptor-idle" &&
+				!this.deps.arbiter.isConnected(this.sourceId)
+			)
+				throw noDataRefusal(record, false, this.deps.canHandBack)
+			for (action of this.ordered(actions)) {
+				if (action === "resend-hop" && current?.() === false)
+					throw new WaveKitError("Resume cancelled", "SCANNER_RESUME_HELD")
 				await this.run(action)
 			}
 		} catch (err) {
 			// A failed action (e.g. the engine cannot start before the source has caps) must not
 			// leave the job in "starting" holding a lease or a decoder hold.
-			await this.rollback(before, prev)
+			await this.rollback(e.type === "resume", before, prev)
 			this.scheduler?.setAccountingActive(this.driving)
+			if (e.type === "preemptor-idle" && action === "hold-decoders")
+				throw new WaveKitError(
+					"Decoder hold failed",
+					"SCANNER_HOLD_FAILED",
+					err instanceof Error ? err : undefined,
+				)
 			throw err
 		}
+		if (
+			actions.includes("acquire-lease") &&
+			this.lease &&
+			this.deps.arbiter.holder(this.sourceId) === this.lease
+		)
+			this.deps.acquired?.()
 		if (consented) record.consentedImpact = consented
 		if (!this.driving) this.epochOwn = false
 		if (isTerminal(t.state)) {
@@ -1715,18 +1783,18 @@ export class JobRunner implements JobDriver {
 				const lease = this.lease
 				this.lease = null
 				if (!lease) return
-				const res = await this.releaseLease(lease, action === "restore")
+				const res = await this.releaseLease(lease, action === "restore", true)
 				record.unrestorable = res.unrestorable
 				return
 			}
 			case "hold-decoders":
-				// Awaited: configured decoders are suspended before open-engine / resend-hop retune (§ 10.4).
+				// holdSource registers the key before it awaits suspension. Rollback owns it even on rejection.
+				this.holdingDecoders = true
 				await this.deps.decoders.holdSource(
 					this.sourceId,
 					"tuner-scanning",
 					record.id,
 				)
-				this.holdingDecoders = true
 				return
 			case "release-decoders":
 				if (this.holdingDecoders)
@@ -1783,6 +1851,9 @@ export class JobRunner implements JobDriver {
 				"Spectrum engine has no pipeline",
 				"SCANNER_ENGINE_MISSING",
 			)
+		this.record.plan =
+			this.deps.planAtHeldRate?.(this.record.plan.usableHalfSpanHz) ??
+			this.record.plan
 		this.scheduler = new SweepScheduler(this.record.plan, this.record.spec, {
 			blockSamples: blockSamplesOf(cfg),
 			sampleRateHz: cfg.sampleRateHz,
@@ -1841,30 +1912,33 @@ export class JobRunner implements JobDriver {
 	}
 
 	private async resendHop(): Promise<void> {
-		if (!this.lease || this.hopCentre === null || this.hopIndex === undefined)
-			return
-		await this.tune({
-			type: "tune",
-			hopIndex: this.hopIndex,
-			centreHz: this.hopCentre,
-			gainTenthsDb: this.record.spec.tuner.gainTenthsDb,
-		})
+		if (!this.lease || !this.scheduler) return
+		const plan = this.deps.planAtHeldRate?.(this.record.plan.usableHalfSpanHz)
+		if (plan) {
+			this.record.plan = plan
+			return this.execNow(this.scheduler.restartPlan(plan, this.record.spec))
+		}
+		await this.execNow(this.scheduler.resendVisit())
 	}
 
 	private exec(actions: SchedulerAction[]): void {
 		if (actions.length === 0) return
+		const plan = this.record.plan
 		this.actionChain = this.actionChain
-			.then(() => this.execNow(actions))
+			.then(() => this.execNow(actions, plan))
 			.catch((err: unknown) =>
 				this.log.warn({ err }, "Scheduler action failed"),
 			)
 	}
 
-	private async execNow(actions: SchedulerAction[]): Promise<void> {
+	private async execNow(
+		actions: SchedulerAction[],
+		plan = this.record.plan,
+	): Promise<void> {
 		for (const a of actions) {
 			switch (a.type) {
 				case "tune":
-					await this.tune(a)
+					await this.tune(a, plan)
 					break
 				case "start-probe": {
 					const t = this.tracks.get(a.trackId)
@@ -1898,14 +1972,14 @@ export class JobRunner implements JobDriver {
 
 	private async tune(
 		a: Extract<SchedulerAction, { type: "tune" }>,
+		plan: HopPlan,
 	): Promise<void> {
 		const lease = this.lease
-		if (!lease) return
+		if (!lease || !this.driving) return
+		// These identify the actual tuner write for epoch ownership.
 		this.hopIndex = a.hopIndex
 		this.hopCentre = a.centreHz
 		this.epochOwn = false
-		// Paused: the hop is remembered and sent by the resume's resend-hop.
-		if (!this.driving) return
 		if (
 			this.unprovenSince === null ||
 			this.unprovenHop !== a.hopIndex ||
@@ -1928,6 +2002,7 @@ export class JobRunner implements JobDriver {
 				this.autoResumeGuardActive
 					? () => this.deps.autoResumeReady?.() ?? true
 					: undefined,
+				() => this.record.plan === plan,
 			)
 			this.autoResumeGuardActive = false
 			this.scheduler?.noteTuneAnswered(a.hopIndex)
@@ -1939,6 +2014,11 @@ export class JobRunner implements JobDriver {
 				this.exec(this.scheduler.onTuneSkipped())
 			}
 		} catch (err) {
+			if (err instanceof WaveKitError && err.code === "SCANNER_PLAN_CHANGED") {
+				// Re-read the scheduler's latest visit on the action chain.
+				this.onUntrackedRetune()
+				return
+			}
 			if (err instanceof WaveKitError && err.code === "SCANNER_RESUME_HELD") {
 				this.queueEvent({ type: "rest-write" })
 				return

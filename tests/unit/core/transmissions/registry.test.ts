@@ -201,6 +201,30 @@ describe("TransmissionRegistry", () => {
 		}
 	})
 
+	it("uses the retune time when one of two joined observations is still active", () => {
+		const r = new TransmissionRegistry()
+		const a = r.claim(obs(HZ, 1_000))!
+		const b = r.claim(obs(HZ, 1_100))!
+		expect(b.txId).toBe(a.txId)
+		r.end(a.claimant, 2_000)
+		r.closeSource("src-a", "retune", 8_000, { epochNot: 2 })
+		expect(r.get(a.txId)).toMatchObject({
+			startedAtMs: 1_000,
+			endedAtMs: 8_000,
+			closedAtMs: 8_000,
+			close: "retune",
+			complete: false,
+		})
+	})
+
+	it("does not count the rollover hold as time on air on a forced close", () => {
+		const r = new TransmissionRegistry()
+		const a = r.claim(obs(HZ, 0))!
+		r.end(a.claimant, 1_000, "max-duration")
+		r.closeSource("src-a", "hop", 1_500)
+		expect(r.get(a.txId)).toMatchObject({ endedAtMs: 1_000, closedAtMs: 1_500 })
+	})
+
 	it("closeSource with epochNot keeps entries of that epoch and those without one", () => {
 		const r = new TransmissionRegistry()
 		const keep = r.claim(obs(HZ, 0, { epoch: 3 }))!
@@ -210,6 +234,25 @@ describe("TransmissionRegistry", () => {
 		expect(r.get(keep.txId)!.state).toBe("open")
 		expect(r.get(drop.txId)!.close).toBe("retune")
 		expect(r.get(noEpoch.txId)!.state).toBe("open")
+	})
+
+	it("a backwards digital end is incomplete and a duplicate cannot repair it", () => {
+		const r = new TransmissionRegistry()
+		const first = r.claim(dv(0, 1000))!
+		r.end(first.claimant, 999)
+		const closed = r.get(first.txId)
+		expect(closed).toMatchObject({
+			state: "closed",
+			complete: false,
+			endedAtMs: 1000,
+			closedAtMs: 1000,
+			refusal: "unclean",
+		})
+		const next = r.claim(dv(0, 1010))!
+		r.end(first.claimant, 1050)
+		expect(r.stats().lateWrites).toBe(1)
+		expect(r.get(first.txId)).toEqual(closed)
+		expect(r.get(next.txId)?.state).toBe("open")
 	})
 
 	it("an operator stop closes ended, never complete", () => {
@@ -422,6 +465,30 @@ describe("TransmissionRegistry", () => {
 		expect(r.get(a.txId)!.noAudioReason).toBe("refused:slots")
 		r.attach(a.txId, "rec:scan:d~f.wav")
 		expect(r.get(a.txId)!.noAudioReason).toBeNull()
+	})
+
+	it("reports a recorder noise verdict after the observation closed without reopening it", () => {
+		const r = new TransmissionRegistry()
+		const c = obs(HZ, 1_000)
+		const a = r.claim(c)!
+		r.end(a.claimant, 2_000)
+		const closed = r.get(a.txId)!
+		r.noteRefusal(c.alias, "noise")
+		expect(r.byAlias(c.alias)).toEqual({ ...closed, noAudioReason: "noise" })
+		expect(r.openTxOf(c.alias)).toBeNull()
+		expect(r.stats()).toMatchObject({ bareClosed: 0, closed: 1, lateWrites: 0 })
+		r.attach(a.txId, "rec:scan:d~f.wav")
+		expect(r.get(a.txId)!.noAudioReason).toBeNull()
+	})
+
+	it("does not replace an earlier refusal with a late noise verdict", () => {
+		const r = new TransmissionRegistry()
+		const c = obs(HZ, 0)
+		const a = r.claim(c)!
+		r.noteRefusal(c.alias, "refused:cpu")
+		r.end(a.claimant, 100)
+		r.noteRefusal(c.alias, "noise")
+		expect(r.get(a.txId)!.noAudioReason).toBe("refused:cpu")
 	})
 
 	it("closed entries never change attributes", () => {

@@ -26,7 +26,10 @@ import {
 	RECORDINGS_SCAN_CONCURRENCY,
 } from "@wavekit/api-types"
 import type {
+	ResolvedBandPlanView,
+	RecordingFrequencyGroup,
 	RecordingInventoryItem,
+	RecordingMeasurements,
 	RecordingInventoryKind,
 	RecordingInventoryPage,
 	RecordingInventoryQuery,
@@ -46,10 +49,23 @@ import type { RecordingKeepKey, RecordingProtection } from "./contract.js"
 import {
 	afterCursor,
 	compareEntries,
+	compareRows,
 	encodeCursor,
 	parseInventoryQuery,
+	rankedPage,
 } from "./cursor.js"
-import type { InventoryEntry, NormalisedQuery } from "./cursor.js"
+import type {
+	CursorValue,
+	GroupCursor,
+	InventoryEntry,
+	NormalisedQuery,
+} from "./cursor.js"
+import {
+	addToGroup,
+	channelAnchors,
+	compareGroups,
+	recordingRaster,
+} from "./frequency-groups.js"
 import {
 	SCANNER_DISCOVERY_ID,
 	SCANNER_RECORDING_ID,
@@ -60,6 +76,11 @@ import {
 	dvCallDecoderOf,
 	startedAtLocalFromName,
 } from "./names.js"
+import {
+	boundCall,
+	decoderHint,
+	verifyBoundAudio,
+} from "../dv-recorder/binding.js"
 import { parseRiffDurationMs } from "./riff.js"
 import type { CopyFacts } from "../scanner/store/copy-facts.js"
 import {
@@ -265,6 +286,10 @@ export interface RecordingInventoryOptions {
 	 * index answers only a link whose call row proves its call clear (callLinkAdmits).
 	 */
 	activityEventId?: (key: string) => string | null
+	/** A current refusal overrides even a proven Keep. Absence permits the Keep fallback. */
+	recordingLinkRefused?: (key: string) => boolean
+	/** From the same in-memory Activity link as activityEventId. */
+	recordingMeasurements?: (key: string) => RecordingMeasurements | undefined
 	/**
 	 * Whether a stored call row that proves its call clear links this `dsd~` key (the per-call
 	 * file gate, read at list and open time, memory only). Default: activityEventId answers a row
@@ -287,6 +312,7 @@ export interface OpenedRecording {
 export interface RecordingInventory {
 	list(
 		query: RecordingInventoryQuery | unknown,
+		plan?: ResolvedBandPlanView,
 	): Promise<RecordingInventoryPage>
 	/** The absolute path of an eligible recording, or null. Never throws. */
 	resolve(id: string): Promise<string | null>
@@ -359,9 +385,8 @@ export interface RecordingInventory {
 	/** Merges: these folders' owner or frequency changed (no file changed). */
 	ownersChanged?(folderIds: readonly string[]): void
 	/**
-	 * Activity link changes (ActivityLinkEvent.recordingId of each): an indexed per-call file
-	 * whose link came, went or changed verdict is listed or hidden from now on (callFileLinked
-	 * reads the link at list time), so each one counts as changed and the revision bumps
+	 * Activity link changes (ActivityLinkEvent.recordingId of each) can change a call's
+	 * visibility or a scanner file's measurements. Each indexed file bumps the revision
 	 * (`recordings:changed`). Memory only; at most RECORDINGS_LINK_CHANGES_MAX keys read.
 	 */
 	linksChanged?(keys: readonly string[]): void
@@ -454,9 +479,6 @@ interface IndexedEntry extends InventoryEntry {
 	key: RecordingKeepKey | null
 	/** In the sorted view (the winner of its id). */
 	listed: boolean
-	/** The `q` text for `hayHz` (cached: rebuilt only when the owner's frequency changed). */
-	hay?: string
-	hayHz?: number | null
 	folder: string
 	name: string
 	rank: number
@@ -509,21 +531,24 @@ interface Owner {
 }
 
 /** Lower-cased text the `q` filter searches: never the opaque id. */
-function haystack(it: RecordingInventoryItem, hz: number | null): string {
+function matchesText(
+	it: RecordingInventoryItem,
+	hz: number | null,
+	text: string,
+): boolean {
+	if (it.kind.includes(text)) return true
+	// Integer Hz already give at most six fractional MHz digits.
 	const mhz =
 		hz === null
 			? ""
-			: (hz / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "")
-	return [
-		it.talkgroup ?? "",
-		it.source ?? "",
-		it.decoderId ?? "",
-		it.kind,
-		it.startedAtLocal ?? "",
-		mhz,
-	]
-		.join(" ")
+			: Number.isSafeInteger(hz)
+				? String(hz / 1e6)
+				: (hz / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "")
+	if (mhz.includes(text)) return true
+	// Keep spaces between fields searchable, including around missing fields.
+	return `${it.talkgroup ?? ""} ${it.source ?? ""} ${it.decoderId ?? ""} ${it.kind} ${it.startedAtLocal ?? ""} ${mhz}`
 		.toLowerCase()
+		.includes(text)
 }
 
 const SKIP_CODES = new Set(["ENOENT", "ELOOP", "ENOTDIR"])
@@ -574,11 +599,12 @@ function isCallKind(kind: RecordingInventoryKind): boolean {
  * Whether a file of this name in a folder of this kind may be listed or opened. dsd-fme's own
  * per-call files carry their protocol in the name: one that is not recordable (DMR while DMR
  * recordings are off, or no or an unknown protocol) is neither listed nor opened, and stays on
- * disk under the usual retention. The dv call recorder's files are served only while
- * DV_CALL_RECORDINGS_SERVED is on (off: no call tap feeds it yet, so nothing checked its calls).
+ * disk under the usual retention. Only bound app files are served. DV_CALL_RECORDINGS_SERVED
+ * applies to legacy files that have no proof of ownership.
  */
 function callFileServable(kind: RecordingInventoryKind, name: string): boolean {
-	if (kind === "dv-call") return DV_CALL_RECORDINGS_SERVED
+	if (kind === "dv-call")
+		return boundCall(name) !== null || DV_CALL_RECORDINGS_SERVED
 	return kind !== "dsd-fme-call" || dsdFmeCallRecordable(name)
 }
 
@@ -592,6 +618,7 @@ function dsdNameRefused(name: string): boolean {
 	return (
 		dsdId(0, name) !== null &&
 		!callFileServable("dsd-fme-call", name) &&
+		!boundCall(name) &&
 		(!DV_CALL_RECORDINGS_SERVED || dvCallDecoderField(name) === null)
 	)
 }
@@ -744,8 +771,13 @@ export function createRecordingInventory(
 	function dvCallDecoder(name: string): string | null {
 		const field = dvCallDecoderField(name)
 		const ids = options.dvCallDecoderIds
-		if (field === null || ids === undefined || ids === null) return null
+		if (!ids) return null
 		try {
+			const bound = boundCall(name)
+			if (bound) {
+				const matches = ids().filter(id => decoderHint(id) === bound.decoder)
+				return matches.length === 1 ? matches[0]! : null
+			}
 			return dvCallDecoderOf(field, ids())
 		} catch {
 			return null
@@ -882,7 +914,8 @@ export function createRecordingInventory(
 	): Promise<RecordingStats | null> {
 		try {
 			const hst = await sem.run(() => h.stat())
-			if (!settledFile(hst, at)) return null
+			const bound = boundCall(loc.name)
+			if (!settledFile(hst, bound ? Infinity : at)) return null
 			if (
 				expected &&
 				(hst.dev !== expected.dev ||
@@ -896,6 +929,8 @@ export function createRecordingInventory(
 			const rst = await sem.run(() => fs.stat(real))
 			if (rst.dev !== hst.dev || rst.ino !== hst.ino) return null
 			for (const dir of loc.dirs) if (!(await isRealDir(dir))) return null
+			if (bound && !(await verifyBoundAudio(h, hst.size, bound.audio)))
+				return null
 			return hst
 		} catch (err) {
 			if (isSkip(err)) return null
@@ -973,7 +1008,7 @@ export function createRecordingInventory(
 	let revision = 0
 	/**
 	 * The listed entries, newest first, kept sorted incrementally (binary-search insert and
-	 * remove): a change costs one splice, a listing never sorts. One entry per id (the lowest
+	 * remove): a change costs one splice, the default listing never sorts. One entry per id (the lowest
 	 * rank, dv before analog); `byId` holds every indexed copy of an id.
 	 */
 	const view: View = {
@@ -1615,7 +1650,7 @@ export function createRecordingInventory(
 			dropFile(state, name)
 			return
 		}
-		if (st.mtimeMs > at - RECORDINGS_IN_PROGRESS_MS) {
+		if (st.mtimeMs > at - RECORDINGS_IN_PROGRESS_MS && !boundCall(name)) {
 			// Still being written: listed once it settled (a timer and every listing re-check it).
 			dropFile(state, name)
 			setPending(state, name, st.mtimeMs + RECORDINGS_IN_PROGRESS_MS)
@@ -1992,7 +2027,7 @@ export function createRecordingInventory(
 	 * row pruned); a keep made before that record exists admits nothing on its own until the
 	 * one-time stamp (stampKeptCalls) records the verdict while its link still admits it.
 	 *
-	 * Bound: memory only, one Map read per call; a listing reads at most one per catalogue entry
+	 * Bound: memory only, with a second lookup for a proven Keep without an admitted link
 	 * (RECORDINGS_CATALOGUE_MAX = 50 000 O(1) reads, a few ms), an open or a resolve one per
 	 * dsd-fme source (one per configured decoder). No Activity query, no fs call.
 	 */
@@ -2000,7 +2035,10 @@ export function createRecordingInventory(
 		if (key === null || !key.startsWith("dsd~")) return false
 		if (callLinkAdmitted(key)) return true
 		try {
-			return options.protection?.isCallClearKept?.(key) === true
+			return (
+				options.protection?.isCallClearKept?.(key) === true &&
+				!options.recordingLinkRefused?.(key)
+			)
 		} catch {
 			return false
 		}
@@ -2087,16 +2125,23 @@ export function createRecordingInventory(
 			}
 			return group.get(e) ?? null
 		}
+		const callOf = (e: IndexedEntry) =>
+			e.item.kind === "dv-call" && e.key !== null
+				? options.recordingMeasurements?.(e.key)
+				: undefined
 		const itemOf = (
 			e: IndexedEntry,
 			kept: boolean | undefined,
 		): RecordingInventoryItem => {
 			const owner = e.discoveryId === null ? null : ownerOf(e.discoveryId)
+			const call = callOf(e)
 			const item: RecordingInventoryItem = {
 				...e.item,
 				// In whole Hz, rounded as the Activity row's channel is (activityChannelOf).
 				frequencyHz:
-					owner?.frequencyHz == null ? null : Math.round(owner.frequencyHz),
+					owner?.frequencyHz == null
+						? (call?.frequencyHz ?? null)
+						: Math.round(owner.frequencyHz),
 				key: e.key ?? e.item.id,
 				ownerDiscoveryId: owner?.id ?? null,
 			}
@@ -2106,9 +2151,9 @@ export function createRecordingInventory(
 				item.part = at?.part ?? null
 				item.parts = at?.parts ?? null
 			}
-			// What the recorder knew at the finish (the receipt), unknown for every other kind.
+			// A call starts at the exact instant in its binding. Analog files use their receipt.
 			const receipt = e.item.kind === "scanner-analog" ? e.receipt : null
-			item.startedAt = receipt?.startedAt ?? null
+			item.startedAt = receipt?.startedAt ?? call?.startedAt ?? null
 			item.observationId = receipt?.observationId ?? null
 			item.speech = receipt?.speech ?? "unchecked"
 			item.keptBy = receipt?.keptBy ?? null
@@ -2117,6 +2162,9 @@ export function createRecordingInventory(
 			if (e.item.kind === "scanner-analog") {
 				item.txId = receipt?.facts?.txId ?? null
 				item.copyOf = copyOfEntry(e)
+				const measured = options.recordingMeasurements?.(item.key ?? item.id)
+				if (measured?.content) item.content = measured.content
+				if (measured?.signal) item.signal = { ...measured.signal }
 			}
 			if (kept !== undefined) item.kept = kept
 			if (eventIdOf !== undefined) {
@@ -2131,7 +2179,7 @@ export function createRecordingInventory(
 			}
 			return item
 		}
-		return { ownerOf, keptOf, itemOf }
+		return { ownerOf, keptOf, itemOf, callOf }
 	}
 
 	/** The listed, non-copy root entry of `key`, or null. */
@@ -2196,20 +2244,27 @@ export function createRecordingInventory(
 		return n
 	}
 
-	function page(q: NormalisedQuery): RecordingInventoryPage {
+	function page(
+		q: NormalisedQuery,
+		plan?: ResolvedBandPlanView,
+	): RecordingInventoryPage {
 		const v = currentView()
 		const protection = options.protection
 		const counts = newCounts()
-		const { ownerOf, keptOf, itemOf } = itemReader(counts)
+		const { ownerOf, keptOf, itemOf, callOf } = itemReader(counts)
 		const hzOf = (e: IndexedEntry): number | null =>
 			e.discoveryId === null
-				? null
+				? (callOf(e)?.frequencyHz ?? null)
 				: (ownerOf(e.discoveryId)?.frequencyHz ?? null)
 		const wanted =
 			q.discoveryId === null
 				? null
 				: { id: q.discoveryId, owner: ownerOf(q.discoveryId)?.id ?? null }
-		const keep = (e: IndexedEntry, kept: boolean | undefined): boolean => {
+		const keep = (
+			e: IndexedEntry,
+			kept: boolean | undefined,
+			hz: number | null,
+		): boolean => {
 			const it = e.item
 			if (q.kind !== null && it.kind !== q.kind) return false
 			if (q.decoderId !== null && it.decoderId !== q.decoderId) return false
@@ -2218,8 +2273,6 @@ export function createRecordingInventory(
 			if (q.sinceMs !== null && e.mtimeMs < q.sinceMs) return false
 			if (q.untilMs !== null && e.mtimeMs > q.untilMs) return false
 			if (q.kept !== null && (kept === true) !== q.kept) return false
-			// A copy the user kept is never hidden: Kept is the user's word on that file.
-			if (!q.copies && kept !== true && copyOfEntry(e) !== null) return false
 			if (wanted !== null) {
 				if (e.discoveryId === null) return false
 				if (
@@ -2229,14 +2282,12 @@ export function createRecordingInventory(
 					return false
 			}
 			if (q.minHz !== null || q.maxHz !== null) {
-				const hz = hzOf(e)
 				if (hz === null) return false
 				if (q.minHz !== null && hz < q.minHz) return false
 				if (q.maxHz !== null && hz > q.maxHz) return false
 			}
-			// The channel scopes match on the channel frequency: the owner's, in whole Hz.
+			// The channel scopes match in whole Hz.
 			if (q.channelHz !== null || q.nearHz !== null) {
-				const hz = hzOf(e)
 				if (hz === null) return false
 				const channel = Math.round(hz)
 				if (q.channelHz !== null && channel !== q.channelHz) return false
@@ -2246,17 +2297,24 @@ export function createRecordingInventory(
 				)
 					return false
 			}
-			if (q.q !== null) {
-				const hz = hzOf(e)
-				if (e.hay === undefined || e.hayHz !== hz) {
-					e.hay = haystack(it, hz)
-					e.hayHz = hz
-				}
-				if (!e.hay.includes(q.q)) return false
-			}
-			return true
+			return q.q === null || matchesText(it, hz, q.q)
 		}
-		const selected: { e: IndexedEntry; kept: boolean | undefined }[] = []
+		type Row = { e: IndexedEntry; kept: boolean | undefined }
+		const selected: Row[] = []
+		const grouping = q.groupSort !== null || q.groupHz !== null
+		const ranked =
+			q.sort !== "date" || q.groupHz !== null
+				? rankedPage<CursorValue, Row>(q.limit, q.cursor, compareRows)
+				: null
+		const groups = new Map<number | null, RecordingFrequencyGroup>()
+		const summary =
+			q.groupSort === null
+				? null
+				: rankedPage<GroupCursor, RecordingFrequencyGroup>(
+						q.limit,
+						q.groupCursor,
+						compareGroups,
+					)
 		/** With `nearHz`: matches per channel frequency (matchedByChannel). */
 		const byChannel = q.nearHz === null ? null : new Map<number, number>()
 		let matched = 0
@@ -2270,6 +2328,8 @@ export function createRecordingInventory(
 		let hiddenBytes = 0
 		const hiddenByKind = { "dsd-fme-call": 0, "dv-call": 0 }
 		const filtered =
+			grouping ||
+			ranked !== null ||
 			callFiles > 0 ||
 			q.kind !== null ||
 			q.decoderId !== null ||
@@ -2318,9 +2378,54 @@ export function createRecordingInventory(
 			}
 			more = end < n
 		} else {
-			for (let i = 0; i < n; i++) {
-				const e = v.entries[i]
-				if (e === undefined) continue
+			const raster = recordingRaster(plan)
+			const channels = new Map<number, number | null>()
+			const offGrid: number[] = []
+			const pending: (Row & { hz: number })[] = []
+			const select = (
+				e: IndexedEntry,
+				kept: boolean | undefined,
+				hz: number | null,
+				channel: number | null,
+			) => {
+				if (q.groupHz !== null && (channel ?? "unknown") !== q.groupHz) return
+				matched++
+				if (byChannel && hz !== null)
+					byChannel.set(hz, (byChannel.get(hz) ?? 0) + 1)
+				if (summary) {
+					const content =
+						e.item.kind === "scanner-analog"
+							? options.recordingMeasurements?.(e.key ?? e.item.id)?.content
+							: undefined
+					addToGroup(groups, channel, e.item, kept, content)
+				} else if (ranked) {
+					const m = e.mtimeMs
+					const i = e.item.id
+					ranked.offer(
+						q.sort === "date"
+							? { m, i }
+							: {
+									m,
+									i,
+									s: q.sort,
+									v: q.sort === "frequency" ? hz : e.item.durationMs,
+								},
+						{ e, kept },
+					)
+				} else if (afterCursor(e, q.cursor)) {
+					if (selected.length < q.limit) selected.push({ e, kept })
+					else more = true
+				}
+			}
+			const needsHz =
+				grouping ||
+				q.sort === "frequency" ||
+				q.nearHz !== null ||
+				q.channelHz !== null ||
+				q.minHz !== null ||
+				q.maxHz !== null ||
+				q.q !== null
+			for (const e of v.entries) {
 				if (!entryShown(e)) {
 					hidden++
 					hiddenBytes += e.item.bytes
@@ -2330,27 +2435,61 @@ export function createRecordingInventory(
 				}
 				const kept = keptOf(e)
 				if (kept === true) keptTotal++
-				if (!keep(e, kept)) continue
-				matched++
-				if (byChannel !== null) {
-					// keep() matched it on its channel: hzOf is known (owners are cached).
-					const channel = Math.round(hzOf(e) ?? 0)
-					byChannel.set(channel, (byChannel.get(channel) ?? 0) + 1)
-				}
-				if (!afterCursor(e, q.cursor)) continue
-				if (selected.length < q.limit) selected.push({ e, kept })
-				else more = true
+				else if (!q.copies && copyOfEntry(e) !== null) continue
+				const raw = needsHz ? hzOf(e) : null
+				const hz = raw === null ? null : Math.round(raw)
+				// Establish fallback anchors before search, using only eligible files.
+				if (grouping && hz !== null) {
+					let centre = channels.get(hz)
+					if (centre === undefined) {
+						centre = raster(hz)
+						channels.set(hz, centre)
+						if (centre === null) offGrid.push(hz)
+					}
+					if (!keep(e, kept, raw)) continue
+					if (centre === null) pending.push({ e, kept, hz })
+					else select(e, kept, hz, centre)
+				} else if (keep(e, kept, raw)) select(e, kept, hz, null)
+			}
+			if (pending.length) {
+				channelAnchors(offGrid, channels)
+				for (const { e, kept, hz } of pending)
+					select(e, kept, hz, channels.get(hz)!)
+			}
+			if (summary && q.groupSort) {
+				for (const group of groups.values())
+					summary.offer(
+						{
+							g: q.groupSort,
+							h: group.frequencyHz,
+							v:
+								q.groupSort === "latest"
+									? Date.parse(group.latest)
+									: q.groupSort === "count"
+										? group.count
+										: 0,
+						},
+						group,
+					)
 			}
 		}
 		const last = selected[selected.length - 1]
-		const items = selected.map(({ e, kept }) => itemOf(e, kept))
+		const items = (ranked?.values() ?? selected).map(({ e, kept }) =>
+			itemOf(e, kept),
+		)
 		if (counts.lookupErrors > 0) logSkipped(counts)
 		return {
 			items,
-			nextCursor:
-				more && last
-					? encodeCursor({ m: last.e.mtimeMs, i: last.e.item.id })
-					: null,
+			...(summary
+				? { groups: summary.values(), matchedGroups: groups.size }
+				: {}),
+			nextCursor: summary
+				? summary.nextCursor()
+				: ranked
+					? ranked.nextCursor()
+					: more && last
+						? encodeCursor({ m: last.e.mtimeMs, i: last.e.item.id })
+						: null,
 			scannedFiles: v.entries.length - hidden,
 			truncated: cutoff !== null || foldersTruncated || namesTruncated,
 			scannedAt: new Date(lastFullAt ?? startedAt).toISOString(),
@@ -2486,7 +2625,11 @@ export function createRecordingInventory(
 			const work: [string, string][] = []
 			for (const name of listed.names) {
 				if (state.files.has(name) || state.pending.has(name)) continue
-				if (name.slice(0, CALL_STAMP_LENGTH) < newest) continue
+				if (
+					spec.kind !== "dv-call" &&
+					name.slice(0, CALL_STAMP_LENGTH) < newest
+				)
+					continue
 				const id = idFor(spec, name, counts)
 				if (id !== null) work.push([name, id])
 			}
@@ -2631,7 +2774,10 @@ export function createRecordingInventory(
 		at: number,
 	): Promise<Location | null> {
 		for (const loc of await locations(id)) {
-			if (await eligibleStats(loc.file, at, null)) return loc
+			if (
+				await eligibleStats(loc.file, boundCall(loc.name) ? Infinity : at, null)
+			)
+				return loc
 		}
 		return null
 	}
@@ -2674,7 +2820,7 @@ export function createRecordingInventory(
 	}
 
 	return {
-		async list(query) {
+		async list(query, plan) {
 			const q = parseInventoryQuery(query)
 			if (q === null)
 				throw new RecordingInventoryError("RECORDINGS_QUERY_INVALID")
@@ -2687,7 +2833,7 @@ export function createRecordingInventory(
 			}
 			settleDue()
 			await settle()
-			return page(q)
+			return page(q, plan)
 		},
 
 		async resolve(id) {
@@ -2802,14 +2948,13 @@ export function createRecordingInventory(
 		},
 
 		linksChanged(keys) {
-			// A per-call file's link decides whether it is listed (callFileLinked): a link that
-			// came or went for an indexed `dsd~` file changes the listing, so the revision bumps.
+			// A link controls call visibility and supplies scanner measurements. Either changes the listing.
 			let n = 0
 			try {
 				for (const key of keys.slice(0, RECORDINGS_LINK_CHANGES_MAX))
 					if (
 						typeof key === "string" &&
-						key.startsWith("dsd~") &&
+						(key.startsWith("dsd~") || key.startsWith("scan:")) &&
 						(byKey.get(key)?.size ?? 0) > 0
 					)
 						n++

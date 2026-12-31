@@ -53,6 +53,35 @@ describe("cursor codec", () => {
 			i: ID,
 		})
 	})
+	it("keeps the original date cursor and binds new cursors to their order and page type", () => {
+		const old = b64({ m: 5, i: ID })
+		expect(encodeCursor({ m: 5, i: ID })).toBe(old)
+		expect(parseInventoryQuery({ cursor: old, sort: "date" })?.cursor).toEqual({
+			m: 5,
+			i: ID,
+		})
+		expect(parseInventoryQuery({ cursor: old, sort: "duration" })).toBeNull()
+		const cursor = encodeCursor({ m: 5, i: ID, s: "duration", v: null })
+		expect(parseInventoryQuery({ cursor, sort: "duration" })?.cursor).toEqual({
+			m: 5,
+			i: ID,
+			s: "duration",
+			v: null,
+		})
+		expect(parseInventoryQuery({ cursor })).toBeNull()
+		expect(parseInventoryQuery({ cursor, groupBy: "frequency" })).toBeNull()
+		const grouped = encodeCursor({ g: "count", v: 3, h: null })
+		expect(
+			parseInventoryQuery({
+				cursor: grouped,
+				groupBy: "frequency",
+				sort: "count",
+			})?.groupCursor,
+		).toEqual({ g: "count", v: 3, h: null })
+		expect(
+			parseInventoryQuery({ cursor: grouped, groupBy: "frequency" }),
+		).toBeNull()
+	})
 	it("refuses bad input", () => {
 		expect(decodeCursor("A".repeat(513))).toBeNull()
 		expect(decodeCursor("ab+/=")).toBeNull()

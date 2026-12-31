@@ -33,12 +33,6 @@ import {
 	cardPlace as defaultCardPlace,
 	type CardPlaceStore,
 } from "./card-place.ts"
-import { DrawerGrip } from "./DrawerGrip.tsx"
-import {
-	drawerWidths as defaultDrawerWidths,
-	wantedDrawerW,
-	type DrawerWidthStore,
-} from "./drawer-width.ts"
 import { Drawer } from "../ui/Drawer.tsx"
 import { Icon } from "../ui/Icon.tsx"
 import { Skeleton } from "../ui/Skeleton.tsx"
@@ -129,11 +123,12 @@ export interface ShellProps {
 	store?: ShellStore
 	/** Where the tuned card sits (wanted anchor, remembered per browser, and the live drag). */
 	cardStore?: CardPlaceStore
-	/** Each drawer's wanted width (resized from its left edge, remembered per browser). */
-	drawerWidthStore?: DrawerWidthStore
 }
 
 export { CARD_GLIDE_MARGIN_MS, CARD_GLIDE_MS } from "./glide-hold.ts"
+
+/** The room the rounded inner corner between a drawer and its pane takes (shell.css, .wk-shell-pane-fillet). */
+const PANE_FILLET = 16
 
 const reducedMotion = () =>
 	typeof window !== "undefined" &&
@@ -242,11 +237,8 @@ export function Shell({
 	card,
 	store = shellStore,
 	cardStore = defaultCardPlace,
-	drawerWidthStore = defaultDrawerWidths,
 }: ShellProps) {
 	const state = useShell(store)
-	const widths = useStore(drawerWidthStore)
-	const [resizing, setResizing] = useState(false)
 	// The shell follows the anchor and every drag move so the plot exclusions, panel yielding and
 	// glide on release all use the current card rectangle.
 	const cardAt = useStore(cardStore, s => s.at)
@@ -418,7 +410,6 @@ export function Shell({
 			drawerShown && state.drawer
 				? {
 						id: state.drawer,
-						wantedW: wantedDrawerW(widths, state.drawer),
 						expanded,
 						pane:
 							pane && !expanded
@@ -658,6 +649,23 @@ export function Shell({
 		if (paneOn) paneBox.current?.focus({ preventScroll: true })
 	}, [paneOn])
 	const pushedOn = drawerShown && pushed && pane !== null
+	// one surface: the drawer's left corners the pane stands flush with are square, and where the drawer runs on past
+	// the pane the corner between the two is rounded
+	const corners = (["top", "bottom"] as const).map(at => {
+		if (!paneOn || !L.pane || !L.drawer) return { at, past: null }
+		const past =
+			at === "top"
+				? L.pane.y - L.drawer.y
+				: L.drawer.y + L.drawer.h - L.pane.y - L.pane.h
+		return { at, past }
+	})
+	const cornersWhere = (test: (past: number) => boolean) =>
+		corners
+			.filter(c => c.past !== null && test(c.past))
+			.map(c => c.at)
+			.join(" ") || undefined
+	const joinedCorners = cornersWhere(past => past === 0)
+	const filletCorners = cornersWhere(past => past >= PANE_FILLET)
 	useEffect(() => {
 		if (pushedOn) drawerBox.current?.focus({ preventScroll: true })
 	}, [pushedOn])
@@ -705,7 +713,7 @@ export function Shell({
 
 	const DrawerContent = state.drawer ? DRAWER_CONTENT[state.drawer] : null
 	const PaneContent = pane?.Content ?? null
-	// the plot's part keeps its identity while its contents hold (a grip move or a resize tick that leaves the plot's
+	// the plot's part keeps its identity while its contents hold (a resize tick that leaves the plot's
 	// numbers alone does not re-render the plot)
 	const plotPart = useRef<Layout["plot"] | null>(null)
 	plotPart.current = stablePlot(plotPart.current, L.plot)
@@ -715,7 +723,6 @@ export function Shell({
 			ref={root}
 			className="wk-shell"
 			data-view={state.view}
-			data-resizing={resizing || undefined}
 			// what the layout lets wait now and holds for a glide (read by ui-check: an island missing from the screen
 			// must be listed here)
 			data-wk-waiting={
@@ -819,6 +826,7 @@ export function Shell({
 					data-shape={d.shape}
 					data-full={d.shape === "column" || undefined}
 					data-pane={paneOn || pushedOn || undefined}
+					data-joined={joinedCorners}
 					data-expanded={expanded || undefined}
 					data-held={heldSet.has("drawer") || undefined}
 					{...slotAttrs("drawer", d)}
@@ -858,6 +866,7 @@ export function Shell({
 					rect={L.pane}
 					label={pane.label}
 					held={heldSet.has("pane")}
+					fillet={filletCorners}
 				>
 					<Suspense
 						fallback={
@@ -869,19 +878,6 @@ export function Shell({
 						<PaneContent mode="pane" onHide={hidePane} />
 					</Suspense>
 				</PaneSlot>
-			)}
-
-			{drawerShown && d && L.grip && !pushedOn && state.drawer && (
-				<DrawerGrip
-					id={state.drawer}
-					name={DRAWER_TITLE[state.drawer]}
-					store={drawerWidthStore}
-					width={d.w}
-					maxW={d.maxW}
-					rect={L.grip}
-					onResizing={setResizing}
-					held={heldSet.has("grip")}
-				/>
 			)}
 
 			{L.find && (

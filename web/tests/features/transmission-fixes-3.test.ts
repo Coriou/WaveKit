@@ -17,10 +17,7 @@ import { createServices, type AppServices } from "../../src/app/services.ts"
 import type { ApiClient } from "../../src/data/api-client.ts"
 import { recordStarts } from "../../src/features/activity/row-time.ts"
 import { RecordingsDrawer } from "../../src/features/recordings/RecordingsDrawer.tsx"
-import type {
-	TransmissionDto,
-	TransmissionTone,
-} from "../../src/features/transmission/contract.ts"
+import type { TransmissionTone } from "../../src/features/transmission/contract.ts"
 import { parseFacts } from "../../src/features/transmission/contract.ts"
 import {
 	cachedTransmission,
@@ -39,9 +36,8 @@ import {
 	transmissionNav,
 } from "../../src/features/transmission/nav.ts"
 import {
-	knownRows,
+	detailFacts,
 	playAllQueue,
-	transmissionIcon,
 } from "../../src/features/transmission/TransmissionView.tsx"
 import {
 	NOT_MEASURED_WORDS,
@@ -194,7 +190,7 @@ describe("B1. an empty live tone reading is not measured", () => {
 			{ event: summary.eventId },
 			{ api, summary },
 		)
-		expect(knownRows(t).find(r => r.term === "Tone")?.value).toBe(
+		expect(detailFacts(t).find(r => r.term === "Tone")?.value).toBe(
 			"Not measured",
 		)
 	})
@@ -255,7 +251,7 @@ describe("M2. the recorder's tone follows keptBy", () => {
 				optionalMs: 50,
 			},
 		)
-		expect(knownRows(t).find(r => r.term === "Tone")?.value).toBe(
+		expect(detailFacts(t).find(r => r.term === "Tone")?.value).toBe(
 			"A tone was heard (not stored)",
 		)
 	})
@@ -277,84 +273,6 @@ describe("M2. the recorder's tone follows keptBy", () => {
 		})
 		for (const hint of Object.values(NOT_MEASURED_WORDS))
 			expect(hint).not.toMatch(/steady/)
-	})
-})
-
-function dto(over: Partial<TransmissionDto>): TransmissionDto {
-	return {
-		id: null,
-		refs: {
-			recordingKeys: [],
-			eventIds: [],
-			observationId: null,
-			discoveryId: null,
-			ownerDiscoveryId: null,
-			operationId: null,
-		},
-		kind: "voice-analog",
-		recordingKind: null,
-		protocol: "analog-nfm",
-		sourceId: null,
-		channel: { hz: 145_562_500, measuredHz: null, name: null },
-		startedAt: null,
-		endedAt: null,
-		durationMs: 8000,
-		close: null,
-		part: null,
-		tone: null,
-		identity: null,
-		signal: null,
-		verdict: { speech: "unchecked", keptBy: null, itemCut: null },
-		admission: null,
-		artefacts: [],
-		noAudioReason: null,
-		group: null,
-		sameTime: null,
-		channelSummary: null,
-		gone: [],
-		raw: { recording: null, activity: null, facts: null, observation: null },
-		...over,
-	}
-}
-
-describe("M3. the header tile carries the kind's icon", () => {
-	it("the Recordings rows' icon for its recording's kind; none for a live transmission", () => {
-		expect(transmissionIcon(dto({ recordingKind: "scanner-analog" }))).toBe(
-			"scan",
-		)
-		expect(transmissionIcon(dto({ recordingKind: "dsd-fme-call" }))).toBe(
-			"voice",
-		)
-		const audio = {
-			kind: "audio" as const,
-			id: "r1",
-			inventoryId: null,
-			bytes: 0,
-			durationMs: null,
-			state: "kept",
-			kept: null,
-			expiresAt: null,
-		}
-		expect(
-			transmissionIcon(dto({ kind: "voice-digital", artefacts: [audio] })),
-		).toBe("voice")
-		expect(transmissionIcon(dto({}))).toBeNull()
-	})
-
-	it("the loader names the kind, and the tile is never empty", async () => {
-		const { api } = scripted(() =>
-			json(404, { error: { code: "NOT_FOUND", message: "x" } }),
-		)
-		const t = await loadTransmission(
-			{ recording: KEY },
-			{ api, recordings: () => [item()], optionalMs: 50 },
-		)
-		expect(t.recordingKind).toBe("scanner-analog")
-		const view = src("features/transmission/TransmissionView.tsx")
-		expect(view).not.toContain(
-			'<span className="wk-tile" data-tone="accent" aria-hidden="true" />',
-		)
-		expect(view).toContain("<RecIcon name={icon} />")
 	})
 })
 
@@ -530,7 +448,7 @@ describe("m10. AM never gets a Tone row", () => {
 		)
 		expect(t.tone).toBeNull()
 		expect(t.protocol).toBe("analog-am")
-		expect(knownRows(t).some(r => r.term === "Tone")).toBe(false)
+		expect(detailFacts(t).some(r => r.term === "Tone")).toBe(false)
 	})
 
 	it("the title says AM when the row has no Modulation field", () => {
@@ -617,7 +535,7 @@ describe("m12. Keep gets the known kept value", () => {
 		)
 		expect(fromRow.artefacts[0]?.kept).toBeNull()
 		expect(src("features/transmission/TransmissionView.tsx")).toContain(
-			"kept={state.t.artefacts[0]?.kept ?? null}",
+			"kept={audio.kept}",
 		)
 	})
 })

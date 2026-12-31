@@ -22,6 +22,100 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
 - Retune latency: `WAVEKIT_MOCK_RETUNE_MS=<ms>` delays each `POST /api/tuner/:sourceId/frequency`
   before it takes effect and answers (`retuneMs`), to try dragging the spectrum past the capture
   as on a real receiver (about 300 ms to the first frame at the new centre, ROADMAP §8).
+- Band navigation knobs, beside `retuneMs`; all off by default, so the mock behaves as without them:
+  - `WAVEKIT_MOCK_FRAME_LAG_MS=<ms>` (`frameLagMs`): after a frequency write, frames keep the centre
+    and epoch from before it for that long (frames in flight on a slow link).
+  - `WAVEKIT_MOCK_CENTRE_ERROR_SHARE=<0–1>` (`centreErrorShare`): that share of the frames in the
+    300 ms after a write carry the new centre over bins from the old one (rows drawn at the wrong
+    frequency), keeping the frame's trust. A seeded generator picks them, so a run repeats.
+  - `WAVEKIT_MOCK_SECOND_ACTOR=<everyMs>:<stepHz>` (`secondActor`): another client retunes the
+    receiver every `everyMs` by `stepHz`, up and down in turn.
+  - `WAVEKIT_MOCK_SCAN_HOPS=<hz>,<hz>,…@<dwellMs>` (`scanHops`): the scanner hops the receiver through
+    those frequencies, one every `dwellMs`, as scanner writes.
+
+  - `frameLog` (`buildMockServer()` and `setNavKnobs()` only): logs the frames around each write with
+    `centreErrorShare` off too, the ground truth that no row was mislabelled. The scenarios turn it on.
+
+  `setNavKnobs()` on the server from `buildMockServer()` changes any of them, `retuneMs` included,
+  while it runs. While `centreErrorShare` or `frameLog` is on, the mock also logs every frame it sends in
+  a write's 300 ms window and the first one after it; `takeNavFrames()` returns and clears that log (the
+  ground truth for the trace's mislabelled metrics).
+
+- Band navigation scenarios: `node scripts/ui-check.mjs --scenario=all --retune-ms=50,250,400` runs
+  `drag-3-spans`, `drag-inside-zoomed`, `pinch`, `wheel-zoom`, `needle-drag-edge`,
+  `external-retune-mid-drag`, `click-near-edge`, `step-across-edge` and `tuner-island-jump` on this
+  mock. `retune-100`, named on its own (not in `all`), sets this browser's click-to-tune to move the
+  centre and clicks the plot 100 times (`--retune-count=<n>`), each 50–500 kHz from the last on a seeded
+  walk kept within 1 MHz of the start centre, waiting up to 3 s for each capture (`--scenario=<name>,…` picks some; `--frame-lag-ms=<ms>`, `--centre-error-share=<0–1>`,
+  `--second-actor=<everyMs>:<stepHz>` and `--scan-hops=<hz>,<hz>,…@<dwellMs>` set the knobs above for
+  the whole run). Each reloads the
+  page on the default tuning, drives the plot with pointer events at 120 Hz, and records every
+  animation frame with `window.__wavekit.navTrace` (dev builds only, `web/src/plot/nav-trace.ts`):
+  the view, the live span, the tuned frequency, the pointer, the tuning writes sent, every draw the
+  spectrum worker echoed since the previous frame (with the tuning trust of the newest frame meta then),
+  the frame's `tuningTrust`, the gestures (pointer-up and key presses, at their events' time stamps) and the
+  Plot's React commits. The report's `scenarios` section holds the
+  metrics per scenario and latency: anchor drift, release delta, camera steps outside pointer
+  motion, camera steps during a needle drag (`stillDragCameraStepPxMax`, where the view should stay
+  put), discontinuities, tuning writes during a pan (`tuneCommandsDuringPan`, while the pointer is
+  held) and on its release frame (`tuneCommandsAtRelease`: a retune on release lands here), retunes,
+  Plot commits per 2 s of pan, the draw interval, retune-to-frame time and gesture-to-frame time
+  (`gestureToFrameMsP50`/`P90`: from the pointer-up or key press that asked for a retune, queue time
+  included, to the same draw; a retune sent while a press is held is a drag's and has none). A camera
+  snap on a release frame counts in `stepOutsideMotionPxMax` and the discontinuities (past a 1:1 pan's
+  last travel). `panTravelPx` is the camera's travel over one-pointer pans; `drag-3-spans` and
+  `drag-inside-zoomed` fail (`panCheck`, with its arithmetic) when it falls more than 10 % plus the
+  3 px dead zone per stroke short of what the pointer asked. Each result also gives the input events
+  sent and their achieved rate inside paced bursts (`inputRateHz`; a loaded host sends far fewer than
+  120/s), the host's load averages at its start and end, and the page's own writes (`pageWrites`).
+  `drawIntervalMsP95` is the draw cadence over every echo (several in one page frame included): the
+  mock's frame rate dominates it, so it says little about navigation. With
+  `--centre-error-share` the trace is also given the mock's frame log: `mislabelledFrames` (sent with
+  the new centre over the old bins), `mislabelledDraws` and `mislabelledDrawShare` (draws at the new
+  centre before any truthful frame there; a lower bound), and tune-to-frame runs to the first truthful
+  frame's draw, so the knob reads as worse, never better. The frame log is on for every mock run (knob
+  or not), so `mislabelledDraws` is 0, not null, without the knob; `wrongRows{Commanded,Relay,Unverified,UnknownTrust}`
+  split it by the trust the page held at each draw, and `newCentreDraws…` split the draws at a retuned
+  centre in the second after it (measurable on a real core, which has no frame log). Discontinuities count every camera jump,
+  intended ones included: in `step-across-edge` and `tuner-island-jump` the key step or tuner jump that
+  moves the view counts, as does the edge follow in `needle-drag-edge`. `truncated` says the trace hit
+  the recorder's frame cap (about 2.5 min at 120 Hz) and lost its last frames. `--out=<dir>` (outside the repository) keeps each
+  raw trace as JSON. On a loaded host `--gpu=on` keeps the page's frame rate usable; a frame that
+  stalls for seconds shows in the trace's `t` and skews the timings.
+- Target mode, for the session that owns a core (`WAVEKIT_UI_CHECK_LIVE=1`):
+  `node scripts/ui-check.mjs --scenario=<name>,… --target=<core URL>` runs the same scenarios on the dev
+  server proxying to that core (legacy access only: pairing would be a write) and prints its plan on
+  stderr first. It sets no knob (a knob flag is refused) and keeps no frame log; the harness itself sends
+  only GETs (the tuning it starts on), so every reset is the tuner island typing the start tuning back
+  (after a recentre 1.5 capture widths away when the centre lies inside the capture) and every retune a
+  gesture, the page's writes counted per scenario. `external-retune-mid-drag` needs the harness's own
+  write and is skipped ("unsupported in target mode"); `click-near-edge` keeps the core's passband. The
+  run ends by typing the start tuning back (`restore` in the report) and compares the live-audio settings
+  with the start's (`liveAudioMismatch`) and the tuner's sample rate, gain and gain mode, read by GET alone
+  (`receiverMismatch`, both values; a difference fails the restore and is never written back). Its guards: the core must be on this machine's loopback
+  (`localhost`, `127.0.0.1`, `[::1]`); it does not start while a non-passive scanner job is live
+  (`GET /api/scanner/jobs`: a sweep, listen-scan or identify hunt, paused included) and stops if one
+  starts; the tuner it starts on is pinned; the page's writes pass only as
+  `POST /api/tuner/<that tuner>/frequency {hz}` and `PATCH /api/live-audio/config {offsetHz}` (anything
+  else is aborted, listed in `blockedWrites` and fails its scenario; `pageWrites` is keyed by classifyWrite's
+  label), and the dev server holds the same rule ahead of its `/api` proxy for anything that reaches it
+  (any other write is answered 403 and listed with a `dev server:` reason); the page's `/ws` sockets (its workers' included) are relayed to the core by the run itself, the
+  core's messages untouched and the page's passed only as its subscriptions (`subscribe`, `unsubscribe`,
+  `activity:subscribe`, `activity:unsubscribe`; anything else is dropped and listed in `blockedWrites` as
+  `WS …`, `target.routedSockets` counts the sockets); `--retune-count` is capped at 200 and the deadline is
+  worked out from the scenarios (the plan prints the sum); on SIGINT, SIGTERM, SIGHUP or the deadline it
+  stops the gestures and types the start tuning back (up to 30 s) before it exits 2 (`restoreOnAbort` in
+  the report; `via` is `end+abort` when the signal came during the end's own restore), and prints the
+  start tuning line for a hand restore. No library handler ends the run first: Playwright's are off, the
+  dev server's SIGTERM and stdin-end exits are removed, and the run refuses to start if any other appears.
+  An uncaught exception or unhandled rejection ends the run through the same restore (exit 2, `cannotRun`
+  starting "Crashed"). `scripts/ui-check.mjs` runs the run in its own process group (its pid on stderr), so a
+  terminal Ctrl-C reaches only the wrapper, which forwards SIGINT, SIGTERM and SIGHUP; if the wrapper dies
+  anyway, the run sees its IPC channel close and ends through the same restore ("The scripts/ui-check.mjs
+  wrapper went away"). `tests/live-core/nav-target-browser.test.ts` runs it, an abort included, against this
+  mock on an ephemeral port; `tests/live-core/nav-target-signal-browser.test.ts` ends the command mid-run
+  with a SIGINT to its process group, a SIGTERM, an injected crash (`crash-preload.mjs`) and a SIGKILL of
+  the wrapper.
 - Link advisories (`link-advisories.ts`): `GET /api/resources` and a `resources:snapshot` every 2 s
   (`WAVEKIT_MOCK_RESOURCES_MS`, `resourcesIntervalMs`) carry `linkAdvisories` for `rtl-0`, kept by the
   core's episode rule (`episodeSince` from the first `dropping` until 60 s without one). It starts with no
@@ -119,7 +213,9 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
   the raster, which `copies=false` leaves out of the listing and `matched` (a Kept copy never). The seeded scanner recordings cover the
   naming cases: a three-part transmission split by roll-overs (`Part 1 of 3 · continues`), a lone
   rolled-over file whose chain is not known yet and whose carrier sits 0.3 kHz off the raster on
-  an unsaved channel (`FM voice`, `Continues…`), and files on a saved frequency (its saved name).
+  an unsaved channel (`FM voice`, `Continues…`), and files on a saved frequency (its saved name). Three
+  more hold no speech, on made-up channels: a pager burst and a data burst (`Digital signal`) and one nothing was
+  recognised in (`FM transmission`). The two `Digital signal` rows use the `other` category and stay out of Voice.
   `node scripts/ui-check.mjs --flow=naming` reads them. Not mocked: the `recordings` WebSocket
   notice.
 - Recording links, as the core: every dsd-fme call recording has its `call_end` Activity row and
@@ -142,12 +238,14 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
   and stays without its row until it is unkept. Scanner DV files keep the scanner's own rules and
   stay listed.
 - Channels (`activity-channel.ts`), as the core: each scanner analog recording row carries
-  `channel: { discoveryId, frequencyHz }` and is titled `FM voice`; `GET /api/activity` and
+  `channel: { discoveryId, frequencyHz }` and is titled by its `content` (`FM voice`, `Digital signal`,
+  `FM transmission`), with the signal's own start (`producedAt`) and length (`signalDurationMs`); `GET /api/activity` and
   `POST /api/activity/facets` take `channelHz` or `nearHz` with `toleranceHz` (a row without
   `channel` matches by its own frequency within ±6,250 Hz, and the answer says `channelMatch`),
   and facets count the `channel` dimension. Scanner analog catalogue items carry `speech` and
   `keptBy` (`unchecked` and null on other kinds), and `GET /api/recordings` takes the same channel
-  parameters. They also carry the kept file's `facts` sidecar (finish codes, admission numbers, the
+  parameters. Linked scanner analog items also carry the Activity record's `content` and `signal`.
+  Scanner analog items also carry the kept file's `facts` sidecar (finish codes, admission numbers, the
   tone), seeded to cover every tone state the Transmission view words: a CTCSS tone, a DCS code,
   `tone: null` (measured, none heard), no `tone` member (not measured), and `facts: null` (an older
   file).

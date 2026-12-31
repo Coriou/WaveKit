@@ -4,6 +4,7 @@
  * store's marker for a finalized file). Read-only and fail closed: a receipt that is missing,
  * oversized, not JSON, of another operation or not finalized reads as unknown (null).
  */
+import { ANALOG_RECEIPT_VERSION } from "../state-versions.js"
 import { constants as fsConstants } from "node:fs"
 import * as path from "node:path"
 import { z } from "zod"
@@ -42,7 +43,7 @@ const RECEIPT_FLAGS =
  * whole receipt strictly when it writes it). `cutReason` stays unknown: the mapping decides.
  */
 const ReceiptFieldsSchema = z.object({
-	version: z.literal(1),
+	version: z.literal(ANALOG_RECEIPT_VERSION),
 	operationId: z.string(),
 	observationId: z.string().regex(OBSERVATION_ID).nullable(),
 	outcome: z.literal("finalized"),

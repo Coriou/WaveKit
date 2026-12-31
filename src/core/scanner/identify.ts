@@ -1642,6 +1642,8 @@ interface RunState {
 	queuedUntil: number | null
 	endsAt: number | null
 	seen: Map<ScannerProtocol, TrialSeen>
+	/** The pool released the live decoder's input. */
+	inputReady?: boolean
 	/** WG9 req 5.4: the pool reported this run's decoder program cannot run. */
 	unavailable: boolean
 	/**
@@ -1811,6 +1813,7 @@ export class IdentifyRunner implements JobDriver {
 		this.record = deps.record
 		this.log = createComponentLogger(deps.logger, `Identify:${deps.record.id}`)
 		deps.probes.on("probe-state", this.onProbeState)
+		deps.probes.on("live-input-ready", this.onLiveInputReady)
 		deps.probes.on("evidence", this.onPoolEvidence)
 		deps.probes.on("decoder-unavailable", this.onDecoderUnavailable)
 		deps.probes.on("unpaired-decode", this.onUnpairedDecode)
@@ -1819,6 +1822,15 @@ export class IdentifyRunner implements JobDriver {
 
 	private get sourceId(): string {
 		return this.record.spec.sourceId
+	}
+
+	/** Resume holds follow the same trials as view(), without building target events. */
+	hasActiveTrials(): boolean {
+		return this.targets.some(target =>
+			target.trials.some(
+				trial => trial.outcome === "running" || trial.outcome === "pending",
+			),
+		)
 	}
 
 	/** `ScanJob.identify` (Task 25). The wait fields stay on the request, not this view. */
@@ -2860,7 +2872,7 @@ export class IdentifyRunner implements JobDriver {
 		)
 		const cutShort = r.replay
 			? why !== "decoded" && !r.replayDone
-			: (why === "deadline" && !sawIdentity) ||
+			: ((!r.inputReady || why === "deadline") && !sawIdentity) ||
 				(why === "stopped" &&
 					!r.replayDone &&
 					r.endsAt !== null &&
@@ -2872,7 +2884,7 @@ export class IdentifyRunner implements JobDriver {
 			why === "stopped" &&
 			r.unavailable &&
 			![...r.seen.values()].some(seen => seen.output)
-		this.countKnownMiss(t, r, why, unavailable)
+		if (!cutShort) this.countKnownMiss(t, r, why, unavailable)
 		this.setTrials(t, r.runIndex, (protocol, trial) => {
 			if (unavailable) {
 				if (PROBE_DECODER_TYPES.has(r.run.mode.decoderType))
@@ -3140,6 +3152,15 @@ export class IdentifyRunner implements JobDriver {
 		if (req.jobId !== this.record.id) return
 		const hit = this.findRun(r => r.probeId === probeId)
 		if (hit) hit.r.replayDone = true
+	}
+
+	private readonly onLiveInputReady = (
+		probeId: string,
+		req: ProbeRequest,
+	): void => {
+		if (req.jobId !== this.record.id) return
+		const hit = this.findRun(r => r.probeId === probeId)
+		if (hit) hit.r.inputReady = true
 	}
 
 	private readonly onProbeState = (
@@ -4375,6 +4396,7 @@ export class IdentifyRunner implements JobDriver {
 		if (this.deps.iqCapture)
 			this.deps.probes.off("replay-end", this.onReplayEnd)
 		this.deps.probes.off("probe-state", this.onProbeState)
+		this.deps.probes.off("live-input-ready", this.onLiveInputReady)
 		this.deps.probes.off("evidence", this.onPoolEvidence)
 		this.deps.probes.off("decoder-unavailable", this.onDecoderUnavailable)
 		this.deps.probes.off("unpaired-decode", this.onUnpairedDecode)

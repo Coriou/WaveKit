@@ -2,6 +2,34 @@
 
 WaveKit exposes a REST API and WebSocket endpoint for control and real-time monitoring.
 
+## Find an API by task
+
+For commands you can run in order, see the [curl guide](AGENTS-API.md).
+To look up a route, search this page for its path, such as `/api/scanner/jobs`.
+
+| I want to… | Start here |
+| --- | --- |
+| Connect a client | [Base URL](#base-url) · [API discovery and OpenAPI](#get-api) · [Enums](#get-apienums) · [WebSocket connection](#connection) |
+| Sign in | [Protected mode](#protected-runtime-opt-in) · [Bootstrap](#access-bootstrap) · [Browser pairing](#browser-pairing-for-a-web-origin) · [Machine token](#automation-and-agents) |
+| Manage access | [Paired devices](#paired-devices) · [Manage devices by machine token](#machine-access-to-devices) · [Rotate a credential](#credential-rotation) |
+| Check station health | [Health checks](#rest-endpoints) · [Status](#get-apistatus) · [Agent status](#get-apiagentstatus) · [Diagnostics](#get-apidiagnostics) |
+| Investigate dropped samples | [Resources and backpressure](#get-apiresources-apiresourcescontainer-and-apiresourcesbackpressure) · [Fanout](#get-apitelemetryfanout) · [Receiver hosts](#get-apiresourcessdr-hosts) · [Link quality](#get-apiresourceslink-quality) |
+| Connect a receiver | [Sources](#sources) · [Add](#post-apisources) · [Pause or resume](#post-apisourcesidpause-and-post-apisourcesidresume) · [Capabilities](#receiver-capabilities) · [IQ buffering](#network-iq-burst-buffering) |
+| Set up the station | [Location](#station) · [Regional defaults](#regional-display-registry) · [Band plans and presets](#band-plans) · [Import a band plan](#import-a-band-plan) |
+| Tune a radio | [Tuner state](#tuner) · [Tune](#post-apitunersourceidtune) · [Temporary tune](#temporary-tune) · [Gain and sample rate](#additional-tuner-endpoints) · [Per-band gain](#per-band-gain-get-and-put-apituner-band-gain) · [Relay](#tuner-relay) |
+| Capture IQ samples | [Snapshot](#current-window-iq-snapshot) · [Named capture](#named-iq-captures) · [Automatic replay](#iq-capture-on-detection) · [Scanner burst files](#get-apiscannercaptures) |
+| Listen live | [Live audio](#live-audio) · [Change settings](#patch-apilive-audioconfig) · [Engine and tone](#live-audio-engine-and-tone) · [Digital voice](#digital-voice) · [Raw audio playback](#audio-streaming) |
+| Run a decoder | [Decoders](#decoders) · [Types](#get-apidecoderstypes) · [Start](#post-apidecodersidstart) · [Settings](#get-apidecodersidsettings) · [Log](#get-apidecodersidlog) · [Efficiency](#get-apidecodersefficiency) |
+| Scan a band | [Scanner](#scanner) · [Preview a plan](#post-apiscannerplan) · [Start a job](#post-apiscannerjobs) · [Job hits](#get-apiscannerjobsidhits) · [Sweep progress](#sweep-progress) |
+| Identify a signal | [Look up a frequency](#get-apiidentify) · [Run a live test](#post-apiscanneridentify) · [Wait for a transmission](#wait-for-a-signal) · [Discoveries](#get-apiscannerdiscoveries) · [Evidence](#scanner-evidence-and-activity) |
+| Draw a waterfall | [Spectrum](#spectrum) · [Occupancy](#get-apispectrumoccupancy) · [Profile](#spectrumprofile) · [Frames](#spectrumframe) |
+| Track stations and vehicles | [Aircraft](#aircraft) · [Aircraft identity](#aircraft-identity) · [Vessels](#vessels) · [APRS](#aprs) · [Mesh](#mesh) · [Coverage](#coverage) |
+| Search past reception | [Activity](#activity) · [Events](#get-apiactivity) · [Trails](#get-apiactivitytrails) · [Band map](#get-apiactivitybandmap) · [Timeline](#get-apiactivitytimeline) · [Transmissions](#transmissions) |
+| Play or keep a recording | [Recordings](#recordings) · [Download](#get-apirecordingsidfile) · [Keep or delete](#put-and-delete-apirecordingsidkeep-delete-apirecordingsid) · [Recorder decisions](#get-apiscannerrecorderdecisions) |
+| Manage saved data | [Storage](#storage) · [Saved frequencies and preferences](#operator-data) · [Export configuration](#config-export) · [Activity retention](#retention) |
+| Follow live updates | [WebSocket API](#websocket-api) · [Subscribe](#subscribe) · [Server messages](#server-messages) · [Activity replay](#websocket) |
+| Diagnose a failed request | [Error responses](#error-responses) · [Validation](#validation-errors) · [Scanner errors](#scanner-and-spectrum-codes) · [Rate limiting](#rate-limiting) · [CORS](#cors) |
+
 ## Automation and agents
 
 Protected APIs accept the machine credential in `Authorization: Bearer <token>`.
@@ -45,7 +73,8 @@ Machine requests need the configured Host/Origin policy; do not send a browser
 cookie alongside the bearer credential.
 
 In [legacy mode](#protected-runtime-opt-in), the default, the core checks no
-credential and ignores this header. The full flow (mint, store, use, rotate, and
+credential and ignores this header. The [Host and Origin checks](#cors)
+still apply to scripts and the CLI. The full flow (mint, store, use, rotate, and
 what a client sees meanwhile) is in
 [Get a machine token](AGENTS-API.md#get-a-machine-token).
 
@@ -311,6 +340,8 @@ Malformed requests return 400. Protected root errors and request logs omit raw U
 credentials and validation payloads. Clients must reconcile uncertain mutation
 outcomes rather than automatically replay RF operations.
 
+### Access bootstrap
+
 Protected composition with configured canonical public mapping mounts explicit
 `GET` and `HEAD /api/access/bootstrap`. The closed version-1 `AccessBootstrapDto`
 contains `apiOrigin`, API-derived `webSocketUrl`, named `analogAudioOrigin` and
@@ -334,6 +365,8 @@ stopping or faulty provider returns fixed `503 ACCESS_UNAVAILABLE`. A bootstrap
 `/health` contains no bootstrap metadata. Clients must trust the configured canonical
 target before accepting these facts; real browser cookie/CORS/TLS/proxy recovery and
 exposure acceptance remain separate gates.
+
+### Paired devices
 
 `GET` and `HEAD /api/access/devices` require a current browser session. Machine
 credentials are rejected with 403, including when accompanied by a session cookie;
@@ -396,6 +429,8 @@ refresh/logout/revoke permissions and bounded flow/drain ownership remain unchan
 capacity denial returns 429. GET/HEAD use safe serializers, no-store and the existing
 origin policy, with no HEAD wire body. Informational success grants no RF operation.
 
+### Machine access to devices
+
 `GET` and `HEAD /api/access/machine/devices`, `POST /api/access/machine/devices/revoke`,
 and `POST /api/access/machine/devices/revoke-all` are exact machine-bearer routes.
 They use the same Host, Origin and bearer checks as `POST /api/access/pairing-codes`.
@@ -425,6 +460,8 @@ instead of reporting success. No response sets a cookie. Authenticated machine
 attempts use a separate budget with the same limits as pairing redemption: 5 per
 minute for each connection address, 60 per minute globally, and 128 address
 buckets. Excess attempts return 429 `MACHINE_RATE_LIMITED` with `Retry-After: 60`.
+
+### Credential rotation
 
 The offline `rotate-credential` command refuses while a live owner holds the private
 directory. It atomically replaces the machine credential in the existing 0600 state
@@ -793,7 +830,7 @@ fuller route then.
 | `tuners`         | `GET /api/tuner`             | `sourceId`, `frequencyHz`, `sampleRateHz`, `gainMode`, `gain` (tenths of a dB; null in AGC), `owner` (`wavekit`, `external` while an external client such as SDR++ controls it, `scanner` while a scanner job holds the tuner lease), `declaredOnly` (frequency or rate only from config). Unknown values are null                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `sources`        | `GET /api/sources`           | `id`, `connected`, `state` (the source activity state), `sampleAgeMs`, `warnings` (`rate-mismatch`, `signal-flat`), `feed` (the receiver feed state: `live`, `paused`, `resuming`, `error`), `tuningUnverified` (`true` while the tuner's frequency, sample rate, gain or gain mode is unknown, for example after a plain resume), `verdict` (the [`verdict.code`](#get-apisources) of `GET /api/sources`, absent when it reads `ok`), `passive` (why the cost guard holds passive scanning off: a [`reasonCode`](#get-apiscanner) of `GET /api/scanner`, absent otherwise), `tuning` (why the centre or rate is not proven: the [`tuningUnproven.cause`](#get-apisources) code of `GET /api/sources`, `doubt` for any doubt, `engine` for any engine cause; only on a row without `verdict`, absent while proven), `receiver` (`strength`, `learnedState`, `tuningRestored`: the [receiver fields](#receiver-and-candidate-fields) of `GET /api/sources`, absent before the receiver is identified) |
 | `liveAudio`      | `GET /api/live-audio/status` | `running`, `health`, `sourceId`, `modulation`, `offsetHz`, `clients`, `squelchOpen` (null while stopped); null without live audio                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `scanner`        | `GET /api/scanner`           | `enabled`, `activeJobs` (not yet ended), `heldJobs` (sweeps paused with reason `resumed-without-retune`), `discoveries` (records in the discovery store; null if this core cannot say), `job` (the most recently updated held sweep, else the most recently updated active job: `id`, `name`, `kind`, `state`, `reason`, `sourceId`) or null; null without the scanner                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `scanner`        | `GET /api/scanner`           | `enabled`, `activeJobs` (not yet ended), `heldJobs` (sweeps paused with reason `resumed-without-retune`), both counts null if saved jobs are unreadable, `discoveries` (records in the discovery store; null if this core cannot say), `job` (the most recently updated held sweep, else the most recently updated active job: `id`, `name`, `kind`, `state`, `reason`, `sourceId`) or null; null without the scanner                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `decoders`       | `GET /api/decoders/summary`  | one row per decoder instance, problem verdicts first, then configuration order: `id`, `protocol` (the decoder type) and the same `verdict` `code` and `actions` (at most three, most helpful first), with `cause` (`host` or `decoder`, whose loss stopped it) only on a loss verdict (`efficiency-drops`, `efficiency-late-drops`, `efficiency-cpu`, at most two actions) and never `retryAt` (read the summary route for it); the verdict sentence is on the summary route. A `listening` row may add the summary's `reception` (`heard-undecoded` or `nothing-heard`)                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `hiddenProblems` | `GET /api/decoders/summary`  | number of decoders with a problem verdict cut from `decoders` by its cap (0 when every problem shows)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `activity`       | `GET /api/activity/status`   | `state` (`disabled`, `opening`, `retrying`, `available`, `unavailable`) and `rows` (null unless available)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -1660,8 +1697,8 @@ default (unset). Every field carries `{ value, provenance }` with provenance
 alpha-2 (uppercase). `effectiveCountry` is the effective country or `null`: it is
 never derived from the coordinates. `region` is the existing coarse band region.
 `revision` is the revision of the persisted UI layer (0 when nothing was written);
-send it as `If-Match`. `writable` says whether `PATCH /api/station` is mounted in
-this deployment. Both are optional in `@wavekit/api-types` (older cores omit them).
+send it as `If-Match`. `writable` is true when `PATCH /api/station` is mounted
+and storage opened for edits. Both are optional in `@wavekit/api-types` (older cores omit them).
 `HEAD` returns the headers only; `Cache-Control: no-store`. Mounted in protected
 and legacy composition under the normal API admission.
 
@@ -1722,7 +1759,7 @@ A write always bumps `revision`, even when no effective value changed.
 | `STATION_UPDATE_INVALID`    | 400  | Not a JSON object, malformed JSON, over 4,096 bytes, wrong content type, no or unknown field, invalid value, half a pair, bad `If-Match` |
 | `STATION_FIELD_PINNED`      | 409  | A field in the body is set by YAML or the environment (`fields` lists them); checked after the shape and values                          |
 | `STATION_REVISION_MISMATCH` | 412  | `If-Match` is not the current `revision`                                                                                                 |
-| `STATION_STORE_UNAVAILABLE` | 503  | The store could not be written, the service is closed, or the revision counter is exhausted                                              |
+| `STATION_STORE_UNAVAILABLE` | 503  | The store is read-only or a write failed, the service is closed, or the revision counter is exhausted                                    |
 
 Error bodies are `{ error, code, message, fields? }` (`fields` on 409, and on 400
 when the invalid fields are known); nothing changes when a request fails. Checks
@@ -1737,7 +1774,9 @@ provenance `ui` and write time; schema version 1, at most 4,096 bytes). It is
 written to a temporary file, synced and renamed before the change applies; writes
 are serialised. A missing file is an empty layer. A corrupt, oversized or
 other-version file is logged once, moved aside to `station.json.corrupt-<ms>`
-(one kept) and loads empty; startup never fails on it. The empty layer (also after
+(one kept) and loads empty. If the read or move fails, the file stays in place,
+`writable` is false and PATCH returns 503 until a restart can load or move it.
+The empty layer (also after
 an unreadable file, and at a later start while only the quarantined copy is left)
 starts at a `revision` of the clock in ms × 1,000, or one above the lost file's
 `revision` when that is still readable and higher (the clock seed alone when that
@@ -1837,12 +1876,13 @@ access modes.
 The scanner plans from the effective list derived from the stack: for each
 enabled built-in pack, in stack order, that region's built-in scanner plans,
 minus any band with a stored `hidden: true` edit and any plan id already taken.
-Under the default stack this equals the built-in list. `skip`, other edit
-fields, imported packs and operator bands are display-only. A stack change
+Under the default stack this equals the built-in list. Other edits, imported
+packs and operator bands leave that list unchanged. A sweep can still apply
+their [skip ranges](#post-apiscannerplan) with `skipBandPlanSkips: true`. A stack change
 applies at the next scanner job create, patch or preview. A running sweep and a
 resumed job (explicit, automatic or after a restart) keep the plans they were
 admitted with. Preset `applicable` and `issues` are checked against the same
-list; see [SCANNER.md](SCANNER.md#presets-and-bandplans).
+list; see [scanner band plans](engineering/scanner-rules.md#presets-and-bandplans).
 
 Reads are mounted in both access modes under the normal API admission. Writes and
 imports are mounted only in protected mode (`capabilities.writable: true` in the
@@ -1882,6 +1922,8 @@ writes return `{ view, createdId }`: the new stack view and the id of a created
 pack, operator band or preset (otherwise `null`), with 201 for creates and 200
 otherwise. Pack-edit routes take built-in or imported pack ids; the operator layer
 is changed through `/operator-bands` instead (`operator` there returns 400).
+
+#### Import a band plan
 
 Import preview takes `format` (one of `capabilities.importFormats`), `fileName`, `contentBase64` and
 `groupOverrides` (`{ sourceType, group }`, 64 max). It returns the file metadata,
@@ -1944,6 +1986,8 @@ trimmed; anything else is no mode):
 
 Parsing a 1 MiB, 4,096-row file takes about 27 ms (SDR#) and 11 ms (Gqrx) on the
 development Mac.
+
+#### Import from a URL
 
 Import by URL. Protected mode only, mounted with the other writes and
 re-authorized before any fetch. `capabilities.urlImportHosts` lists the host
@@ -2102,6 +2146,10 @@ FC0012 2, FC0013 7) and the command still rejects them. Tuning ranges are not
 reported: librtlsdr has no per-tuner range table to match against.
 
 ### Tuner
+
+[Tune](#post-apitunersourceidtune) · [Tune during a scan](#tune-and-a-scanner-job) ·
+[Take back control](#post-apitunersourceidtake-back) · [Set frequency](#post-apitunersourceidfrequency) ·
+[Change gain or sample rate](#additional-tuner-endpoints) · [Sample-rate restarts](#tuner-commands-during-a-sample-rate-restart)
 
 #### GET /api/tuner
 
@@ -2412,7 +2460,7 @@ that is never something to go back to. `restore` is `cancelled` from the start, 
 `scanner-preempted`, `job` naming the job, an empty `state` and `at` when it would have been due.
 Nothing is written at that time: the receiver stays on the tune until the job resumes and retunes, or
 someone tunes it. The tuning from before the job does not come back either: an operator write ends the
-lease with no restore ([scanner jobs](SCANNER.md)), so if you want that tuning, tune to it.
+lease with no restore ([tuner restore](engineering/scanner-rules.md#tuner-restore)), so if you want that tuning, tune to it.
 
 ##### Temporary tune
 
@@ -2756,7 +2804,10 @@ curl http://localhost:9000/api/live-audio/status
 `httpUrl` and `wavUrl` use `http://localhost:<httpPort>` unless an origin is configured: in
 protected mode `access.publicOrigins.analogAudio`, in legacy mode `liveDemod.publicOrigin`
 (`WAVEKIT_LIVE_DEMOD__PUBLIC_ORIGIN`, a plain `scheme://host[:port]`). Set it when browsers reach
-the core from another machine.
+the core from another machine. If the page and stream use different hostnames,
+also add the page's exact origin to [`api.cors.origins`](#cors) on the legacy
+core. For example, a page at `http://localhost:5173` playing audio directly
+from `http://192.0.2.10:8081` needs `http://localhost:5173` in the list.
 
 Fields:
 
@@ -2768,8 +2819,8 @@ Fields:
   `http://localhost:<httpPort>/...`; in legacy mode this route rewrites that host
   per response from the request's own `Host` header (an ASCII DNS name, a dotted
   IPv4 address or a bracketed IPv6 address; its port is ignored and `httpPort` is
-  kept), and adds `Cache-Control: no-store`. A missing, repeated or invalid `Host`
-  keeps `localhost`. `X-Forwarded-*` is never read. Protected mode, the WebSocket
+  kept), and adds `Cache-Control: no-store`. The root policy checks `Host`
+  first. `X-Forwarded-*` is never read. Protected mode, the WebSocket
   status events and the stored status are unchanged.
 - `pipelineHealth` — `running`, `starting`, `stopped` or `error`. A crashed CSDR
   pipeline restarts automatically with exponential backoff (1 s doubling to 30 s,
@@ -3141,18 +3192,13 @@ analog audio only and `digital` the decoded voice only (silence otherwise), and 
 - Status: `autoRoute` on [GET /api/live-audio/status](#get-apilive-audiostatus) and
   on `live-audio:level`.
 
-Cross-origin use. In legacy access mode, every response of the audio HTTP
-servers carries `Access-Control-Allow-Origin: *` beside
-`Access-Control-Expose-Headers`, and never `Access-Control-Allow-Credentials`.
-The servers are the live demodulator (`/stream`, `/stream.wav`, `/auto`, `/auto.wav`) and digital
-voice (`/decoders/<id>/stream[.wav]`). Their 404 and 503 answers carry the
-header too, so a web app on another origin can `fetch()` the stream. `OPTIONS`
-on a stream path answers 204 with `Access-Control-Allow-Origin: *`,
-`Access-Control-Allow-Methods: GET, OPTIONS`, `Access-Control-Allow-Headers:
-Range` and `Access-Control-Max-Age: 600`. Other paths stay 404, and a non-GET
-method answers 404 with `*`. Protected mode is unchanged. The access layer
-answers preflights and echoes only an allowed origin, with credentials, as for
-REST. `*` is never sent. `Access-Control-Allow-Private-Network` is not sent.
+Both audio servers use the same [Host and Origin rules](#cors) as REST.
+This covers live audio (`/stream`, `/stream.wav`, `/auto`, `/auto.wav`) and digital
+voice (including `/decoders/<id>/stream[.wav]`). In legacy mode a player may omit
+`Origin`. For an accepted page the server echoes its origin without credentials,
+including on 404 and 503 responses. A preflight on a stream path returns 204,
+allows `GET, OPTIONS` and the `Range` header, and sets `Access-Control-Max-Age: 600`.
+Protected mode uses its own allowed origins and credentials.
 
 ```bash
 # Self-describing: no format flags
@@ -3265,6 +3311,11 @@ curl http://localhost:9000/api/live-audio/presets
 ```
 
 ### Decoders
+
+[List decoders](#get-apidecoders) · [Check band suspension](#band-check-and-band-suspension) ·
+[Preview a rate](#get-apidecodersrate-preview) · [Check health](#get-apidecodershealth) ·
+[Start](#post-apidecodersidstart) · [Stop](#post-apidecodersidstop) ·
+[Restart](#post-apidecodersidrestart) · [Change settings](#patch-apidecodersid)
 
 #### GET /api/decoders
 
@@ -3381,6 +3432,10 @@ until fixture-verified requirements exist; external-input decoders report
 | `suspension`     | `{ reasonCode, since }` (ISO-8601), present only while suspended. `reasonCode` is a rate reason, `"frequency-out-of-band"`, `"capture-too-narrow"` (the band is in view but no channel of at least 250 kHz fits the capture window), `"no-channel-selected"` (the band is in view but no channel is chosen yet: no VFO and no band-plan channel), `"tuner-scanning"` (a scanner sweep holds the source for its whole duration; a manual start answers 409 `SOURCE_HELD_BY_SCANNER`; the decoder resumes when the sweep ends), or `"source-paused"` (the source's receiver feed is paused, see [pause and resume](#post-apisourcesidpause-and-post-apisourcesidresume); it outranks every other reason, a manual start is recorded and stays suspended, and the decoder resumes with the feed). |
 | `transition`     | `"suspending"` or `"resuming"`, present only during a transition. A lasting `"suspending"` means the stop failed and the process may still run (`running` stays truthful).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `startMode`      | `"auto"` or `"operator"`, sent while `desiredRunning` is true. `"operator"` = started by hand via `POST /api/decoders/:id/start` (never band-suspended; a rate suspension still applies). Boot starts are `"auto"`. Stop clears it, restart keeps it, a core restart returns every decoder to `"auto"`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+A fixed raw channel waits with `source-rate-unknown` until the receiver's
+sample rate and centre frequency are known. If a decoder fails to restart
+after a retune, its usual retry delay applies while other channels resume.
 
 A decoder that is running is suspended when its source changes to an unusable
 rate and resumed when the rate becomes usable again (or the source reconnects
@@ -4029,7 +4084,10 @@ answers `DecoderSettingsView` with `Cache-Control: no-store`:
   higher-priority source shadows (top-level `frequencies` over
   `options.frequencies` over `options.frequency`) is `patchable: false` for
   that decoder, and PATCH refuses it with `DECODER_OPTION_NOT_PATCHABLE`
-  (a revert with null stays allowed).
+  (a revert with null stays allowed). For multimon-ng, direwolf and dsd-fme,
+  `channelsHz` is also `patchable: false` on a YAML decoder without
+  `useChannelizer: true`. The type descriptor describes support across instances.
+  Use this settings view to decide whether to offer channel list edits.
 - `undocumentedKeys` counts configured keys the type does not document; they
   are never named.
 - `enabled` is autostart at boot: it is applied when the decoder is created at
@@ -4087,7 +4145,7 @@ unknownKeys? }` never carry a submitted value:
 | 409    | `DECODER_OWNED_BY_SCANNER`           | a scanner probe                                                                                                                                                                             |
 | 412    | `DECODER_SETTINGS_REVISION_MISMATCH` | `If-Match` differs from the store revision                                                                                                                                                  |
 | 413    | `DECODER_SETTINGS_LIMIT`             | body over 16 KiB, or the store would pass its bounds                                                                                                                                        |
-| 503    | `DECODER_SETTINGS_STORE_UNAVAILABLE` | the file cannot be written (the in-memory layer is unchanged)                                                                                                                               |
+| 503    | `DECODER_SETTINGS_STORE_UNAVAILABLE` | the store is read-only or a write failed (the in-memory layer is unchanged)                                                                                                                 |
 
 A denial answers before the body is parsed, with the access code-only body.
 
@@ -4106,7 +4164,9 @@ file, fsync, rename). Bounds: file 256 KiB, 256 decoder entries, 64 option keys
 per entry, values of the patchable types only. A corrupt, over-bound or
 unreadable file is moved aside (`decoder-settings.json.corrupt-<ms>`, one kept)
 and the store starts empty with a seeded revision, so a stale `If-Match` never
-matches; a missing file starts empty at revision 0. The store reads only a
+matches. A missing file starts empty at revision 0. If the move fails, the
+previous recovery copy stays intact and edits return 503 until a restart can
+load or move the file. The store reads only a
 regular file and never follows a symbolic link: a link or FIFO planted at the
 path is moved aside the same way. A settings file that is a symlink (or any
 non-regular file) is moved aside as unreadable and the store starts empty; the
@@ -4146,6 +4206,24 @@ ffplay -nodisp -fflags nobuffer -flags low_delay http://localhost:8082/stream.wa
 ```bash
 curl http://localhost:9000/api/digital-voice/status
 ```
+
+The `recordings` counters cover this core run. `seen` counts recording attempts,
+`clear` calls known clear at least once (including later revocations), and
+`saved` completed files. `lost` counts each failed attempt by reason
+(`noSamples`, `skew`, `noEnd`, `tooShort`, `noClearance`, `quota`, `disk`,
+`memory`, or `portNotListening`). Active calls can still be awaiting a verdict.
+`lost.off` counts probes with recording switched off, once per call, without a warning.
+The core warns at most once per hour for each other reason.
+
+A call can sound clear live and still have no recording.
+
+- `noSamples` means no audio could be assigned to that call and slot, or trimming
+  the uncertain tail removed every packet.
+- `tooShort` means the remaining audio had less than `minVoiceMs` of nonzero samples
+  (200 ms by default). Silence does not count.
+- `noClearance` means the call was encrypted, lacked final proof that it was
+  clear, or the voice and decoder events disagreed about the call. A live
+  clear indication can be withdrawn. WaveKit withholds the audio in each case.
 
 **Response** (`DigitalVoiceStatus` in `@wavekit/api-types`):
 
@@ -4252,7 +4330,39 @@ route, `{ error, code, message, details? }`; the codes are listed under
 its path does not exist; the service answers 404 `SCANNER_JOB_NOT_FOUND` or
 `SCANNER_DISCOVERY_NOT_FOUND` for actions on a missing job or discovery.
 
+| Task | Routes and fields |
+| --- | --- |
+| Prepare a scan | [Status](#get-apiscanner) · [Settings](#get-apiscannersettings) · [Update settings](#patch-apiscannersettings) · [Band plans](#get-apiscannerbandplans) · [Preview](#post-apiscannerplan) |
+| Run a job | [Create](#post-apiscannerjobs) · [List or inspect](#get-apiscannerjobs-and-get-apiscannerjobsid) · [Edit](#patch-apiscannerjobsid) · [Pause, resume or cancel](#post-apiscannerjobsidpause-resume-cancel) · [Delete](#delete-apiscannerjobsid) |
+| Follow a sweep | [Hits](#get-apiscannerjobsidhits) · [Progress fields](#sweep-progress) · [Scanner events](#scanner-channel) |
+| Check a frequency | [Stored results](#get-apiidentify) · [Identify live](#post-apiscanneridentify) · [Trial outcomes](#identify-trial-outcomes) · [ADS-B anchors](#ads-b-discovery-anchors) |
+| Inspect a discovery | [Search](#get-apiscannerdiscoveries) · [Detail](#get-apiscannerdiscoveriesid) · [Observations](#get-apiscannerdiscoveriesidobservations) · [Coverage](#discovery-coverage) · [Proof](#scanner-evidence-and-activity) |
+| Act on a discovery | [Listen](#post-apiscannerdiscoveriesidlisten) · [Label, keep or ignore](#patch-apiscannerdiscoveriesid) · [Delete](#delete-apiscannerdiscoveriesid) |
+| Retrieve files | [Recordings](#get-apiscannerrecordingsrecordingid) · [PSD and IQ evidence](#get-apiscannerdiscoveriesidevidencepsd-and-evidenceiq) · [Burst captures](#get-apiscannercaptures) |
+
 #### GET /api/scanner
+
+`retentionPaused: true` means saved scanner settings are unreadable. Automatic
+age and size limits pause for existing data. The configured disk reserve still
+applies. Restore `settings.json` and restart, or PATCH all eight runtime
+`storage` fields together. This replaces the overrides and preserves the
+original file alongside them. Partial settings changes return 503 while paused.
+
+`"stateIssue": "state-unreadable"` means the scanner could not read the
+snapshot or journal completely. Saved edits and discovery requests return
+503 with that code. Spectrum, listening, live decoding and Activity remain
+available. Restore read access and restart with the same state directory.
+
+A successful response includes `"stateIssue": "state-too-new"` when a newer WaveKit
+saved the state. This takes precedence over `enabled`, which still reports the configuration.
+No scans or recordings start. Spectrum, tuning and live listening remain available.
+Compatible settings, jobs and discoveries can still be read. An incompatible store, a read
+that requires writable initialization (including IQ captures), or an edit to saved state
+returns HTTP 503 with `code` set to `state-too-new` and a human-readable `message`.
+If the core cannot read or publish the marker, it uses `state-marker-unavailable` for both
+`stateIssue` and the 503 code. In either case unavailable jobs have `jobs.active` and
+`jobs.total` set to `null`. Compatible saved trials remain visible in discovery detail.
+[Recovery instructions](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state).
 
 ```bash
 curl http://localhost:9000/api/scanner
@@ -4340,14 +4450,26 @@ them: `noAlias`, no merge alias names the folder; `aliasWithoutOwner`, its alias
 no live discovery (either way no observation listing its recordings named a single owner).
 Nothing is moved or deleted. One info line at startup carries the same counts.
 
-`stateBackup` (absent from older cores and before the scanner state loaded) is this start's
-pre-migration backup of the scanner state ([SCANNER.md](SCANNER.md), upgrade and rollback):
-`outcome` `taken` with `fromFormat`, `toFormat` and `path` (relative to `scanner.storage.dir`,
-`.backups/pre-<format>.<ms>`); `pending` with `fromFormat` and `toFormat` while a backup this
-start took is still having its recordings linked in, seconds after the start (then `taken` or
-`skipped`; cores before 2026-11-16 leave `stateBackup` absent meanwhile); `skipped` with `fromFormat`, `toFormat` and a fixed `reason`
-(`unreadable`, `low-disk`, `disk-unknown`, `too-many-files`, `copy-failed`: one file could not
-be read or copied, and no backup was kept); or `none` with `reason` `same-format` or `fresh`.
+`stateBackup` reports this start's [pre-migration backup](engineering/scanner-rules.md#upgrade-and-rollback).
+It is absent on older cores and when a newer state or a marker read error prevents the check.
+All outcomes include `toFormat`. All except `none` include `fromFormat`.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `none` | No copy needed. The `reason` is `same-format` or `fresh`. |
+| `pending` | The startup check or copy is still running. The source format may be `unknown` during inspection. Check again for the final outcome. |
+| `taken` | The copy finished. The `path` points to the retained backup relative to `scanner.storage.dir`. |
+| `skipped` | The check or copy could not finish. The `reason` is `unreadable` (including unknown inventory or receipts), `low-disk`, `disk-unknown`, `too-many-files` or `copy-failed` (including missing source files or sync errors). |
+
+An `unverified: true` flag means at least one unverified folder remains, including
+a backup left without a receipt by an older cleanup.
+It can appear alongside a complete copy. The `path` on `taken` always identifies a
+complete backup. Preserve the originals and avoid using partials for recovery.
+
+If the check or copy fails or takes over five seconds, `stateIssue` is `state-marker-unavailable`. Saved changes
+and deletes return 503. Listening remains available. Restart after the copy completes or
+after fixing the reported problem. A restart either takes a fresh copy from the old
+format or finishes publishing a verified copy if the marker has already changed.
 
 `recordingsQuota` is present only while the last retention pass left the recordings quota
 (`storage.maxRecordingsMb`) without room for the next analog recording after removing every file
@@ -4383,6 +4505,18 @@ not its discovery's older ones. It is absent within the quota and from older
 cores. One warning line names `storage-cap` with the same numbers when it starts, and one info
 line when it clears.
 
+`analogTrials` counts the scanner's analog trial refusals since the core started, the totals
+behind the rate-limited "Analog trial refused" log line:
+`{ "refused": { "gate-pending": 12, "capture-busy": 2 }, "gateNeverPassedTracks": 3 }`.
+`refused` keys are closed reason codes (`ANALOG_TRIAL_REFUSALS` in `@wavekit/api-types`): `edge`,
+`deferred-full`, `capture-<refusal>` (`disabled`, `unavailable`, `not-protected`, `rate-limited`,
+`busy`, `full`, `epoch-changed`, `invalid`), `capture-preroll-expired`, `capture-gone`,
+`deferred-ttl`, `observation-ended`, `lockout`, `gate-pending`, `gate-below`, `not-allowed`,
+`no-discovery`, `spur-image`, `out-of-window`, `runner-unavailable`, `attempted`,
+`discovery-owned` and `capacity`; a reason never seen is absent. `gateNeverPassedTracks` counts
+each gated track inside a job's ranges that closed without ever passing the channel gate, once at its close. Absent
+from older cores.
+
 `analogOperations` is present while incomplete analog recording operation folders that hold no
 recording (crash leftovers) are held in `.analog-operations/.set-aside/`:
 `{ "setAside": 1, "lastReason": "missing-intent" }`. Every inventory scan (for example at
@@ -4415,7 +4549,8 @@ is the last lease step the core tried on its own and was refused: `kind` is `arb
 `boot-resume` (a job could not resume after a restart). The next refusal replaces it, and nothing
 else clears it, so read `at`. `code` comes from a fixed list of the scanner, spectrum and tuner
 codes those steps raise, `UNKNOWN` for anything else, never an error's text. The core keeps one of
-each per source, for at most 64 sources.
+each per source, for at most 64 sources. A `hand-back` with `SCANNER_HOLD_FAILED` means the
+scanner could not suspend the source's decoders. The refusal remains visible even if a retry succeeds.
 
 `recorder` (`ScannerRecorderStatus`, absent from older cores) shows the analog voice
 recorder: `sessions` (one per channel being demodulated: `sourceId`, `observationId`,
@@ -4433,16 +4568,20 @@ later refused for CPU), `refusalAttempts` (every refused snapshot per code, retr
 absent from older cores) and `logsSuppressed` (recording decision log lines left out by the 20-a-minute info
 log limit; snapshot refusals are logged at debug, outside it). `copies` (absent from older cores)
 holds copy (ghost) detection's counters since the core started
-([SCANNER.md, Analog voice recordings](SCANNER.md#analog-voice-recordings)): `copyCompared`
+([copy detection](engineering/scanner-rules.md#copies-ghosts)): `copyCompared`
 (envelope comparisons run), `copyMarked` (copy sidecars asked to be written), `copySameAudioNoEvidence`
 (same audio, but the weaker file had no evidence of its own: nothing marked), `copyIneligible` (a
 file too flat or unvoiced to compare), `copyMultiRoot` (a file matched more than one original:
 attached to the strongest), `copyUnlinked` (copies shown again), `copyRingOverflow`,
 `copyQueueDropped` and `copyTrackSpansDropped` (bounds reached), `copyWriteSkipped` (copy marks the
 store skipped or failed to write: the file went back to its previous state) and `copyComparisonMsMax` (the
-slowest comparison, ms). The codes are listed in
+slowest comparison, ms). `voiceProof` (absent from older cores) counts voice proofs since the
+core started ([voice proof](engineering/scanner-rules.md#voice-proof)): `voiceProofCreated`
+(discoveries a recording's own voice created), `voiceProofBound` (proofs that found the observation
+already had one) and `voiceProofRefused` (refusals per reason, listed in `VOICE_PROOF_REFUSALS`;
+reasons never seen are absent). The codes are listed in
 `SCANNER_RECORDER_DECISIONS` and explained in
-[SCANNER.md, Analog voice recordings](SCANNER.md#analog-voice-recordings). Newer cores add the
+[recorder decisions](engineering/scanner-rules.md#recorder-decisions). Newer cores add the
 snapshot refusal `refused:close-only` (an observation classed `analog-fm` only by the snapshot
 that closed its track, while no recording ran for it) and the discards `discarded:known-non-voice`
 (a shadow on a channel with a recent pager or data decode that its own audio never classed) and
@@ -4520,7 +4659,12 @@ has ended and all its files are written, and only when none of its snapshots was
 	],
 	"counts": { "refused:cpu": 1, "started": 1, "voiced": 1 },
 	"refusalAttempts": { "refused:cpu": 6 },
-	"logsSuppressed": 0
+	"logsSuppressed": 0,
+	"voiceProof": {
+		"voiceProofCreated": 1,
+		"voiceProofBound": 0,
+		"voiceProofRefused": { "local-contrast": 1 }
+	}
 }
 ```
 
@@ -4631,7 +4775,7 @@ sweeps) for this run rather than overwrite them.
 
 The effective scanner bandplans: the built-in plans of the enabled built-in packs
 in the band-plan stack, without hidden bands (see [Band plans](#band-plans) and
-[SCANNER.md](SCANNER.md#presets-and-bandplans)). Under the default stack this is
+[scanner band plans](engineering/scanner-rules.md#presets-and-bandplans)). Under the default stack this is
 the built-in list for the effective region.
 
 ```bash
@@ -4797,7 +4941,7 @@ job, so a new skip applies at the job's next plan.
 #### POST /api/scanner/jobs
 
 Creates a job (`ScanJobSpec`, every field optional; defaults in
-[SCANNER.md](SCANNER.md#jobs)). Two shorthands are converted before planning:
+[job fields](engineering/scanner-rules.md#jobs)). Two shorthands are converted before planning:
 
 - a range `{startHz, endHz, spacingHz, firstChannelHz?}` becomes one raster
   `{spacingHz, firstChannelHz}`, with `firstChannelHz` defaulting to
@@ -5440,9 +5584,9 @@ reaches `Number.MAX_SAFE_INTEGER` after about 285 years.
 | `id`            | The discovery id                                                                                                                           |
 | `frequencyHz`   | Its frequency                                                                                                                              |
 | `class`         | The classifier's reading of the signal; `unknown` until it has one. Never null                                                             |
-| `protocol`      | The published protocol; `unknown` on a weak record. Never null                                                                             |
-| `confidence`    | The published confidence (`activity`, `candidate`, `classified`, `decoded`). Never null                                                    |
-| `evidenceLevel` | `proven` when a proof is set, otherwise `weak`                                                                                             |
+| `protocol`      | The published protocol. A weak record shows `unknown` unless it publishes a digital voice hint. Never null                                 |
+| `confidence`    | `activity`, `candidate`, `classified` or `decoded`. A weak digital voice hint has `activity` confidence. Never null                        |
+| `evidenceLevel` | `weak` without a valid proof or with a dsd-fme `digital-undecoded` proof (sync only or checked TG/SRC with unknown CC). Otherwise `proven` |
 | `identity`      | `{ kind, value }`. Null when none is published: nothing decoded one, or a digital-voice decode whose content is not yet checked            |
 | `lastSeenAt`    | ISO time of the last sighting                                                                                                              |
 | `recorder`      | `{ last: { code, at } }`, the analog recorder's last decision about it. Null when it remembers none (it keeps the latest 256 observations) |
@@ -5495,8 +5639,8 @@ The detail answer may also carry `recorder` (`ScannerRecorderDiscovery`): the an
 recorder's decisions about this discovery's observations. `last` is the newest decision
 (`code`, `at` ISO 8601, `sourceId`, `observationId`, `discoveryId`, and on newer cores
 `unclean` as in `recorder.recent`) and `counts` the decisions per code. Codes are listed in `SCANNER_RECORDER_DECISIONS` and explained in
-[SCANNER.md, Analog voice recordings](SCANNER.md#analog-voice-recordings) (Recorder
-decisions). Absent when the recorder decided nothing about it (it remembers its last 256
+[recorder decisions](engineering/scanner-rules.md#recorder-decisions).
+Absent when the recorder decided nothing about it (it remembers its last 256
 observations, and forgets at a restart); never on list pages or events.
 
 ```json
@@ -5549,6 +5693,12 @@ Operator fields: `label` (≤ 100 chars), `notes` (≤ 2000), `lockout`
 in sweeps on the discovery's sources: see `POST /api/scanner/plan`; a locked
 discovery is never evicted or pruned by age), `keep`
 (boolean; never pruned by age). At least one key. Returns the `Discovery`.
+
+A **200** confirms the journal write. Reads and events can show the change
+earlier. If any line is refused, fails or remains unconfirmed after five
+seconds, the response is **503** `SCANNER_DISCOVERY_WRITE_UNCERTAIN`. The edit
+stays in memory. A late write or snapshot can still save it. After a restart,
+read the discovery again to see what was recovered.
 
 ```bash
 curl -X PATCH http://localhost:9000/api/scanner/discoveries/d_01JA2T7B9S0KQ4M3XZ8R6V5W2N \
@@ -5667,8 +5817,8 @@ or another parameter, answers 400 `VALIDATION_ERROR` naming the field.
 }
 ```
 
-Each item: `code` (the closed recorder decision codes, [SCANNER.md](SCANNER.md) Recorder
-decisions), `outcome` (`kept` for `finalized`, `refused`, `discarded`, or `progress` for
+Each item: `code` (one of the [recorder decisions](engineering/scanner-rules.md#recorder-decisions)),
+`outcome` (`kept` for `finalized`, `refused`, `discarded`, or `progress` for
 `started`, `shadow`, `classed`, `voiced` and `evicted`), `kind` (`session`: about a recording;
 `snapshot`: a refusal before any recording started), the source, observation and discovery ids
 (`discoveryId` null for a shadow not yet placed), `frequencyHz` (the discovery's frequency now;
@@ -6008,10 +6158,12 @@ type clears it. `result.decodersUnavailable` lists the probe decoder types (`dsd
 `lora-meshtastic`; sorted, unique) that could not run during this
 job; absent when none. A decoder that ran and heard nothing stays `no-sync`.
 
-**Analog voice.** Identify reads the live demodulator's analog transmissions
-(`live-audio:transmission`). The `analog-fm` and `analog-am` trials are ambient trials
-of decoder `live-audio` (`transport: "ambient"` while they run, `mode`: the
-transmission's modulation once matched). Without a protocol list in the request, both are planned
+**Analog voice.** Identify can run a private `analog-demod` trial on live IQ
+(`transport: "ambient"`) or captured IQ (`transport: "replay"`), even with live audio off.
+It also reads the live demodulator's analog transmissions (`live-audio:transmission`).
+These `analog-fm` and `analog-am` trials use decoder `live-audio` with
+`transport: "ambient"` while running. On a match, `mode` gives the transmission's
+modulation. Without a protocol list in the request, both are planned
 whenever either one is scored (the classifier cannot tell FM from AM voice); with a protocol list,
 only the analog protocols it names are planned (`planAnalogTrials`). A transmission matches a target when it is on the job's source, its
 frequency lies within the target's tolerance (`max(1 kHz, bandwidth/2)`) and it is
@@ -6021,27 +6173,32 @@ started; the core keeps the latest 32 (`IDENTIFY_ANALOG_MAX_TRANSMISSIONS`). `nf
 no evidence. Outcomes: `decoded` once a matching closed transmission exists
 and the newest one carried a CTCSS tone or a DCS code; `heard` when the matching
 closed transmissions carried neither (a squelch opening was heard, nothing was
-decoded; before the 2026-10-18 core this was `decoded`). `heard` is final and no other trial uses
-it.
-`timeout` when only a matching open one is present at the target's deadline;
-`no-sync` when live audio was on the target during the window but nothing matched;
-`unsupported` with reason `no-live-audio` when live audio was not running on the
-job's source, or not tuned within the tolerance, for the whole window. Since the 2026-10-18 core a
-match ends only the target's other waiting `live-audio` trials: probe runs, pending
-runs and ambient trials of other decoders keep running to their own end (an analog
-match no longer marks them `not-needed`), and the target finishes when every trial
-ended, so an identify job with analog evidence can run until its digital trials
-end. A digital decode keeps priority
+decoded; before the 2026-10-18 core this was `decoded`). `heard` is final and can also
+come from `analog-demod`.
+
+At the deadline, a `live-audio` trial with an open or pending match waits up
+to 2,750 ms for a closed match, including the data gate delay. If nothing
+matched at all, it reports `no-sync` if live audio covered the target at any
+point. If live audio never covered it,
+the standard core reports `not-needed` because it supplies the private live IQ
+runner (`runLive`). A core without `runLive` reports `unsupported` with reason
+`no-live-audio` in that case.
+
+Since the 2026-10-18 core, a `live-audio` match ends only the target's other
+waiting `live-audio` trials, and only when `exhaustive` is false. Probe runs,
+pending runs and ambient trials of other decoders continue. The target finishes
+when every trial has ended, so the job can still wait for digital trials. A digital decode keeps priority
 and then no `analog` is reported (a classified digital discovery keeps its protocol; analog evidence
 is supplementary and only appears in `result.analog`). Identify reads the same published
 transmissions as WebSocket and Activity, so the activity hygiene rules below
 ([live-audio:transmission](#live-audiotransmission)) apply: a flapping or carrier-less squelch
-opening is never evidence, and a closed event arrives up to the merge gap (1.5 s) after the audio
-ended. A trial that sees a matching open transmission at the target's deadline, or an opening
-the tracker still holds back (under the 500 ms minimum, started by the deadline), therefore
-waits up to 1 750 ms past the deadline (`IDENTIFY_ANALOG_SETTLE_MS`: merge gap plus the 250 ms
-hang; fixed from the deadline): a closed match that ended by the deadline in that time decides
-(`decoded` or `heard`), otherwise the trial ends `timeout` (never `no-sync`). Tone detection runs over every merged
+opening is never evidence. If a matching transmission is still open at the deadline
+or the tracker is holding back an opening that started by then (under the 500 ms
+minimum), the trial waits up to 2,750 ms past that deadline. This fixed limit
+(`IDENTIFY_ANALOG_SETTLE_MS`) allows 1,500 ms for merging, 250 ms for the
+squelch hang and 1,000 ms for the data decode gate. A closed match that ended
+by the deadline decides the trial immediately (`decoded` or `heard`). Without
+one, the trial ends in `timeout` (never `no-sync`). Tone detection runs over every merged
 segment, so a merged transmission gives the detector more audio, not less; a different speaker
 with a different confirmed tone is a separate transmission. A matching transmission with a CTCSS tone or a DCS
 code on a `commanded` or `relay` frequency makes the target `identified` with
@@ -6062,8 +6219,9 @@ the transmission tracker reported are used. `result.analog`:
 }
 ```
 
-Identify never starts or retunes live audio: to identify analog voice, listen on the
-target (or have listened in the last 30 s). The 2026-10-17 core left the outcome and state lists
+Identify never starts or retunes live audio. The `live-audio` trial can use
+transmissions you heard on the target in the last 30 s.
+The 2026-10-17 core left the outcome and state lists
 unchanged (`live-audio` and `no-live-audio` are values of the free-text `decoder` and
 `reason`); the 2026-10-18 core adds the trial outcome `heard`. A client with a closed outcome map must
 add it.
@@ -6214,7 +6372,7 @@ scanner:
 
 #### GET /api/scanner/captures
 
-Burst IQ captures (job option `capture`, [SCANNER.md](SCANNER.md#burst-iq-capture-fixtures)), newest first:
+Burst IQ captures (job option `capture`, [burst capture settings](engineering/scanner-rules.md#burst-iq-capture-fixtures)), newest first:
 
 ```json
 [
@@ -7028,11 +7186,10 @@ code, message }`. The redaction defaults (decision E2) were confirmed on
 
 ### Recordings
 
-A read-only inventory of the WAV recordings WaveKit already writes (since 2026-10-16,
-[spec](specs/web-gaps-8/requirements.md)): the per-call recordings of the
-dsd-fme decoders that record, and the scanner recordings
-(`recordings/{dv,analog}/<discoveryId>/` under the scanner storage directory;
-none when no scanner runs). DTOs in `packages/api-types/src/recordings.ts`.
+A read-only inventory of WAV recordings (since 2026-10-16,
+[spec](specs/web-gaps-8/requirements.md)). It covers WaveKit digital calls
+(including scanner probes), eligible native dsd-fme calls and scanner
+analog recordings. DTOs in `packages/api-types/src/recordings.ts`.
 While `RECORDINGS_REQUIRES_ACCESS` is true both routes exist only in protected
 mode; nothing is mounted in legacy mode (404). The inventory never writes,
 renames, deletes or trims a file. Keep, unkeep and delete (since 2026-10-17,
@@ -7064,11 +7221,57 @@ local start time or frequency in MHz; never in the opaque id). The query is
 checked strictly (unknown or repeated keys, `limit=10abc` or a malformed cursor
 answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
 
+**Sorting and grouping by frequency**
+
+- For individual recordings, use `sort=date` (default, newest modification first),
+  `sort=frequency` (lowest measured Hz first) or `sort=duration` (longest first).
+  Unknown values come last. Ties use the default date and id order.
+- Request `GET /api/recordings?groupBy=frequency&sort=count` for one page of
+  channels. The group orders are `latest` (default, most recent first), `count`
+  (most recordings first) and `frequency` (lowest Hz first). Ties use increasing
+  frequency, with null last. The usual `limit` and `cursor` page through `groups`.
+  `items` is empty, `matchedGroups` counts all matching groups and `matched`
+  counts all matching recordings. Without `groupBy`, both group fields are absent.
+- Use the returned `frequencyHz` as `groupHz` to open a group, for example
+  `GET /api/recordings?groupHz=446006250&sort=duration`. Use `groupHz=unknown`
+  for the group with `frequencyHz: null`. Omit `groupBy` when opening a group.
+  Pass the same search and filters to both requests. Start a new cursor when
+  changing order or filters. On `recordings:changed` refetch both first pages.
+- Where the active band plan defines a channel grid, the group key is the
+  channel centre. For example, on the EU 2 m plan, 145611000, 145612400 and
+  145612600 Hz all belong to 145612500 Hz, even when only one file remains.
+  Within half a channel step of a range edge, the nearest visible channel
+  wins on either side. For example, 466024900 and 466025100 Hz both reach
+  the first French paging centre at 466025000 Hz. Paging and land mobile
+  channels interleave throughout their shared coverage, so the nearest centre
+  wins there too. Dedicated bands such as amateur 2 m use the narrowest
+  visible plan. The scanner snaps within tolerance, then
+  uses the nearest centre on the finest grid for readings outside tolerance.
+  Refresh both views when the plan or region changes.
+- Without a grid, a group starts at the lowest visible whole Hz and includes
+  readings up to 1,562 Hz above that fixed point. The next reading starts
+  another group. This bounds the span even for a chain of offsets. Only this
+  fallback key can move with the lowest member. It uses admitted recordings
+  after the copies setting and before search and other filters.
+  Individual items retain their own frequencies. `channelHz` still means exact Hz.
+- All orders and groups read the same in-memory catalogue in one synchronous
+  pass after the usual indexing wait. With `nearHz`, `matchedByChannel` counts
+  matches by their measured whole Hz regardless of the order or page size.
+- A group's `name` follows the signal menu (saved frequency, plan channel, then
+  band). It is null if unnamed or at an unknown frequency. `count` is the sum
+  of `analog`, `digital` (calls and scanner digital voice) and `data` (scanner
+  analog files classified by Activity as paging, APRS or other data, including
+  bursts). Unclassified analog files stay analog. `kept` counts protected items,
+  `durationMs` sums known lengths, `unknownDurations` counts missing lengths
+  and `latest` is the newest `modifiedAt`. All figures use matching items only.
+
+A default recording page looks like this.
+
 ```json
 {
 	"items": [
 		{
-			"id": "dsd:0~20261016_141503_12345_P25_1A3_GROUP_TGT_9_SRC_2301234.wav",
+			"id": "dsd:0~20261016_141503_12345_YSF_1A3_GROUP_TGT_9_SRC_2301234.wav",
 			"kind": "dsd-fme-call",
 			"decoderId": "dsd-main",
 			"discoveryId": null,
@@ -7080,7 +7283,7 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
 			"talkgroup": "9",
 			"source": "2301234",
 			"frequencyHz": null,
-			"key": "dsd~20261016_141503_12345_P25_1A3_GROUP_TGT_9_SRC_2301234.wav",
+			"key": "dsd~20261016_141503_12345_YSF_1A3_GROUP_TGT_9_SRC_2301234.wav",
 			"ownerDiscoveryId": null
 		}
 	],
@@ -7106,7 +7309,7 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
 }
 ```
 
-- Order: newest `modifiedAt` first, ties by id; follow `nextCursor` (null on
+- Default order: newest `modifiedAt` first, ties by id; follow `nextCursor` (null on
   the last page). Each item appears exactly once across pages. `matched` counts
   the items the filters select (cursor aside); `counts` covers everything listed
   whatever the filters (`total`, `kept`, `bytes`, `byKind`).
@@ -7119,11 +7322,24 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
   `dsd:<n>~<name>` and its `key` `dsd~<name>`, as a dsd-fme call's;
   `decoderId` is the decoder named in the file name, null when it is not a
   current decoder. It is deleted like a dsd-fme call.
+  The verified `call_end` link supplies `startedAt` (the decoder's UTC call
+  start, including milliseconds) and `frequencyHz` (the channel in whole Hz).
+  New calls keep the channel observed at the first parsed line. If dsd-fme
+  buffered that line across a retune it can show the later channel. For older files,
+  only the frequency already stored on that row is available. Missing values
+  are null. A Kept file without its row has neither value.
+  The frequency filters and MHz search include these calls. The WAV's
+  `durationMs` measures saved audio, which may cover less than the call.
 - `activityEventId` is the Activity row linked to the recording (a dsd-fme or
   `dv-call` call's `call_end` row, a scanner analog recording's `recording-change` row;
   `GET /api/activity/:eventId`), read at list time from memory; null when no
   row is known (no such row, the row was pruned, or Activity is off). Older
   cores omit it. See "Recording links" under Activity.
+- A scanner analog file carries the same optional `content` code and `signal`
+  (`startedAt` and `durationMs`) as its linked `recording-change` payload.
+  Each is absent if the row lacks it or the link is unavailable. Neither is
+  inferred from the receipt. The file's own start and duration include the
+  audio before and after the detected signal.
 - `cut`, `part`, `parts` (scanner analog recordings only; other kinds and older
   cores omit them): `cut` says why the file ended early, read from the file's
   own receipt: `scanner-moved` (the tuner moved under the file: a sweep hop,
@@ -7156,15 +7372,11 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
   recorder's reason for keeping it, its finish code as the recorder decisions
   report it (`prior-none`: no digital prior, kept at once; `own-tone`: its
   audio carried a CTCSS tone; `joined-decode`; `final`: kept at the end of its
-  provisional hold; `noise-evidence` (since 2026-11-25): the recording admission
-  measured it as unpitched noise on a channel with proven analog voice whose
-  discovery made 15 or more such files in the hour before it (or did so in the
-  last 24 hours: the gate latch, see SCANNER.md), where such a file is
-  otherwise discarded, and it was kept as one of the 2 such files per
-  discovery per rolling hour so a listener can check the noise rule by ear; its
-  audio is noise, not a voice). Unknown values read `unchecked` and null, never guessed;
-  other kinds read null, `unchecked`, null, null. Nothing here changes what the
-  recorder keeps.
+  provisional hold). Older receipts can also carry `noise-evidence` for a file
+  kept as a sample of channel noise. New noise samples go to the scanner's
+  [quarantine](engineering/scanner-rules.md#noise-quarantine) outside the recordings list.
+  Unknown speech reads `unchecked`. The other fields are null when unknown.
+  Digital calls can also have `startedAt` as described above.
 - `facts` (since 2026-11-23; older cores omit it): the facts sidecar the store
   wrote when it kept a scanner analog file (`RecordingFacts`, schema `version: 1`,
   stored beside its receipt in the operation folder, never listed or counted as a
@@ -7237,7 +7449,7 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
   `GET /api/transmissions/:ref` ref.
 - `copyOf` (scanner analog recordings only; other kinds and older cores omit it): the
   scanner marked this file a copy (a ghost: the same audio heard again on another frequency, see
-  [SCANNER.md](SCANNER.md#analog-voice-recordings)) of the listed recording `key`, with the
+  [copy detection](engineering/scanner-rules.md#copies-ghosts)) of the listed recording `key`, with the
   copy's own `evidence` (`intermod`, `off-raster`), from its copy mark (the scanner keeps the marks
   in memory, loaded at start from `<scanner.storage.dir>/copies/`). Null when it is not a copy, or
   when the named original is no longer listed or is itself a copy (the file is shown again).
@@ -7262,26 +7474,24 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
 - `startedAtLocal` (local time, no zone) comes from the file name only when it
   is a real date and time; `durationMs` from the RIFF header of a plain PCM
   WAV, else null; `callType`, `talkgroup` and `source` from a dsd-fme name
-  (digits only, else null); `frequencyHz` only for a scanner recording whose
-  discovery centre is known. A recording keeps the folder (and `discoveryId`)
+  (digits only, else null). A scanner recording keeps the folder (and `discoveryId`)
   of the discovery it was made under; once that discovery is merged into
   another, even through a chain of merges, `frequencyHz` is the live owner's
   centre (unless the alias was released at the alias ceiling: then null), and
-  null when no live discovery owns the folder. dsd-fme names carry
-  no frequency, so it is null: the frequency is never guessed.
+  null when no live discovery owns the folder. Native `dsd-fme-call` names
+  carry no frequency and their `frequencyHz` stays null.
 - Never listed: files modified in the last 10 s (still being written),
   `TEMP_` files, live probe folders (`probe-*`), names that match neither the
   dsd-fme call pattern nor the scanner recording id, symbolic links and
   non-regular files. Files that vanish during a scan are skipped.
 - Digital call files (since 2026-11-25): a `dsd-fme-call` or `dv-call` file
-  (a YSF or D-STAR call; DMR, P25, NXDN, dPMR, ProVoice, EDACS and M17 names
-  are refused by name) is listed, counted and served only while a stored call row
+  is listed, counted and served only while a stored call row
   whose own trust fields prove the call clear links that exact file (the
   transmissions route's rule: an unproven or encrypted call, a file no row
   links, a pruned row and Activity off all leave it out). Its `id`, its `key`
   and the file route then answer 404 `RECORDING_NOT_FOUND`, as an unknown
   recording, and `counts` and `scannedFiles` leave it out. The answer is read
-  from the Activity store's link index in memory (one map read per item) at
+  from the Activity store's link index in memory at
   every listing and download, so a call's file appears once its row is linked:
   a link that comes, goes or changes for an indexed call file raises
   `revision` and sends a `recordings:changed` notice. The same rule holds for a
@@ -7289,14 +7499,16 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
   for links an older store gains at open, before and after a restart. Keep and
   delete of such a file answer 404 too; it stays on disk under the usual
   retention. A Keep of a listed call file records that its call was proven
-  clear, so a Kept call file stays listed and served once its row is pruned
-  (until it is unkept); a file kept before 2026-11-25 has no such record, shows
-  only while linked, and gains it once the Activity links load while a clear
-  call row still links it (one keep store write). Scanner
+  clear. A current refusal hides the file even when Kept. After pruning,
+  only a Keep verified under the current rule stays listed and playable.
+  WaveKit rechecks older Keeps when their Activity links load or change.
+  If the row is already gone or fails the check, the file stays Kept and
+  protected on disk but is hidden and returns 404. Scanner
   probe call files (`scanner-dv`) keep their own rules
-  ([SCANNER](SCANNER.md#digital-voice-recordings)).
+  ([scanner probe recordings](engineering/scanner-rules.md#digital-voice-recordings)).
 - Catalogue: the list is served from memory, never from a walk of the disk per
-  request, and kept sorted as it changes (a listing never sorts). The core
+  request, and kept in date order as it changes. Other orders rank matches
+  one page at a time. The core
   builds the catalogue in the background at start, newest folders first; until
   it is complete a listing waits at most 750 ms and then answers from what is
   indexed with `indexing: true`. Writers keep it current without a rescan: a
@@ -7326,7 +7538,7 @@ answer 400 `RECORDINGS_QUERY_INVALID`, with `fields` naming the parameter).
 - Live notices: the `recordings` WebSocket channel (protected mode only) sends
   `recordings:changed` with `data` holding `revision`, `added`, `removed`,
   `changed` and `indexing`: counts only, never an id, at most one a second.
-  Refetch the list.
+  Refetch the list and any open frequency summary.
 
 #### GET /api/recordings/:id/file
 
@@ -7469,6 +7681,12 @@ curl -X PUT --header "@$HOME/.config/wavekit/machine-token.header" \
 
 ## Activity
 
+[Search](#get-apiactivity) · [Event detail](#get-apiactivityeventid) ·
+[Facets](#post-apiactivityfacets) · [Trails](#get-apiactivitytrails) ·
+[Band map](#get-apiactivitybandmap) · [Timeline](#get-apiactivitytimeline) ·
+[Recording links](#recording-links) · [Status](#get-apiactivitystatus) ·
+[Cursor errors](#query-and-cursor-errors) · [WebSocket replay](#websocket)
+
 Persistent decoder-event search. On by default with bounded retention and
 admission (see [Configuration](#configuration)). Turn it off with
 `activity: { enabled: false }` or `WAVEKIT_ACTIVITY__ENABLED=false`. The
@@ -7533,7 +7751,7 @@ The store holds three kinds:
   `squelchMode: "noise"` and `noiseQuietingDb`. A close is stored one second after
   the final close is published (about 2.5 s after the audio ends for an ordinary
   squelch close, which first waits the 1.5 s merge gap), and not at all when an accepted paging or APRS reception matches it (pager data is
-  not voice; see [SCANNER.md](SCANNER.md#detection-quality-admission-association-and-data-bursts)).
+  not voice; see [detection rules](engineering/scanner-rules.md#detection-quality-admission-association-and-data-bursts)).
   Search with `kinds=analog-transmission`, by source or frequency. Admission is
   non-blocking and counted like decoder receptions, with one per-decoder
   token bucket per source (`analog:<sourceId>`).
@@ -7681,7 +7899,9 @@ and from a frequency the decoder itself reports in its payload. It is never
 inferred from decoded content or from a protocol constant. A decoder that reads
 its own device (external input, for example readsb with `rtlTcpHost`) has
 `sourceId: null`. `hz` is rounded to an integer in (0, 10^12]; anything else
-means no frequency.
+means no frequency. On IQ recordings and SDR++ inputs without a tuner snapshot,
+a raw audio decoder keeps the declared capture centre plus its offset as the
+target frequency. Its tuning trust remains `unverified`.
 
 `tuningTrust` (superseding the 2026-10-16 core's "unverified for every decoder") is
 the tuning ledger's label of the source's live edge (since 2026-11-12): `commanded`
@@ -7985,50 +8205,48 @@ A row with a playable recording has `recording: { id, durationMs }` in its
 summary (search, replay frames). `id` is the recording's stable key, the same
 string as the recordings catalogue item's `key`; `GET
 /api/recordings/<id>/file` plays it (protected mode). `durationMs` is the
-call's duration or the scanner file's length, null when unknown. One id joins
+saved audio length for app recordings, the call duration for native calls, or null when unknown. One id joins
 both directions:
 
 - row → recording: `recording.id`;
 - recording → rows: `GET /api/activity?refs=recordingId:<key>` (read from the
   refs index, a few ms at 250,000 rows), or the catalogue item's
   `activityEventId`;
-- `hasRecording=true` keeps only rows with a recording, `false` only rows
-  without one (also in facets and replay queries: `hasRecording` in the query
-  object). "With audio" is this filter.
+- In search and replay, `hasRecording=true` keeps rows whose summary shows a
+  recording after privacy checks. `false` includes rows whose link was withheld
+  and rows with no link. "With audio" uses this filter.
+
+A filtered page can be short or empty. Follow `nextPageToken` while present.
+For `hasRecording`, facets and `channelMatch` still count stored references.
+An explicit `refs=recordingId:<key>` filter excludes refused call links from
+search, replay, facets and `channelMatch`. Activity does not check the file. A fresh
+or still-loading recording can return 404, as can a deleted file until the
+link sweep runs.
 
 Which rows link:
 
 | Recording                                           | Activity row                                                                                                                                                                             |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| dsd-fme call (a configured decoder's per-call file) | its `call_end` row (`decoder-reception`, `outputType: "call_end"`, a `callId` ref). A file dsd-fme finds after the call ended (`wavFileUpdate`) updates that row: never a row of its own |
+| WaveKit digital call recording | its `call_end` row, matched by decoder, call id, protocol, slot and start instant |
 | scanner analog recording                            | one `recording-change` row, written when the scanner keeps the file for good (after any provisional hold). A file discarded at its finish or when its hold ends never gets a row         |
-| scanner digital voice (a probe's call file)         | not linked yet: the probe's call rows name no file of the catalogue                                                                                                                      |
+| native scanner probe WAV                            | no link to a parked native file                                                                                                                      |
 
-A dsd-fme per-call file is linked only to a call known clear: an encrypted
-call, or one whose encryption was never known, is never linked, so its audio
-never becomes playable. DMR per-call recordings are not listed, served,
-linked or recorded yet: `GET /api/recordings` lists no dsd-fme call file whose
-name says DMR (nor one whose name says no known protocol), its `file` route
-answers 404 for one, no Activity row links one (backfill included), and a
-dsd-fme decoder in `mode: dmr` is not asked for per-call files. A row linked
-to one before is read without its `recording` (REST and WebSocket alike), and
-the link sweep below unlinks it as for a deleted file. Until that sweep runs,
-the stored ref still counts: `hasRecording=true` and the facets may still
-count such a row as one with a recording, and `refs=recordingId:<key>` may
-still find it, although the row is read without `recording`. The sweep's
-unlink cannot be undone: when DMR recordings are listed again, rows it
-unlinked (DMR files and files whose name says no known protocol) stay without
-`recording` (a row is linked only at its `call_end`, and the one-time link
-backfill of older stores does not run again).
-Files dsd-fme already wrote stay on disk under the usual retention.
-No scanner probe call file is listed or served yet, whatever its protocol: a
-probe parks a call file that matches a call not known to be encrypted in its discovery's `dv`
-folder when it stops (on disk, under the scanner retention) and deletes the
-others, and a parked file, like one an older core moved into that folder, is
+A `dv-call` recording requires final clearance and a matching call binding.
+WaveKit checks the binding when reading the row and verifies the audio
+when opening the file by either key or inventory id. DMR, P25 phase 1,
+NXDN, YSF and D-STAR can qualify. See [Call recordings](DIGITAL-VOICE.md#call-recordings).
+Already linked native YSF and D-STAR files retain their existing replay
+rules. New native files do not acquire a link by matching a name and time.
+Native DMR and unknown files remain hidden. Refused links do not match a
+recording key search and their rows still match `hasRecording=false`.
+
+WaveKit lists and serves eligible `dv-call` recordings from scanner probes.
+Native probe files are separate. A probe that parks a native file in its discovery's `dv`
+folder leaves it under scanner retention. A parked file, including one
+moved there by an older core, is
 not in `GET /api/recordings`, answers 404 from
 `GET /api/scanner/recordings/:recordingId` and is not among an observation's
-`recordingIds` (see [SCANNER.md](SCANNER.md#digital-voice-recordings)). `dv-call` files a core wrote before this change are not
-filtered by protocol: their names carry no protocol.
+`recordingIds` (see [scanner probe recordings](engineering/scanner-rules.md#digital-voice-recordings)). Older unbound `dv-call` files remain hidden.
 
 A link goes when its file goes (pruned, deleted, retention, a removed
 discovery, removed by hand): once a complete catalogue has lacked the key on
@@ -8039,11 +8257,11 @@ refresh re-indexing folders, a pass that met a directory error, files left out
 at a bound, and, for a `dsd~` key only, a configured dsd-fme directory that is
 missing (not created yet, or unmounted); other keys are still judged. So a
 deleted file's link usually goes within two to three minutes. Only the summary and the refs change: the stored record stays as it
-was received. dsd-fme reports the file as an absolute path; Activity stores and
-serves its file name only (`decodedData.wavFile`), never a path, and drops a
+was received. For older native links, Activity stores and serves only the
+file name (`decodedData.wavFile`), never a path, and drops a
 `wavFile` that is not a call file name. It stores the name only for a call its
 `call_end` proves clear and whose file the recordings route may serve: an
-unproven or encrypted call (and a DMR call while DMR recordings are parked)
+unproven or encrypted call
 stores no file name. Rows stored by cores before links are
 linked once, in the background, after the store opens (rows of a probe whose
 file is not in the catalogue are unlinked by the sweep), and their `wavFile` is
@@ -8055,15 +8273,57 @@ A `recording-change` record's `payload`: `change` (`"finalized"`),
 `sourceId`, `frequencyHz` (the recorded centre, as measured or demodulated;
 null when unknown), `observationStartedAt` (the observation's start: a long
 transmission rolls over into several files, so a later file starts after it),
-`durationMs`, `finalizedAt` (its `producedAt`) and, since 2026-11-16,
+`durationMs` (audio length), `finalizedAt` (when kept) and, since 2026-11-16,
 `channel` (`{ discoveryId, frequencyHz }`: the discovery owning the file when
-it was kept, through merges, and that discovery's frequency). Its summary:
-category `voice`, protocol `analog`, one `durationMs` field, refs
-`recordingId`, `discoveryId` and `observationId`. With `channel` the summary is
-on the channel: title `FM voice` (never a frequency), `frequencyHz` the
-channel's and `channel` set; the measured centre stays in the record. Records
-written before have no `channel` and keep the title `Recording <MHz> MHz` and
-the recorded centre.
+it was kept, through merges, and that discovery's frequency). The protocol
+stays `analog`. Confirmed POCSAG and FLEX recordings use category `paging`,
+APRS uses `aprs`, and the three `Data` titles use `other`. Speech, unknown,
+recordings without content and rows stored by an older core stay `voice`. Its refs
+include `recordingId`, `discoveryId` and `observationId`. With `channel` the
+summary uses the channel frequency. The measured centre stays in the record.
+
+Use the summary `title` for the recording name. New rows carry `content` in
+both the payload and summary `fields`. The table lists the evidence available
+when the scanner kept the file. The audio measurements are estimates.
+
+| `content` | Title | Evidence |
+| --- | --- | --- |
+| `pocsag`, `flex`, `aprs` | POCSAG, FLEX, APRS | Confirmed decode for this observation |
+| `decoded-data` | Data | Other confirmed data or multiple data protocols |
+| `pager-burst` | Digital signal | Preamble followed by a data spectrum |
+| `data-burst` | Digital signal | A sustained symbol clock in the audio, or loud, flat bursts with little pitch and a quiet interval |
+| `speech` | FM voice | Pitch and level variation in the file |
+| `unknown` | FM transmission | Insufficient or conflicting evidence |
+
+Speech anywhere in the part rules out a data or protocol title. A page and
+a spoken reply in one file get `FM transmission`. A decode must fall within
+that part's detected span. Live decoder timestamps can reflect processing
+delay, so a message parsed after the signal ends can miss the title.
+A late decode dated inside the same observation and part can change
+`unknown` to a confirmed data name when the recorder found no possible
+speech. For replay, the entire gap-free IQ capture must also fit within
+the observation and this part's detected span. Pre-roll before the signal
+rules out a replay title. Search, detail and the recordings catalogue then use the new name
+on the same event and file. The category changes with the name. Reload
+a previously fetched row to see the correction.
+
+Older summaries without `content` can say `FM voice` or `Recording <MHz> MHz`
+without a speech measurement. Clients can display `FM transmission` for those.
+After a rollback the previous core's strict stored-record validator rejects
+the new `content` and `signal` keys. Its REST detail reader passes them through.
+The current core reads both old and new rows without a migration.
+
+For new scanner recordings `producedAt` gives the detected start. Search and
+replay order rows by sequence (`seq`). The feed uses `commitSeq`.
+The optional payload member `signal` holds that `startedAt` (ISO) and `durationMs`
+from the first to last accepted detections in the part's available input.
+Rejected tracks and an overwritten start cannot extend that span. The summary adds
+`signalDurationMs` to `fields` when available. Joined transmissions include
+the gap between them. Pre-roll and the closing hang count only toward audio
+length (`recording.durationMs` and the existing `durationMs` field).
+Without signal timing the core uses the file start, then observation start,
+then `finalizedAt` if both starts are unknown. `receivedAt` remains the time
+Activity took the event. Older stored rows keep their original order and times.
 
 #### Channels
 
@@ -8351,7 +8611,8 @@ Body `{ "query": { }, "dimensions": ["kind"] }`. Dimensions are `category`,
 unique). `channel` counts rows per channel frequency (decimal Hz); null counts
 the rows without a stored channel. One read with a `nearHz` query gives the
 channel, each neighbour and the nearby total; while at most 32 channels match,
-the `channel` counts sum to the rows the same query lists.
+the `channel` counts sum to the rows the same query lists unless
+`hasRecording` is affected by a withheld link (see [Recording links](#recording-links)).
 **Response** (200): `facets`, `scanned`, `truncated`, `snapshot`, and
 `channelMatch` with a channel query. The scan stops at 50,000 rows and 32
 values per dimension.
@@ -8555,6 +8816,10 @@ They do not enter the replaceable telemetry queue. Each message is
 Types:
 
 - `activity:subscribed` — `{ id }`
+- `activity:renamed` — an array of Activity event IDs, once per subscribed socket when a
+  commit identifies recordings. More than four changes in a commit give an empty array.
+  Refresh facets and use `GET /api/activity/:eventId` for IDs already displayed or held.
+  The hint has no replay cursor and is never replayed.
 - `activity:records` — `{ id, items, scannedThrough, cursor }`
 - `activity:progress` — `{ id, scannedThrough, cursor }` when a page was empty
 - `activity:reset` — `{ id, reason }` (`invalid-cursor`, `cursor-expired`,
@@ -8614,6 +8879,8 @@ decoder link counts as it does for a call with an id.
   catalogue kind), `protocol`, `sourceId`, `channel` (`hz` the channel, `measuredHz` the recorded
   centre, `name` null).
 - `startedAt`, `endedAt`, `durationMs`: the registry's, else the stored record's own fields.
+  When a retune or source loss cuts a transmission with active observations, its end includes
+  the time until that cut. A wait for a rollover after the last observation ended adds no duration.
   `close` (`{ reason, complete }`) while the registry holds it, else null. `part` from the file.
 - `tone` (analog only): `heard`, `none` or `not-measured` with a `why`. A heard tone wins over
   `none` and `not-measured` whichever producer heard it (`from` names it: `recorder` or
@@ -8632,7 +8899,9 @@ decoder link counts as it does for a call with an id.
   clear), else `unproven` (no audio is listed). A file's catalogue entry alone never makes a call
   clear. The web mock follows the same rule.
 - `noAudioReason`: why nothing was recorded when the registry noted it (`refused:slots`,
-  `refused:cpu`, `encrypted`, `unclean`, `noise`).
+  `refused:cpu`, `encrypted`, `unclean`, `noise`). A scanner recording can finish after the last
+  observation closes. Its final noise verdict can then fill in a missing reason while the registry
+  still holds the transmission. A linked recording clears the reason.
 - `group`: `{ id, heuristic: false, members }`, the transmissions of the same channel run that
   the registry still holds (at most 64); null once it no longer holds it.
 - `gone`: `activity` (a named row is gone) and `audio` (a named file is no longer listed).
@@ -8785,6 +9054,12 @@ the client gets the default profile (`scanner.ws.spectrumHz` ×
 ```
 
 ### Server Messages
+
+[Decoder output](#decoderoutput) · [Sources](#sourceconnected) · [Tuner](#tunercommand-sent) ·
+[Metrics](#metrics) · [Fanout](#fanoutsnapshot) · [Live audio](#live-audiolevel) ·
+[Digital voice](#digital-voicecall) · [Scanner](#scanner-channel) · [Spectrum](#spectrum-channel) ·
+[Band plans](#bandplans-channel) · [Vessels](#vessels-channel) · [APRS](#aprs-channel) ·
+[Mesh](#mesh-channel) · [Subscription reply](#subscribed) · [Errors](#error)
 
 #### decoder:output
 
@@ -9509,14 +9784,13 @@ most 1/s per (job, target); the latest state is always delivered.
   `decoder-unavailable`, `no-live-audio`, `adsb-window`: a protocol the request
   names in `protocols` inside the ADS-B window, where only readsb is eligible;
   `mode` and `transport` null),
-  `not-needed` (an earlier trial decoded and `exhaustive` is false; an analog
-  match no longer causes it, since 2026-10-18), `cancelled` and `heard` (a `live-audio`
-  trial whose matching transmission carried no CTCSS tone or DCS code; `decoded`
-  on a `live-audio` trial now means a tone or code was heard). `transport` is
-  `offset`, `channel`, `ambient` (since 2026-10-16: an already-running AIS, ACARS, VDL2 or LoRa
-  decoder; since 2026-10-17: decoder `live-audio` for `analog-fm` / `analog-am`) or
-  `replay` (a probe decoder fed from an IQ capture of the target, after the
-  transmission ended); see `POST /api/scanner/identify`.
+  `not-needed` (an earlier trial decoded and `exhaustive` is false, or a
+  `live-audio` trial was unnecessary), `cancelled` and `heard` (an analog trial
+  heard a transmission without decoding a CTCSS tone or DCS code). `transport` is
+  `offset`, `channel`, `ambient` (since 2026-10-16 for an already-running AIS,
+  ACARS, VDL2 or LoRa decoder, since 2026-10-17 for `live-audio`, and also for
+  private live `analog-demod` trials) or `replay` (a trial on captured IQ).
+  See [POST /api/scanner/identify](#post-apiscanneridentify).
 - `result`: see `POST /api/scanner/identify`, including `artefact?`,
   `ended?: "window-moved"`, and `analog?` and `decodersUnavailable?`.
 - `verdict`: on a final target only; see `POST /api/scanner/identify`.
@@ -10072,21 +10346,42 @@ The API does not currently implement rate limiting. For production deployments, 
 
 ## CORS
 
-The audio stream ports have their own rule: legacy mode sends
-`Access-Control-Allow-Origin: *` without credentials, and protected mode allows
-only the access layer's allowed origins. See
-[GET /stream](#get-httplocalhost8081stream-and-streamwav).
+In default (legacy) mode the core checks `Host` and `Origin` before running
+a REST handler, opening `/ws` or serving either HTTP audio port. A refusal
+returns 403, including for simple requests and preflights.
 
-CORS is enabled by default, allowing requests from any origin. In legacy
-mode REST responses expose `Retry-After` to the browser
-(`Access-Control-Expose-Headers: Retry-After`). Configure via:
+- `Host` may be an IP address, a single name such as `localhost` or `wavekit-api`,
+  a name ending in `.local`, `.home.arpa` or `.internal`, or a host listed via
+  `api.cors.origins`. A valid port does not affect the host check.
+- Pages on the request hostname can use any port, including the web app's own
+  port. Loopback names and addresses (`localhost`, `127.0.0.0/8`, `[::1]`) can
+  also reach each other. For a page on a different host, add its exact origin.
+- The CLI, scripts, health checks, download links and media players can omit
+  `Origin`. An explicit `Origin: null` is refused. Responses vary by `Origin`
+  and echo only an accepted origin. REST exposes `Retry-After` and the discovery
+  store epoch and revision headers.
+
+The list defaults to `[]`. Use lowercase, canonical HTTP or HTTPS origins
+without a path, trailing slash, default port or wildcard. For example, to let
+a separate dashboard reach the API by IP, and to accept `radio.example.org`
+as a request host, use
 
 ```yaml
 api:
   cors:
-    enabled: true
-    origins: ["*"]
+    origins: ["https://dashboard.example.org:8443", "https://radio.example.org"]
 ```
+
+Set `WAVEKIT_API__CORS__ORIGINS='["https://dashboard.example.org:8443"]'`
+to replace the list, or `WAVEKIT_API__CORS__ORIGINS__0` to replace an existing
+first YAML entry. Restart the core after changing the list. Only add hosts
+you trust on all ports. A proxy should preserve the original Host and Origin.
+
+These checks do not authenticate clients. Raw TCP audio has no HTTP headers
+and remains outside this rule. [Protected mode](#protected-runtime-opt-in)
+uses its own authority and origin lists and ignores this list.
+
+## Signal evidence and receiver settings
 
 ### Scanner evidence and activity
 
@@ -10120,9 +10415,11 @@ existing pagination. Both numbers must be finite. Non-finite values return 400
 or `"Invalid query parameter: toleranceHz must be a finite number"`; multiple
 problems are joined with `; `. A tolerance without a centre is invalid.
 
+#### Receiver spurs
+
 Records the scanner judged to be receiver spurs (a steady narrow line at one
 offset from the tuned centre, seen from at least 3 tuned centres; see
-[SCANNER.md](SCANNER.md)) carry `receiverSpur: { offsetHz, sampleRateHz,
+[admission rules](engineering/scanner-rules.md#admission)) carry `receiverSpur: { offsetHz, sampleRateHz,
 centres, lastAtMs }` and are left out of `GET /api/scanner/discoveries` unless
 `includeReceiverSpurs=true` (boolean). They are never deleted for it, and
 `GET /api/scanner/discoveries/:id` still returns them with the field. A record
@@ -10148,11 +10445,15 @@ field goes once the offset is learned again, published as a discovery update,
 and with the flag when it lifts. Clients say "possible spur (unverified)", not
 "spur", and not a clean signal. Older cores never set the field.
 
+#### Wait for a signal
+
 `POST /api/scanner/identify` accepts `waitUntilSignal: true` and optional `waitMs`
 (integer 1 000–600 000, default 300 000; requires `waitUntilSignal: true`). It waits
 for a gated transmission, including one already on air, then counts `timeoutMs`
 from that transmission's start. If none arrives, the result is `unidentified`
 with `ended: "no-signal"`, cancelled trials and no verdict or miss.
+
+#### Sweep progress
 
 Sweep job progress optionally includes `hops`, an array in plan order with
 `hopIndex`, `visits`, `timeMs`, `holdMs` and nullable `lastVisitAgeMs`.
@@ -10180,8 +10481,11 @@ On `spectrum:frame`, tracks add optional `gate: "pending" | "passed"` and
 `channelSnrDb` (channel-slot SNR, distinct from per-bin `snrDb`). `below` tracks
 are not sent; `surfaced` means the channel gate passed. Older cores omit these fields.
 
+#### Identify trial outcomes
+
 `ScannerIdentifyTrial.decoder` includes `analog-demod`, with `mode: "nfm" | "am"`
-and `transport: "replay"`. Outcomes include `not-needed` (remaining trial unnecessary),
+and `transport: "ambient"` for live IQ or `"replay"` for captured IQ.
+Outcomes include `not-needed` (remaining trial unnecessary),
 `skipped-budget` (no CPU admission), `unsupported` (cannot run), `heard` (voice
 without decoded tone), `data-like` and `carrier-only`, alongside `pending`,
 `running`, `decoded`, `no-sync`, `crc-errors`, `timeout` and `cancelled`.
@@ -10224,6 +10528,8 @@ use a 2 s buffer; loopback sources use 0. Recordings and non-IQ formats are not 
 Set `seconds: 0` to opt out. The buffer adds no delay while the link is smooth.
 See the [instrumentation record](engineering/LINK-BURST-2026-10-INSTRUMENTATION.md).
 
+### ADS-B discovery anchors
+
 Scanner discovery responses add optional `anchor: "decode"` and `aircraftCount`
 fields. A decode anchor identifies a nominal emission channel from confirmed,
 verified ambient decodes. All accepted evidence for a decode-anchored protocol
@@ -10236,7 +10542,7 @@ numeric zero placeholders, not measurements; `obwMethod` is `"on-bins"`.
 Clients must use the anchor flag to hide these unavailable measurements. `aircraftCount` is the number of distinct
 confirmed ICAOs in the inclusive preceding 60 seconds, capped at 4096, and ages through a timer at aircraft expiry (confirmation +
 60,001 ms for the inclusive window), with discovery updates subject to the 5-second rate limit. Decode anchors are separate from nearby spectrum carriers and use normal
-scanner retention. See [decode-anchored ADS-B](SCANNER.md#decode-anchored-ads-b).
+scanner retention. See [decode-anchored ADS-B](engineering/scanner-rules.md#decode-anchored-ads-b).
 
 For a fresh decode anchor (the target is the anchor discovery itself, at its exact
 frequency with zero bandwidth, and `aircraftCount` is above zero or its last

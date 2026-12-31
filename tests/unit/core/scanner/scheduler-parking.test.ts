@@ -294,6 +294,30 @@ describe("SweepScheduler parking (R 1.1, 1.3)", () => {
 		])
 	})
 
+	it("visits both replacement windows before completing a sweep after a disjoint range edit", () => {
+		const h = parked({ ranges: [{ startHz: A - 20_000, endHz: A + 20_000 }] })
+		const centres = [A + 2 * MHZ, A + 2.8 * MHZ]
+		h.s.replan(
+			makeHopPlan(centres),
+			makeNormalisedSpec({
+				revisit: noRevisit,
+				ranges: [{ startHz: A + 1.6 * MHZ, endHz: A + 3 * MHZ }],
+				stop: { afterSweeps: 1, afterMs: null, onFirstDecoded: false },
+			}),
+		)
+		for (const [hopIndex, centreHz] of centres.entries()) {
+			expect(h.untilActions()).toEqual([
+				{ type: "tune", hopIndex, centreHz, gainTenthsDb: 496 },
+			])
+			expect(h.s.progress().coverage).toBe(hopIndex / 2)
+			h.settle()
+		}
+		expect(h.untilActions()[0]).toEqual({
+			type: "sweep-complete",
+			sweepIndex: 0,
+		})
+	})
+
 	it("a plan becoming multi-hop leaves the park at the hop boundary", () => {
 		const h = parked()
 		const B2 = A + 3 * MHZ

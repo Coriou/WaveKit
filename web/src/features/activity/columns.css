@@ -12,9 +12,9 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		height: 54px;
+		height: 61px;
 		box-sizing: border-box;
-		padding: 8px 10px 2px 18px;
+		padding: 15px 10px 10px 18px;
 	}
 	.wkac-count {
 		flex: none;

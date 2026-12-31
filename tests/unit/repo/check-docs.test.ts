@@ -179,6 +179,15 @@ describe(
 			return { dir, git, write, commit }
 		}
 
+		it("flags a broken relative link in the scanner rules", () => {
+			const r = repo()
+			mkdirSync(join(r.dir, "docs/web"))
+			mkdirSync(join(r.dir, "packages"))
+			r.write("docs/engineering/scanner-rules.md", "[guide](../missing.md)")
+			const broken = userDocs(r.dir).flatMap(f => brokenLinks(f, r.dir))
+			expect(broken).toEqual(["../missing.md"])
+		})
+
 		it("fails a change without its page and accepts the trailers", () => {
 			const r = repo()
 			const base = r.git("rev-parse", "HEAD")

@@ -281,6 +281,7 @@ describe("decoder enablement composition", () => {
 			getStatus: () => undefined,
 			stageDecoderOptions: () => false,
 			isRestartPending: () => false,
+			channelListRefusal: () => null,
 			applyDecoderMode: vi.fn(async (_id: string, _mode: string) => {}),
 		}
 		const binding = composeDecoderModes(

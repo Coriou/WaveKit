@@ -29,6 +29,8 @@ export interface BranchConfig {
 	// Created inactive: it receives no data (and counts no drops) until
 	// activateBranch(), so a consumer that is still starting cannot fill it.
 	deferred?: boolean
+	/** Actual stream position and missing bytes, including upstream overflow. */
+	onGap?: (atInputByte: number, droppedInputBytes: number) => void
 }
 
 /**
@@ -84,6 +86,8 @@ export interface FanoutManagerEvents {
 }
 
 interface BranchState {
+	onGap: BranchConfig["onGap"]
+	pendingGapBytes: number
 	stream: PassThrough
 	/** False while a deferred branch waits for its consumer. */
 	active: boolean
@@ -305,6 +309,8 @@ export class FanoutManager extends EventEmitter {
 		})
 
 		const branchState: BranchState = {
+			onGap: config.onGap,
+			pendingGapBytes: 0,
 			stream,
 			active: config.deferred !== true,
 			highWaterMark,
@@ -407,6 +413,7 @@ export class FanoutManager extends EventEmitter {
 		clearTimeout(branch.startupTimer)
 		branch.startupTimer = undefined
 		this.clearEpisode(branch)
+		this.finishGap(branch)
 		// End the stream gracefully
 		branch.stream.end()
 		// Destroy to release resources
@@ -422,8 +429,8 @@ export class FanoutManager extends EventEmitter {
 		return Array.from(this.branches.keys())
 	}
 
-	distribute(chunk: Buffer): void {
-		this.distributeData(chunk)
+	distribute(chunk: Buffer, droppedAfter = 0): void {
+		this.distributeData(chunk, droppedAfter)
 	}
 
 	congestedBranchIds(out: Set<string>): void {
@@ -469,7 +476,7 @@ export class FanoutManager extends EventEmitter {
 	// Requirement 2.3: Copy data to all active branches
 	// Requirement 2.4: Emit backpressure without blocking source
 	// Requirement 2.6: Prioritize real-time flow over buffering
-	private distributeData(chunk: Buffer): void {
+	private distributeData(chunk: Buffer, droppedAfter = 0): void {
 		const chunkLength = chunk.length
 
 		for (const [branchId, branch] of this.branches) {
@@ -487,9 +494,6 @@ export class FanoutManager extends EventEmitter {
 			// for that branch until it drains. This prevents one slow consumer
 			// from blocking the entire pipeline or consuming excessive memory.
 
-			// Track total bytes attempted to be written (before dropping)
-			branch.totalBytesWritten += chunkLength
-
 			// Startup-only refusal: the startup period ended with a writable
 			// backlog at or above the normal mark. It ends on any chunk once the
 			// stream is writable and its writable backlog is below the mark; a
@@ -501,20 +505,22 @@ export class FanoutManager extends EventEmitter {
 					!stream.writableEnded &&
 					stream.writableLength < branch.highWaterMark
 				) {
+					this.finishGap(branch)
 					branch.startupDraining = false
 					branch.dropLogged = false
 				} else {
-					this.countDrop(branchId, branch, chunkLength)
+					this.countDrop(branchId, branch, chunkLength, droppedAfter)
 					continue
 				}
 			}
 
 			if (branch.backpressure) {
 				// Already in backpressure state, drop packet and track metrics
-				this.countDrop(branchId, branch, chunkLength)
+				this.countDrop(branchId, branch, chunkLength, droppedAfter)
 				continue
 			}
 
+			branch.totalBytesWritten += chunkLength
 			let canWrite = false
 			try {
 				if (!branch.stream.destroyed) {
@@ -542,6 +548,15 @@ export class FanoutManager extends EventEmitter {
 					"Error writing to branch stream (likely closed)",
 				)
 				continue
+			}
+
+			// Upstream loss follows this write. It belongs to the source's
+			// counters, never to the fanout's own drop totals.
+			if (droppedAfter && branch.onGap && !branch.stream.destroyed) {
+				branch.pendingGapBytes += droppedAfter
+				// If this write filled the branch, further drops can share
+				// this position until drain or removal.
+				if (canWrite) this.finishGap(branch)
 			}
 
 			if (!canWrite) {
@@ -608,9 +623,19 @@ export class FanoutManager extends EventEmitter {
 		branch.backpressureSince = undefined
 		branch.lastDrainAt = new Date(drainTime).toISOString()
 
+		// A drain listener can synchronously release more IQ. Mark the
+		// preceding drop run before any of those bytes reach this branch.
+		this.finishGap(branch)
 		// Emit drain event with duration for telemetry; it also wakes the absorber.
 		this.emit("drain", branchId, durationMs)
 		this.log.debug({ branchId, durationMs }, "Branch drained, resuming flow")
+	}
+
+	private finishGap(branch: BranchState): void {
+		const dropped = branch.pendingGapBytes
+		if (!dropped) return
+		branch.pendingGapBytes = 0
+		branch.onGap?.(branch.totalBytesWritten - branch.droppedBytesTotal, dropped)
 	}
 
 	/** Counts one dropped chunk; the first of a congestion episode warns. */
@@ -618,7 +643,10 @@ export class FanoutManager extends EventEmitter {
 		branchId: string,
 		branch: BranchState,
 		chunkLength: number,
+		droppedAfter: number,
 	): void {
+		branch.totalBytesWritten += chunkLength
+		if (branch.onGap) branch.pendingGapBytes += chunkLength + droppedAfter
 		branch.droppedBytesTotal += chunkLength
 		branch.droppedChunksTotal++
 		if (branch.dropLogged) return

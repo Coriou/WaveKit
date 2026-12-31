@@ -1,9 +1,10 @@
 /** Zod schema of the persisted per-source engine state (spec § 8 `engine/<sourceId>.json`). */
+import { ENGINE_STATE_VERSION } from "../state-versions.js"
 import { z } from "zod"
 import type { Assert, EngineState, SchemaMatches } from "./types.js"
 
 export const EngineStateSchema = z.object({
-	version: z.literal(1),
+	version: z.literal(ENGINE_STATE_VERSION),
 	absoluteFloors: z.array(z.object({ key: z.string(), dbfs: z.number() })),
 	spurs: z.array(
 		z.object({

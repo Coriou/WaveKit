@@ -9,6 +9,7 @@ import { z } from "zod"
 import { WaveKitError } from "../../utils/errors.js"
 import type { Assert, FreqRange, SchemaMatches } from "./types.js"
 
+const OCCUPANCY_VERSION = 1
 export const DEFAULT_BUCKET_HZ = 12_500
 export const DEFAULT_MAX_BUCKETS = 20_000
 export const OCCUPANCY_HOURS = 168
@@ -56,7 +57,7 @@ const SlotsSchema = z
 	)
 const CarrySchema = z.number().min(0).lt(1_000)
 export const OccupancyStateSchema = z.object({
-	version: z.literal(1),
+	version: z.literal(OCCUPANCY_VERSION),
 	bucketHz: z.number().int().positive(),
 	buckets: z.array(
 		z.object({
@@ -218,6 +219,12 @@ export class OccupancyHistory {
 		this.maxBuckets = maxBuckets
 	}
 
+	private changes = 0
+
+	get revision(): number {
+		return this.changes
+	}
+
 	get size(): number {
 		return this.buckets.size
 	}
@@ -232,6 +239,7 @@ export class OccupancyHistory {
 			return
 		const span = this.indexSpan(usable)
 		if (span === null) return
+		this.changes++
 		// buckets below the top maxBuckets of the span would be evicted by this same block
 		const first = Math.max(span[0], span[1] - this.maxBuckets + 1)
 		const activeIdx = this.activeIndexes(usable, active, first)
@@ -303,11 +311,12 @@ export class OccupancyHistory {
 				carryObservedMs: b.carryObservedMs,
 				carryActiveMs: b.carryActiveMs,
 			})
-		return { version: 1, bucketHz: this.bucketHz, buckets }
+		return { version: OCCUPANCY_VERSION, bucketHz: this.bucketHz, buckets }
 	}
 
 	importState(s: OccupancyState): boolean {
 		if (s.bucketHz !== this.bucketHz) return false
+		this.changes++
 		this.buckets.clear()
 		for (const entry of s.buckets) {
 			const observed = decodeSlots(entry.observed)

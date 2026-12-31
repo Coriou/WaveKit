@@ -1,4 +1,5 @@
 /** Scanner-private recording authority. Prepared records never grant download availability. */
+import { RECORDING_OPERATION_VERSION } from "../../state-versions.js"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 
@@ -46,7 +47,7 @@ export function recordingArtifact(
 
 export const PreparedRecordingMetadataSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(RECORDING_OPERATION_VERSION),
 		operationId: UUIDSchema,
 		producerRecordingId: UUIDSchema,
 		discoveryId: RecordingIdentitySchema,

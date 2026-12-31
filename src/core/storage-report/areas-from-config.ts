@@ -4,6 +4,7 @@
  * retention block. Paths are resolved to absolute and never leave the core.
  */
 import { join, resolve } from "node:path"
+import { dsdFmeRecordingDir } from "../dv-recorder/directories.js"
 import type {
 	StorageActivityRetention,
 	StoragePartBounds,
@@ -100,8 +101,10 @@ export const SCANNER_CAPTURES_DIR = "captures"
 /** Directory of the IQ capture route (`POST /api/iq-captures`) under the state dir. */
 export const IQ_CAPTURES_DIR = "iq-captures"
 
-/** Default per-call WAV directory of the dsd-fme adapter. */
-export const DSD_FME_DEFAULT_RECORDING_DIR = "/app/decoded_calls"
+export {
+	DSD_FME_DEFAULT_RECORDING_DIR,
+	dsdFmeRecordingDir,
+} from "../dv-recorder/directories.js"
 
 /**
  * `scanner.storage` as the storage report reads it. The bounds other than maxRecordingsMb are
@@ -219,31 +222,6 @@ export interface StorageAreaInputs {
 	accessDirectory: string | null
 	/** `logging.dir`; unset omits the area. */
 	logsDir?: string | undefined
-}
-
-function optionString(
-	options: Record<string, unknown> | undefined,
-	key: string,
-): string | undefined {
-	const value = options?.[key]
-	return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-/**
- * The absolute per-call WAV directory a dsd-fme decoder writes, or null when it does not
- * record. Mirrors the adapter: `output: wav` uses `wavDir`, else `perCallRecordingDir`;
- * `enablePerCallRecording` uses `perCallRecordingDir`; both default to /app/decoded_calls.
- */
-export function dsdFmeRecordingDir(
-	options: Record<string, unknown> | undefined,
-): string | null {
-	const perCall =
-		optionString(options, "perCallRecordingDir") ??
-		DSD_FME_DEFAULT_RECORDING_DIR
-	if (options?.["output"] === "wav")
-		return resolve(optionString(options, "wavDir") ?? perCall)
-	if (options?.["enablePerCallRecording"] === true) return resolve(perCall)
-	return null
 }
 
 /**

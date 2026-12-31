@@ -40,7 +40,7 @@ import {
 	replaceTransmission,
 	transmissionNav,
 } from "../../src/features/transmission/nav.ts"
-import { knownRows } from "../../src/features/transmission/TransmissionView.tsx"
+import { detailFacts } from "../../src/features/transmission/TransmissionView.tsx"
 import { toneRow, toneText } from "../../src/features/transmission/words.ts"
 import type { DrawerId } from "../../src/shell/store.ts"
 import { shellStore } from "../../src/shell/store.ts"
@@ -159,7 +159,7 @@ describe("1. a live transmission's row whose record could not be read", () => {
 			from: "live-demod",
 			why: "no-record",
 		})
-		const tone = knownRows(t).find(r => r.term === "Tone")
+		const tone = detailFacts(t).find(r => r.term === "Tone")
 		expect(tone?.value).toBe("Not measured")
 		expect(tone?.hint).toMatch(/record could not be read/)
 	})

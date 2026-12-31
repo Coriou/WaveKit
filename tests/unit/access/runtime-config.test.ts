@@ -72,6 +72,15 @@ function proxyAccess(): ProtectedRuntimeAccessConfig {
 }
 
 describe("protected runtime deployment mapping", () => {
+	it("ignores the former wildcard example only in protected mode", () => {
+		const config = runtimeConfig()
+		const api = { ...config.api, cors: { enabled: true, origins: ["*"] } }
+		expect(ConfigSchema.parse({ ...config, api })).toEqual(
+			ConfigSchema.parse(config),
+		)
+		expect(ConfigSchema.safeParse({ api }).success).toBe(false)
+	})
+
 	it("defaults to legacy and preserves explicit legacy without deployment inputs", () => {
 		expect(AccessRuntimeConfigSchema.parse(undefined)).toEqual({
 			mode: "legacy",

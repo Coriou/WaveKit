@@ -8,8 +8,10 @@ import type {
 	DecodePosition,
 	JsonValue,
 } from "@wavekit/api-types"
+import { recordingCategory } from "@wavekit/api-types"
 import type { CategoryName } from "@wavekit/brand/react"
 
+import { evidenceOfRecord, recordingName } from "../../data/recording-names.ts"
 import { clockText } from "../display.ts"
 import { formatWidth } from "../format.ts"
 import { fieldText, protocolText, rowView } from "../activity/rows.ts"
@@ -31,7 +33,7 @@ export interface MessageBadge {
 
 export interface MessageView {
 	icon: CategoryName | null
-	/** Header label: "POCSAG 1200", "VDL2 · CPDLC", "NFM voice". */
+	/** Header label: "POCSAG 1200", "VDL2 · CPDLC", "NFM". */
 	protocol: string
 	badges: MessageBadge[]
 	/** "14:02:39" local. */
@@ -212,10 +214,26 @@ export function summaryOfRecord(record: ActivityRecord): ActivitySummary {
 				decoderId: null,
 				sourceId: p.sourceId,
 				protocol: "analog",
-				category: "voice",
+				category: recordingCategory(p.content),
 				frequencyHz: p.channel?.frequencyHz ?? p.frequencyHz,
 				entityKey: null,
-				title: "FM voice",
+				title: recordingName(p.recordingId, evidenceOfRecord(record)),
+				fields: [
+					...base.fields,
+					...(p.signal
+						? [
+								{
+									key: "signalDurationMs",
+									label: "Signal duration",
+									value: p.signal.durationMs,
+									unit: "ms",
+								},
+							]
+						: []),
+					...(p.content
+						? [{ key: "content", label: "Content", value: p.content }]
+						: []),
+				],
 				recording: { id: p.recordingId, durationMs: p.durationMs },
 				...(p.channel ? { channel: { ...p.channel } } : {}),
 			}
@@ -350,15 +368,8 @@ export function messageView(
 	let sub: string
 	if (analog) {
 		const mod = coreFields.find(f => f.key === "modulation")?.value
-		protocol = `${typeof mod === "string" ? mod.toUpperCase() : "Analog"} voice`
+		protocol = typeof mod === "string" ? mod.toUpperCase() : "Analog"
 		sub = row.subtitle
-			.split(" · ")
-			.filter(
-				p =>
-					p !== "Analog voice" &&
-					p !== (typeof mod === "string" ? mod.toUpperCase() : ""),
-			)
-			.join(" · ")
 	} else if (notice) {
 		protocol = "Activity"
 		sub = row.subtitle
@@ -415,7 +426,7 @@ export function messageView(
 		)
 			return false
 		if (text !== null && f.value === text) return false
-		// the header already says "NFM voice"
+		// the header already says "NFM"
 		if (analog && f.key === "modulation") return false
 		// identifiers already in the title or subtitle; readings (with a unit) always stay
 		if (!f.unit && typeof f.value !== "boolean" && said(f, said_)) return false
@@ -434,11 +445,12 @@ export function messageView(
 		badges,
 		time: timeOf(item.producedAt),
 		title: row.title,
-		large: !notice && !analog && item.category === "voice",
+		large: kept || (!notice && !analog && item.category === "voice"),
 		sub,
 		text,
 		mono: isMono(protocol, text),
 		toneOnly:
+			!kept &&
 			!notice &&
 			item.category === "paging" &&
 			text === null &&

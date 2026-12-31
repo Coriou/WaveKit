@@ -120,6 +120,7 @@ import type { StationEstimateProvider } from "../core/station-estimate/contract.
 import type { StationService } from "../core/station/contract.js"
 import type { StorageReportProvider } from "../core/storage-report/contract.js"
 import { aprsRoutes } from "./routes/aprs.js"
+import { STATE_ISSUES, type StateIssue } from "../core/state-backup.js"
 import { scannerRoutes } from "./routes/scanner.js"
 import type { ScannerService } from "../core/scanner/scanner-service.js"
 import { spectrumRoutes } from "./routes/spectrum.js"
@@ -150,6 +151,10 @@ import type { MeshTracker } from "../core/mesh-tracker.js"
 import type { AprsTracker } from "../core/aprs-tracker.js"
 import { EntityUpdateThrottle } from "../core/entity-update-throttle.js"
 import { AircraftUpdatePublisher } from "./websocket/aircraft-updates.js"
+import {
+	LegacyBrowserPolicy,
+	LEGACY_BROWSER_DENIAL,
+} from "../access/legacy-browser.js"
 import { installAccessHooks } from "../access/fastify-adapter.js"
 import type { FastifyAccessController } from "../access/fastify-adapter.js"
 import { registerAccessRoutes } from "../access/access-routes.js"
@@ -203,6 +208,7 @@ export const meshIdentity = (n: MeshNode): string =>
 	JSON.stringify([n.longName, n.shortName, n.role, n.hwModel])
 
 export interface ApiServerConfig {
+	legacyPolicy?: LegacyBrowserPolicy
 	publicOrigins?: ProtectedRuntimeAccessConfig["publicOrigins"]
 	accessBootstrap?: ProtectedAccessBootstrap
 	host: string
@@ -215,6 +221,7 @@ export interface AudioConfig {
 }
 
 export interface ApiServerDependencies {
+	stateIssue?: StateIssue | undefined
 	station?: StationIdentity
 	access?: NamedAccessRuntimeContext
 	regionalRegistry?: RegionalRegistry | null
@@ -331,7 +338,6 @@ export class ApiServer {
 	private readonly log: Logger
 	private readonly config: ApiServerConfig
 	private readonly sourceManager: SourceManager
-	private readonly fanoutManager: FanoutManager
 	private readonly iqSnapshotFanoutFor:
 		| IqSnapshotOptions["fanoutFor"]
 		| undefined
@@ -372,6 +378,7 @@ export class ApiServer {
 	private startResult: Promise<void> | undefined
 	private stopping = false
 	private stopResult: Promise<void> | undefined
+	private readonly stateReadOnly: boolean
 	private operatorMountIntent = false
 	private operatorRestRegistered = false
 	private operatorData: OperatorDataService | undefined
@@ -404,7 +411,6 @@ export class ApiServer {
 			dependencies.receiverCapabilitiesProvider
 		this.access = dependencies.access
 		this.sourceManager = dependencies.sourceManager
-		this.fanoutManager = dependencies.fanoutManager
 		this.iqSnapshotFanoutFor = dependencies.iqSnapshotFanoutFor
 		this.fanoutTelemetry =
 			dependencies.fanoutTelemetry ?? dependencies.fanoutManager
@@ -462,6 +468,7 @@ export class ApiServer {
 		this.activityReady = activity?.status === "ready"
 		this.activityUnavailable = activityUnavailable
 		this.activityHub = createActivitySubscriptions({
+			links: activity?.recordingLinks?.() ?? null,
 			service: this.activityService,
 			enabled: this.activityReady,
 			...(activityUnavailable ? { unavailable: true } : {}),
@@ -499,6 +506,61 @@ export class ApiServer {
 				}
 				return payload
 			})
+		else {
+			// Fastify also runs this hook on /ws before the WebSocket handshake.
+			const policy = config.legacyPolicy ?? new LegacyBrowserPolicy()
+			this.app.addHook("onRequest", async (request, reply) => {
+				reply.header("Vary", "Origin")
+				const origin = policy.allowedOrigin(request.raw.rawHeaders)
+				if (origin === null) {
+					// Early denials precede the WebSocket plugin's cleanup hook.
+					// Flush the 403 and release the detached upgrade socket.
+					if (request.raw.headers.upgrade) {
+						const socket = request.raw.socket
+						reply.header("Connection", "close")
+						reply.raw.once("finish", () => socket.destroySoon())
+					}
+					return reply
+						.serializer(value => JSON.stringify(value))
+						.code(403)
+						.send({ error: "Forbidden", message: LEGACY_BROWSER_DENIAL })
+				}
+				if (origin !== undefined)
+					reply.header("Access-Control-Allow-Origin", origin)
+			})
+		}
+
+		const { stateIssue } = dependencies
+		this.stateReadOnly = stateIssue !== undefined
+		if (stateIssue) {
+			// After root access checks. Use the matched route, never a raw URL or query.
+			this.app.addHook("onRequest", async (request, reply) => {
+				const route = request.routeOptions.url ?? ""
+				const read = ["GET", "HEAD", "OPTIONS"].includes(request.method)
+				const live =
+					(stateIssue === "state-unreadable" &&
+						route === "/api/activity/facets") ||
+					/^\/api\/(access|live-audio|digital-voice|tuner)\//.test(route) ||
+					route === "/api/scanner/discoveries/:id/listen"
+				const unavailable = this.scanner?.unavailable
+				const section = route.split("/")[3] ?? ""
+				if (
+					(!read && !live) ||
+					route.startsWith("/api/iq/captures") ||
+					(stateIssue !== "state-unreadable" &&
+						route.startsWith("/api/activity")) ||
+					route.startsWith("/api/operator-data") ||
+					(route.startsWith("/api/scanner/") && unavailable?.has(section)) ||
+					(route === "/api/identify" && unavailable?.has("discoveries"))
+				) {
+					return reply.code(503).send({
+						error: "Service Unavailable",
+						code: stateIssue,
+						message: STATE_ISSUES[stateIssue],
+					})
+				}
+			})
+		}
 
 		// Register error handler immediately so it's available for any routes
 		this.registerErrorHandler()
@@ -806,14 +868,6 @@ export class ApiServer {
 	}
 
 	/**
-	 * Returns the fanout manager instance.
-	 * Used by route handlers and telemetry.
-	 */
-	getFanoutManager(): FanoutManager {
-		return this.fanoutManager
-	}
-
-	/**
 	 * Returns the decoder manager instance.
 	 * Used by route handlers.
 	 */
@@ -827,27 +881,6 @@ export class ApiServer {
 	 */
 	getAudioOutput(): AudioOutput {
 		return this.audioOutput
-	}
-
-	/**
-	 * Returns the tuner relay instance (if enabled).
-	 */
-	getTunerRelay(): TunerRelay | undefined {
-		return this.tunerRelay
-	}
-
-	/**
-	 * Returns the tuner controller instance (if enabled).
-	 */
-	getTunerController(): TunerController | undefined {
-		return this.tunerController
-	}
-
-	/**
-	 * Returns the resource aggregator instance (if enabled).
-	 */
-	getResourceAggregator(): ResourceAggregator | undefined {
-		return this.resourceAggregator
 	}
 
 	/**
@@ -1177,7 +1210,8 @@ export class ApiServer {
 		// CORS support for browser clients
 		if (!this.access)
 			await this.app.register(fastifyCors, {
-				origin: true, // Allow all origins (can be restricted in production)
+				// Only the root policy sets Allow-Origin. Keep preflight and exposure here.
+				origin: [],
 				methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 				allowedHeaders: ["Content-Type", "Authorization"],
 				// Browsers on another origin read a 429's retry hint and a discovery DELETE's
@@ -1647,6 +1681,15 @@ export class ApiServer {
 		)
 			await this.app.register(recordingRoutes, {
 				inventory: this.recordingInventory,
+				bandPlan: () => this.bandPlans?.resolved(),
+				savedFrequencies: () => {
+					try {
+						return this.operatorData?.snapshot().savedFrequencies ?? []
+					} catch {
+						// Operator data can be unavailable independently of recordings.
+						return []
+					}
+				},
 				authorize: request =>
 					this.accessController!.authorizeMetadataMutation(request),
 				access: this.accessController,
@@ -1795,7 +1838,10 @@ export class ApiServer {
 			await this.app.register(spectrumRoutes, { spectrum: this.spectrum })
 		}
 
-		if (this.operatorMountIntent && this.accessController)
+		if (
+			(this.operatorMountIntent || this.stateReadOnly) &&
+			this.accessController
+		)
 			await this.app.register(operatorDataRoutes, {
 				operatorData: this.operatorData,
 				authorizeMetadataMutation: request =>

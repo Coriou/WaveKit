@@ -4,7 +4,7 @@
  * gathers the evidence (its snapshots, the decode lookup, the discovery's standing prior) and
  * acts on the answer; nothing here reads a store or a clock (callers pass `now`).
  *
- * Questions, one table each (docs/SCANNER.md, "Never digital or paging"):
+ * Questions, one table each (docs/engineering/scanner-rules.md#never-digital-or-paging):
  * - barredSnapshot: does this snapshot bar the recording (encrypted, opted out, unclean)?
  * - decodeDuring: was a non-voice decode of the discovery made while this transmission was on
  *   the air (the transmission's own, or a joined other one's)? fileDecodedOwn asks the same of a
@@ -32,14 +32,19 @@ import {
 } from "./voice-veto.js"
 import {
 	ADMISSION_DEFAULTS,
-	ADMISSION_PROVEN_VOICE,
+	ADMISSION_PARTIAL,
 	admissionBranch,
+	admissionNoise,
+	recordingContent,
+	speechHeard,
+	speechReadings,
+	strongSpeech,
+	type SpeechContentMeter,
+	SPEECH_NOISE_MAX_BURST_FRAMES,
 	SPEECH_NOISE_MAX_PERIODIC_SHARE,
-	type AdmissionThresholds,
 	type SpeechContent,
 } from "./speech-content.js"
 import type { NoiseQuarantineFacts } from "../store/noise-quarantine.js"
-import { DISCOVERY_NOISE_GATE } from "./noise-evidence.js"
 
 /** Why a snapshot bars a recording (encrypted, opted out, unclean track), or null when it does not. */
 export function barredSnapshot(
@@ -178,8 +183,8 @@ export function fileDecodedOwn(
  * source and frequency key, newest seen first, 64 discoveries in all), still keep: each keeps its
  * last OBSERVATIONS_PER_DISCOVERY = 256, so a proof older than that many transmissions no longer
  * counts; or an analog label at `classified` or more); it walks up to 64 × 256 cached proofs, so
- * it is asked only when a digital prior would otherwise apply, or once at a file's finish when the
- * noise admission measures the file as noise.
+ * it is queried for prior strength, the no-voice check and the whole-window admission
+ * check. Unpitched noise needs no historical proof.
  * `classVotes` (absent: none) counts the owner's observations that voted a class (`total`) and
  * how many voted each class (`votes`; a class absent: none); asked only for an owner's digital
  * label. A label's `checkedHint` (absent: false) is true for a dsd-fme sync hint that carries
@@ -218,7 +223,7 @@ export function fileDecodedOwn(
  * own spectral reading, not another transmission's voice (finishVerdict's `joinedVoiceIds`).
  * `knownObservation` (absent: every id counts as known) says the store indexes an observation at
  * all: an id it does not (never stored, retracted as a spur or image, trimmed or not yet
- * ingested) names no other discovery, so on a no-voice channel it does not exempt a file
+ * ingested) names no other discovery, so it cannot exempt a file from the noise or no-voice check
  * (joinedOtherKnownVoice).
  */
 export interface VoicePrior {
@@ -246,6 +251,8 @@ export interface VoicePrior {
 	ownAnalogTrials?(): AnalogTrials | null
 	channelObservation?(observationId: string): boolean
 	knownObservation?(observationId: string): boolean
+	/** This observation has a decode, tone or measured analog voice. Null until settled. */
+	observationProof?(observationId: string): boolean | null
 }
 
 /** VoicePrior.analogTrials: the owner's analog FM replay trials run, and those that heard. */
@@ -365,7 +372,7 @@ export function trialsVoiceChannel(prior: VoicePrior | null): boolean {
 }
 
 /**
- * A no-voice channel (docs/SCANNER.md, "Channels whose trials never heard voice"): the owner's
+ * A no-voice channel (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice): the owner's
  * analog FM replay trials ran NO_VOICE_CHANNEL_MIN_TRIALS times or more and did not hear voice
  * (trialsHeardVoice: fewer than 2 heard trials, or 2 % of the attempts or less; a trial heard
  * speech, a tone or a run of 3 consecutive syllabic frames: VoicePrior.analogTrials,
@@ -438,7 +445,7 @@ export interface ClassVotes {
 }
 
 /**
- * How strong a prior is (docs/SCANNER.md, "Known digital or paging channels"):
+ * How strong a prior is (docs/engineering/scanner-rules.md#known-digital-or-paging-channels):
  * - `tone-required`: STRONG. A dated decode (confidence `decoded`) of a protocol made only on a
  *   channel of its own (DEDICATED_CHANNEL_FAMILIES: a pager, or APRS, AIS, ACARS, VDL2, ADS-B):
  *   the newest of the owner's and its co-channel discoveries' (published labels and the decode
@@ -1006,7 +1013,7 @@ export function joinedOtherVoice(
 /**
  * joinedOtherVoice counting only joined observations the store indexes
  * (VoicePrior.knownObservation): one it does not know names no other discovery, so it is not
- * another transmission's voice. Read only for a no-voice channel's speech check (finishPath):
+ * another transmission's voice. Used by the noise and no-voice checks (finishPath):
  * elsewhere an unknown id still keeps (joinedOtherVoice). `knownObservation` absent:
  * joinedOtherVoice. A throwing read: another's (keeps).
  */
@@ -1024,6 +1031,28 @@ export function joinedOtherKnownVoice(
 		return joinedVoiceIds.some(id => known(id) && !(own?.(id) ?? false))
 	} catch {
 		return true
+	}
+}
+
+// A spectral analog-fm snapshot alone enters Session.joinedVoice. For
+// written files distinguish it from the observation's own proof. Retain
+// the older overlap protection when the lookup is unavailable.
+function joinedProof(
+	prior: VoicePrior | null,
+	joined: Pick<FinishInput, "joinedVoice" | "joinedVoiceIds">,
+): boolean | null {
+	if (!joined.joinedVoice) return false
+	if (!joined.joinedVoiceIds || !prior?.observationProof) return null
+	try {
+		let settled = true
+		for (const id of joined.joinedVoiceIds) {
+			const proof = prior.observationProof(id)
+			if (proof === true) return true
+			if (proof === null) settled = false
+		}
+		return settled ? false : null
+	} catch {
+		return null
 	}
 }
 
@@ -1097,8 +1126,7 @@ export type FinishVerdict =
  * keeps, so an audit can tell each file's path): `no-voice` (discarded by noVoiceChannel),
  * `own-tone`, `late-non-voice`, `joined-decode` (a decode of its own signal, another
  * transmission's joined voice on the air), `known-non-voice`, `prior-none` (kept at once), `content` (discarded by the content
- * check), `noise` (discarded by the recording admission rule), `noise-evidence` (a noise file of a
- * channel with proven analog voice kept by its discovery's evidence budget, noise-evidence.ts),
+ * check), `noise` (discarded by the recording admission rule),
  * `held`, `final` (kept at the end of its grace or with no room to hold).
  */
 export type FinishReason =
@@ -1110,7 +1138,6 @@ export type FinishReason =
 	| "prior-none"
 	| "content"
 	| "noise"
-	| "noise-evidence"
 	| "held"
 	| "final"
 
@@ -1129,15 +1156,81 @@ export interface FinishPath {
 	readonly noVoice: boolean | null
 	readonly joinedOther: boolean
 	readonly speechHeard: boolean | null
-	/**
-	 * The file counts in its discovery's noise-read rate (noise-evidence.ts DiscoveryNoiseRate,
-	 * noted once per file by the recorder): the proven-channel noise rule judged it (finishPath
-	 * reached it: a channel with proven analog voice, admission noise, no joined voice of another
-	 * transmission, no decoded tone, noiseRuleJudges: a whole-file share under 0.10 and not
-	 * voice-like, no quieted run and no quieted share at or over 0.10), kept or discarded, gated
-	 * or not. False for every other path.
-	 */
-	readonly noiseCounted: boolean
+}
+
+/** Only written files can use the additional reversible quarantine checks. */
+export function fileAdmission(
+	speech: SpeechContent | null,
+	meter: SpeechContentMeter,
+	enabled: boolean,
+	purpose: "recording" | "proof",
+) {
+	const quieting = speech === null ? null : meter.quieting()
+	const share = quieting?.quietedPeriodicShare ?? null
+	return {
+		enabled,
+		noise:
+			speech === null
+				? null
+				: admissionNoise(speech, ADMISSION_DEFAULTS, share),
+		periodicShare: speech?.periodicShare ?? null,
+		...(purpose === "recording" && speech
+			? { recordedSpeech: speech }
+			: {
+					partialNoise:
+						speech && admissionNoise(speech, ADMISSION_PARTIAL, share),
+				}),
+		quieting,
+	}
+}
+
+/**
+ * A clock can produce both high pitch correlation and level changes. Resolve
+ * that conflict only for kept audio, after admission. Keep a mixed
+ * file ambiguous. A sine at half a clock rate also makes a perfect line.
+ */
+export function recordedAudio(
+	meter: SpeechContentMeter,
+	speech: SpeechContent | null,
+	quietedShare: number | null,
+	toneOrDecode: boolean,
+	joined: Pick<FinishInput, "joinedVoice" | "joinedVoiceIds">,
+	prior: VoicePrior | null,
+	path?: FinishPath | null,
+) {
+	const c = speech ?? meter.result()
+	const clock = meter.clock?.reading()
+	const digital =
+		clock !== undefined &&
+		(clock.burst24.digital || clock.burst48.digital) &&
+		!toneOrDecode &&
+		speech !== null &&
+		// A sustained aliased tone can have a coherent harmonic even
+		// when neither half-clock line accounts for its power.
+		c.periodicShare < 0.6 &&
+		c.maxLoudPitchShare < 0.6 &&
+		(quietedShare === null || quietedShare < SPEECH_NOISE_MAX_PERIODIC_SHARE) &&
+		!(
+			strongSpeech(c) &&
+			c.maxLoudPitchShare >= ADMISSION_DEFAULTS.maxLoudPitchShare
+		) &&
+		!(
+			joinedProof(prior, joined) ??
+			joinedOtherKnownVoice(prior, joined.joinedVoice, joined.joinedVoiceIds)
+		)
+	const possibleSpeech = !digital && (joined.joinedVoice || speechHeard(c))
+	return {
+		digital,
+		speechHeard: digital
+			? false
+			: path
+				? path.speechHeard
+				: speechReadings(speech).speechHeard,
+		possibleSpeech,
+		content: digital
+			? ("data-burst" as const)
+			: recordingContent(c, quietedShare, meter.hasPagerBurst, possibleSpeech),
+	}
 }
 
 /** finishVerdict's input (see there). */
@@ -1148,6 +1241,9 @@ export interface FinishInput {
 	readonly snapshotClassed: boolean
 	readonly decodedOwn: boolean
 	readonly joinedVoice: boolean
+	/** An external join was indexed at the start of this file's hold.
+	 * Eviction during the grace period cannot settle its proof. */
+	readonly indexedOnHold?: boolean
 	readonly joinedVoiceIds?: readonly string[]
 	readonly notSpeech: boolean
 	readonly clearNoise?: boolean
@@ -1158,27 +1254,27 @@ export interface FinishInput {
 	 * The recording admission rule (scanner.admission): `enabled` its setting, `noise` the file's
 	 * speech-content.ts admissionNoise (null: not measured, or a file classed by its own tone: kept).
 	 * Its own field, not a speech reading: it applies to a classed session's roll-over file too.
-	 * `periodicShare`: the file's SpeechContent.periodicShare, read only on a channel with proven
-	 * analog voice (absent or null there: the file is kept as before). `partialNoise`: admissionNoise
-	 * under ADMISSION_PROVEN_VOICE (its 47-frame partial-window floor), read in place of `noise`
-	 * only on a channel with proven analog voice (absent: `noise` is read there too). Absent: not
-	 * applied.
+	 * Written files use `recordedSpeech`. Discovery proof uses the whole-file `periodicShare`
+	 * and 47-frame `partialNoise`, falling back to `noise` when absent. On channels without
+	 * proven analog voice, `noise` still applies independently from 94 frames.
 	 */
 	readonly admission?: {
 		readonly enabled: boolean
 		readonly noise: boolean | null
 		readonly periodicShare?: number | null
 		readonly partialNoise?: boolean | null
+		/** Only a written file can be quarantined. Discovery proof uses the old bounds. */
+		readonly recordedSpeech?: SpeechContent
 		/**
-		 * The file's carrier quieting (quieting.ts QuietingReading), read only on a channel with
-		 * proven analog voice: a file with a `quietedRun` (300 ms quieted) or a
-		 * `quietedPeriodicShare` (null: under 16 quieted frames) of 0.10 or more is never judged as
-		 * noise there, whatever the gate (noiseRuleJudges). Absent or null: the whole-file
-		 * `periodicShare` decides.
+		 * A quieted run or a quieted periodic share of at least 0.10 protects
+		 * the file from the unpitched noise rule. Without enough quieted
+		 * frames (16), only the whole-file periodic share is available.
 		 */
 		readonly quieting?: {
 			readonly quietedPeriodicShare: number | null
 			readonly quietedRun: boolean
+			readonly pitchedRun?: boolean
+			readonly quietedMajority?: boolean
 		} | null
 	}
 	/**
@@ -1186,24 +1282,6 @@ export interface FinishInput {
 	 * it is never discarded as noise. Absent: none.
 	 */
 	readonly decodedTone?: boolean
-	/**
-	 * The file's discovery has room in its noise evidence budget (noise-evidence.ts
-	 * NoiseEvidenceBudget.room): a noise file of a channel with proven analog voice is kept as
-	 * `noise-evidence` instead of discarded. Absent: no room.
-	 */
-	readonly noiseEvidence?: boolean
-	/**
-	 * Noise-read files of the file's discovery in the rolling hour before it (noise-evidence.ts
-	 * DiscoveryNoiseRate.before): the proven-channel noise discard applies only at or over
-	 * DISCOVERY_NOISE_GATE. Absent: 0 (never gated).
-	 */
-	readonly discoveryNoiseReads?: number
-	/**
-	 * The discovery's gate is latched closed (noise-evidence.ts DiscoveryNoiseRate.latched: it
-	 * reached DISCOVERY_NOISE_GATE under DISCOVERY_NOISE_LATCH_MS, 24 h, ago): the discard applies
-	 * whatever `discoveryNoiseReads`. Absent: false.
-	 */
-	readonly discoveryNoiseLatched?: boolean
 	readonly final: boolean
 	readonly now: number
 }
@@ -1215,7 +1293,11 @@ export interface FinishInput {
  * own signal a decode proves not analog voice (`decodedOwn`, fileDecodedOwn) is discarded
  * (`discarded:late-non-voice`) unless a joined voice of another transmission was on the air in
  * it (joinedOtherVoice: kept at once, the two cannot be separated; a joined observation of the
- * channel itself carries only its spectral class and does not keep it); under a `tone-required` prior
+ * channel itself carries only its spectral class and does not keep it). Next, on any channel,
+ * quarantineNoise sends unpitched noise from 40 measured frames to quarantine, including
+ * roll-over files. A joined observation's own proof protects it. A spectral
+ * join alone cannot rescue unpitched hiss (quarantineNoise).
+ * Decoded tones are exempt from both noise checks. Under a `tone-required` prior
  * a file no snapshot classed analog-fm (`snapshotClassed` false: classed by its own audio only,
  * or a file of a transmission that joined while the prior was strong) is discarded
  * (`discarded:known-non-voice`); whatever the prior's strength, a file of a no-voice channel
@@ -1226,25 +1308,11 @@ export interface FinishInput {
  * carries only its own spectral analog-fm class) is discarded (`discarded:not-speech`;
  * `speechHeard` absent or null: not measured, a file classed by its own tone, kept; a joined
  * observation the store does not index, joinedOtherKnownVoice, does not exempt it either);
- * then, whatever the prior's strength (so a weak prior never holds noise), a file the recording
- * admission rule measures as noise (`admission`: enabled, `noise` true; roll-over files included)
- * that no joined voice of another transmission shares (joinedOtherVoice) is discarded
- * (`discarded:noise`), never a file with a decoded CTCSS or DCS tone (`decodedTone`); on a
- * channel with proven analog voice (analogVoiceHeard) only when its discovery made
- * DISCOVERY_NOISE_GATE (15) or more noise-read files in the hour before it
- * (`discoveryNoiseReads`; under it the file is kept as before the rule), or its gate is latched
- * closed (`discoveryNoiseLatched`: in memory, see DISCOVERY_NOISE_LATCH_MS), and its whole-file
- * periodic share is under SPEECH_NOISE_MAX_PERIODIC_SHARE (0.10: measured, the spur-like
- * emitter's noise files at most 0.099, real voice at least 0.14) and it is not voice-like (no
- * quieted run, no quieted share, 16 or more quieted frames, at or over 0.10: noiseRuleJudges; any
- * other file, or no whole-file share, falls through as before the rule, `prior-none`), and
- * then kept as `noise-evidence` while its discovery's
- * evidence budget has room (`noiseEvidence`, at most NOISE_EVIDENCE_PER_HOUR per rolling hour);
- * there only, a file of 47 to 93 level frames is judged too (`partialNoise`, ADMISSION_PROVEN_VOICE),
- * elsewhere it stays unmeasured (kept);
- * a classed session's roll-over file (`rollOver`: it continues a voiced over) gets that speech
- * check only, and only on a no-voice channel (elsewhere its readings are ignored: kept as its
- * session); where the content check applies (contentChecked: a
+ * then the whole-window admission check (94 frames) still discards noise on channels
+ * without proven analog voice unless another joined voice shares the file (joinedOtherVoice).
+ * A classed roll-over undergoes noise admission and the no-voice speech check (other
+ * speech readings are ignored as it continues the same session).
+ * Where the content check applies (contentChecked: a
  * `tone-required` prior from a dedicated-channel decode, a TDMA channel or a verified digital
  * sighting (`checked-digital`), or backed digital evidence of the owner; or ownDmrHint) a file
  * whose audio clearly measures as no speech (`notSpeech`, speech-content.ts clearlyNotSpeech: a
@@ -1275,13 +1343,11 @@ export function finishPath(input: FinishInput): FinishPath {
 		input.joinedVoice,
 		input.joinedVoiceIds,
 	)
-	// A classed session's roll-over: only a no-voice channel's speech check reads its audio.
+	// Roll-over files still get noise admission and the no-voice speech check.
 	const rolled = input.rollOver === true
 	const speechHeard =
 		rolled && noVoice !== true ? null : (input.speechHeard ?? null)
 	const notSpeech = !rolled && input.notSpeech
-	// Set where the proven-channel noise rule judges the file (noiseCounted); every later path keeps it.
-	let noiseCounted = false
 	const path = (verdict: FinishVerdict, reason: FinishReason): FinishPath => ({
 		verdict,
 		reason,
@@ -1290,58 +1356,68 @@ export function finishPath(input: FinishInput): FinishPath {
 		noVoice,
 		joinedOther,
 		speechHeard,
-		noiseCounted,
 	})
 	if (input.ownTone) return path("finish", "own-tone")
 	if (input.decodedOwn)
 		return joinedOther
 			? path("finish", "joined-decode")
 			: path("discarded:late-non-voice", "late-non-voice")
+	const admission = input.admission
+	const recorded = admission?.recordedSpeech
+	const toned = input.decodedTone === true
+	const proof = recorded ? joinedProof(input.prior, input) : null
+	const joined =
+		input.indexedOnHold === true ||
+		(joinedOther &&
+			joinedOtherKnownVoice(
+				input.prior,
+				input.joinedVoice,
+				input.joinedVoiceIds,
+			))
+	if (recorded && admission?.enabled) {
+		// A pending observation may still publish evidence. Spend a slot
+		// only if a settled negative would quarantine the file. On release
+		// (including early release), unresolved overlap remains protected.
+		if (
+			joined &&
+			proof === null &&
+			(input.indexedOnHold || input.prior?.observationProof)
+		) {
+			if (
+				!input.final &&
+				quarantineNoise(recorded, admission.quieting, toned, true, false)
+			)
+				return path("hold", "held")
+		} else if (
+			quarantineNoise(recorded, admission.quieting, toned, joined, proof)
+		)
+			return path("discarded:noise", "noise")
+	} else if (!recorded && noiseRuleJudges(admission, toned) && !joined)
+		return path("discarded:noise", "noise")
 	if (strength === "tone-required" && !input.snapshotClassed)
 		return path("discarded:known-non-voice", "known-non-voice")
-	if (
-		noVoice === true &&
-		speechHeard === false &&
-		!joinedOtherKnownVoice(input.prior, input.joinedVoice, input.joinedVoiceIds)
-	)
+	if (noVoice === true && proof !== true && speechHeard === false && !joined)
 		return path("discarded:not-speech", "no-voice")
-	const admission = input.admission
-	const partial =
-		admission?.partialNoise === undefined
-			? (admission?.noise ?? null)
-			: admission.partialNoise
+	// Keep the full-window check for unproven channels when the stricter
+	// unpitched noise rule abstains (e.g. data buzz with some periodicity).
 	if (
 		admission?.enabled === true &&
-		(admission.noise === true || partial === true) &&
+		admission.noise === true &&
 		!joinedOther &&
-		// A decoded CTCSS or DCS tone is a radio keyed on the channel: never noise.
-		input.decodedTone !== true
-	) {
-		// analogVoiceHeard walks cached proofs: asked only for a file read as noise.
-		const proven = input.prior !== null && analogVoiceHeard(input.prior)
-		if (!proven) {
-			// The whole-window floor (94 frames) only: a shorter file is never measured here.
-			if (admission.noise === true) return path("discarded:noise", "noise")
-		} else if (noiseRuleJudges(admission, false)) {
-			// Counted kept or discarded (a voice-like file, noiseRateCounts, is never judged).
-			noiseCounted = true
-			// A channel with proven analog voice: static and a weak over read the same (equal
-			// speech readings, the same pitch), so the rule applies only to a discovery that makes
-			// noise at an emitter's rate (DISCOVERY_NOISE_GATE, 15 an hour: the busiest voice
-			// discovery of the corpus at most 9, the emitter at least 20), or that reached it under
-			// 24 h ago (the latch: the warm-up once per process start); otherwise every file is kept
-			// as before the rule. A file with a quieted run or a quieted share of 0.10 or more is
-			// never judged (noiseRuleJudges), whatever the gate: it is kept as before the rule.
-			// Files of 47 to 93 frames are judged on their partial window.
-			if (
-				(input.discoveryNoiseReads ?? 0) >= DISCOVERY_NOISE_GATE ||
-				input.discoveryNoiseLatched === true
-			)
-				return input.noiseEvidence === true
-					? path("finish", "noise-evidence")
-					: path("discarded:noise", "noise")
-		}
-	}
+		proof !== true &&
+		// Never route newly unprotected joins to this looser fallback.
+		// Quieted pitch can be the only trace of a weak, short reply.
+		!(
+			recorded &&
+			admission.quieting &&
+			((admission.quieting.quietedPeriodicShare ?? 0) >=
+				SPEECH_NOISE_MAX_PERIODIC_SHARE ||
+				(admission.quieting.quietedRun && recorded.periodicShare >= 0.05))
+		) &&
+		input.decodedTone !== true &&
+		(input.prior === null || !analogVoiceHeard(input.prior))
+	)
+		return path("discarded:noise", "noise")
 	if (strength === "none") return path("finish", "prior-none")
 	if (
 		notSpeech &&
@@ -1355,16 +1431,9 @@ export function finishPath(input: FinishInput): FinishPath {
 }
 
 /**
- * Whether the proven-channel noise rule judges a file (finishPath), whatever its discovery's
- * rate: the admission is enabled and reads noise (its partial-window `partialNoise` when given,
- * else `noise`), no CTCSS or DCS tone was decoded over it (`decodedTone`), its whole-file
- * periodic share is measured and under SPEECH_NOISE_MAX_PERIODIC_SHARE (0.10), and it does not
- * read voice-like (noiseRateCounts: no quieted run, and a quieted share under 0.10 or none, under
- * 16 quieted frames). Every other file is never judged: never discarded as noise, never spends the
- * evidence budget, never counted, whatever the gate (it falls through as before the rule). Where
- * finishPath reaches the rule (a proven-voice channel, no joined voice of another transmission),
- * a judged file counts in its discovery's noise-read rate (noise-evidence.ts DiscoveryNoiseRate,
- * FinishPath.noiseCounted), kept or discarded.
+ * Unpitched noise on any channel. Require a measured partial or full
+ * window, a whole-file pitch reading below 10%, and no tone or evidence
+ * of speech on a quieted carrier.
  */
 export function noiseRuleJudges(
 	admission: FinishInput["admission"],
@@ -1384,39 +1453,19 @@ export function noiseRuleJudges(
 	)
 		return false
 	// A voice-like file (a quieted run, or a quieted share at or over 0.10) is never judged.
-	return noiseRateCounts(admission)
+	return !voiceLikeQuieting(admission.quieting)
 }
 
-/**
- * Whether a file does not read voice-like (noiseRuleJudges requires it): no quieted run (300 ms
- * quieted, quieting.ts) and a quieted periodic share under SPEECH_NOISE_MAX_PERIODIC_SHARE (0.10)
- * or none (no quieting reading, or under 16 quieted frames). A voice-like file is neither judged
- * nor counted in its discovery's noise-read rate (noise-evidence.ts DiscoveryNoiseRate;
- * FinishPath.noiseCounted), so a busy voice channel's weak overs never push it to the gate
- * (replay of 2026-11-25: the busiest voice discovery's counted reads 104 → 51 over the day) and
- * are never discarded as noise on a gated one.
- */
-export function noiseRateCounts(admission: FinishInput["admission"]): boolean {
-	const q = admission?.quieting
-	if (q === null || q === undefined) return true
-	if (q.quietedRun) return false
-	const share = q.quietedPeriodicShare
-	return share === null || share < SPEECH_NOISE_MAX_PERIODIC_SHARE
-}
-
-/**
- * The noise-rate fields of a file's kept or noise-discard log line: its discovery's noise-read
- * count before it (`discoveryNoiseReads`, DiscoveryNoiseRate.before; null: not read) and whether
- * its gate was latched closed then (`latched`). Numbers and booleans only.
- */
-export function noiseRateLog(file: {
-	readonly noiseReadsBefore: number | null
-	readonly noiseLatchedBefore: boolean
-}): { discoveryNoiseReads: number | null; latched: boolean } {
-	return {
-		discoveryNoiseReads: file.noiseReadsBefore,
-		latched: file.noiseLatchedBefore,
-	}
+/** A 300 ms quieted run or pitch in at least 10% of the quieted frames. */
+export function voiceLikeQuieting(
+	quieting: NonNullable<FinishInput["admission"]>["quieting"],
+): boolean {
+	if (!quieting) return false
+	const share = quieting.quietedPeriodicShare
+	return (
+		quieting.quietedRun ||
+		(share !== null && share >= SPEECH_NOISE_MAX_PERIODIC_SHARE)
+	)
 }
 
 /**
@@ -1470,20 +1519,83 @@ export function noiseLog(
 		frequencyHz: Math.round(session.targetHz),
 		reason: path.reason,
 		strength: path.strength,
-		branch: admissionBranch(c, branchBounds(path)),
+		branch: reportedBranch(path, c, null),
 		...admissionNumbers(c),
 	}
 }
 
 /**
- * The bounds a file's admission branch is read with: ADMISSION_PROVEN_VOICE for a file the noise
- * rule took (`noise`, `noise-evidence`: only a channel with proven analog voice judges a file
- * under 94 frames, and a longer one reads the same under both), ADMISSION_DEFAULTS otherwise.
+ * Quarantine can include partial windows. Keep the existing whole-window
+ * reporting floor for facts on other files.
  */
-function branchBounds(path: FinishPath): AdmissionThresholds {
-	return path.reason === "noise" || path.reason === "noise-evidence"
-		? ADMISSION_PROVEN_VOICE
-		: ADMISSION_DEFAULTS
+function reportedBranch(
+	path: FinishPath,
+	c: SpeechContent,
+	share: number | null,
+) {
+	return path.reason === "noise"
+		? quarantineBranch(c, share)
+		: admissionBranch(c, ADMISSION_DEFAULTS, share)
+}
+
+// Use the very loud partial-window bound for withdrawing an indexed
+// overlap exemption too. Weak speech can meet all the pitch limits.
+const VERY_LOUD_DBFS = -8
+
+/** The first-file quarantine test, independent of discovery history. */
+export function quarantineNoise(
+	c: SpeechContent,
+	quieting: NonNullable<FinishInput["admission"]>["quieting"],
+	toned: boolean,
+	joinedKnownVoice: boolean,
+	proof: boolean | null = null,
+): boolean {
+	if (toned || proof === true || voiceLikeQuieting(quieting)) return false
+	// Intermittent quieting can be the only trace of a weak reply,
+	// even on a full window with no detected pitch or burst.
+	if (joinedKnownVoice && quieting?.quietedMajority) return false
+	// Indexed neighbours can all be the same hiss. Remove only the
+	// reversible quarantine exemption, and only for unpitched audio.
+	if (
+		joinedKnownVoice &&
+		proof === false &&
+		quieting?.pitchedRun === false &&
+		// Missing measurements cannot establish uninterrupted hiss.
+		quieting.quietedMajority === false &&
+		c.periodicShare < 0.05 &&
+		c.maxLoudPitchShare < SPEECH_NOISE_MAX_PERIODIC_SHARE &&
+		(c.levelFrames < ADMISSION_DEFAULTS.minFrames
+			? c.minWindowP10Dbfs + c.maxWindowSpreadDb
+			: c.maxLoudLevelDbfs) > VERY_LOUD_DBFS
+	)
+		joinedKnownVoice = false
+	// A single pitched frame can be a short reply anywhere in a long file.
+	if (
+		joinedKnownVoice &&
+		(c.levelFrames < ADMISSION_DEFAULTS.minFrames ||
+			c.periodicShare !== 0 ||
+			c.maxBurstFrames >= SPEECH_NOISE_MAX_BURST_FRAMES)
+	)
+		return false
+	return (
+		c.periodicShare < SPEECH_NOISE_MAX_PERIODIC_SHARE &&
+		quarantineBranch(c, quieting?.quietedPeriodicShare ?? null) !== null
+	)
+}
+
+// A single partial window gives p90 directly from p10 and spread.
+function quarantineBranch(c: SpeechContent, share: number | null) {
+	if (
+		c.levelFrames >= 40 &&
+		c.levelFrames < ADMISSION_PARTIAL.minFrames &&
+		c.minWindowP10Dbfs + c.maxWindowSpreadDb > VERY_LOUD_DBFS &&
+		c.minWindowP10Dbfs > -20 &&
+		c.maxWindowSpreadDb < 5 &&
+		c.periodicShare === 0 &&
+		c.maxBurstFrames < SPEECH_NOISE_MAX_BURST_FRAMES
+	)
+		return "noise"
+	return admissionBranch(c, ADMISSION_PARTIAL, share)
 }
 
 /** The admission rule's measured numbers of a noise file, rounded (noiseLog, noiseFacts). */
@@ -1521,8 +1633,9 @@ export function noiseFacts(
 	path: FinishPath,
 	c: SpeechContent,
 	session: { readonly targetHz: number },
+	quietedPeriodicShare: number | null = null,
 ): NoiseQuarantineFacts {
-	const branch = admissionBranch(c, branchBounds(path))
+	const branch = reportedBranch(path, c, quietedPeriodicShare)
 	return {
 		frequencyHz: Number.isFinite(session.targetHz)
 			? Math.round(session.targetHz)

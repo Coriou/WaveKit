@@ -295,7 +295,7 @@ describe("dsd-fme held call_end to a linked recording", () => {
 				source: 0,
 				duration: 400,
 				encryptionKnown: true,
-				flags: { wavFileUpdate: true },
+				flags: { encrypted: false, wavFileUpdate: true },
 				wavFile: file,
 			},
 		})

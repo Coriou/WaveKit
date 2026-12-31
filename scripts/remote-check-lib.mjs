@@ -454,6 +454,34 @@ export function tailLines(output, lines = TAIL_LINES, max = 200) {
 		.map(l => (l.length > max ? `${l.slice(0, max - 1)}…` : l))
 }
 
+/** @param {string} name @param {string} output */
+export function stepLines(name, output) {
+	if (name !== "workspace-tests") return tailLines(output)
+	const log = plain(output).split("\n")
+	const start = log.findLastIndex(l => /^(?:\S+:test:)?\s*FAIL\s+/.test(l))
+	if (start < 0 || log.length - start <= TAIL_LINES) return tailLines(output)
+	const failure = tailLines(log.slice(start, start + 4).join("\n"))
+	return [...failure, ...tailLines(output, TAIL_LINES - failure.length)]
+}
+
+/**
+ * Best-effort file times from Vitest's default reporter, including Turbo's
+ * workspace prefix. Only the step exit code decides the verdict.
+ * @param {string} output
+ */
+export function vitestLogDurations(output) {
+	/** @type {Record<string, number>} */
+	const times = {}
+	for (const line of plain(output).split("\n")) {
+		const match =
+			/^(?:\S+:test:)?\s*✓ ([\w./-]+\.test\.[jt]sx?) \(\d+ tests?[^)]*\) (\d+)ms\s*$/.exec(
+				line,
+			)
+		if (match?.[1]) times[match[1]] = Number(match[2]) / 1000
+	}
+	return times
+}
+
 /**
  * A vitest `--reporter=json` report, per file relative to `root`.
  * @param {unknown} report
@@ -1088,6 +1116,30 @@ export function sweep({ git, gh, remote, runs, now, maxAgeMs }) {
 }
 
 /**
+ * One slowest file per job, three jobs per line. Leave room for notes and reruns.
+ * @param {Map<string, ShardVerdictT>} verdicts
+ */
+function slowFiles(verdicts) {
+	const entries = []
+	for (const [name, v] of [...verdicts].sort(([a], [b]) =>
+		a.localeCompare(b),
+	)) {
+		const slow = Object.entries(v.durations ?? {}).sort(
+			(a, b) => b[1] - a[1],
+		)[0]
+		if (!slow) continue
+		const file = slow[0]
+			.split("/")
+			.pop()
+			?.replace(/\.test\.[jt]sx?$/, "")
+		entries.push(`${name.slice(8)} ${file} ${Math.round(slow[1] * 10) / 10}s`)
+	}
+	const lines = []
+	while (entries.length) lines.push(`slow  ${entries.splice(0, 3).join("  ")}`)
+	return lines
+}
+
+/**
  * The verdict of a completed run: exit code and summary from the downloaded verdicts in `dl`.
  * Side files: `<out>/durations.json` (a green run's per-file seconds, in the tracked table's
  * shape) and the flaky ledger under `<home>/<LEDGER_DIR>`. An `infra` verdict (a failed setup
@@ -1160,6 +1212,13 @@ export function verdictOf(r) {
 		runNote: r.kept ? "kept" : "deleted",
 		notes: r.notes,
 	})
+	if (code === 0) {
+		const extra = slowFiles(verdicts).slice(
+			0,
+			Math.max(0, 8 - text.split("\n").length),
+		)
+		return { code, text: [text, ...extra].join("\n") }
+	}
 	return { code, text }
 }
 

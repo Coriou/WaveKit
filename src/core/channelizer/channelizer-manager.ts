@@ -73,7 +73,7 @@ export const RECENTER_LINGER_MAX_MS = 2 * RECENTER_LINGER_MS
  * frequency command is written (`writeFrequency` in tuner-controller.ts), so the tuner has not moved yet: IQ of the old
  * centre, then its settling, still arrives after the position the parent can count. 35 ms is a heuristic, not a
  * measurement of command-to-clean-IQ latency: the assumed 30 ms marker counter run (`MARKER_RUN_ASSUMED_MS`,
- * docs/SCANNER.md worked example) + the default 5 ms `scanner.sweep.pllSettleMs`. The move's position is that much later, so the process discards it by stream
+ * docs/engineering/scanner-rules.md#sweep-timing) + the default 5 ms `scanner.sweep.pllSettleMs`. The move's position is that much later, so the process discards it by stream
  * position, and no time is spent waiting: a channel opened at least 35 ms of input after the move loses nothing.
  *
  * No production consumer opens sooner: decoders reopen after a 300 ms debounce, a scanner tap after a track passes. A
@@ -254,8 +254,6 @@ interface SourceChannelizer {
 	movesToPost: number[]
 	/** Settles once `postMoves` ran; an `open` waits for it, so it follows the `recenter` line of its centre. */
 	movesPosted?: Promise<void>
-	gapAtByte: number | null
-	droppedAtGap: number
 	invalidated: boolean
 	sawInputEof: boolean
 	/**
@@ -264,6 +262,7 @@ interface SourceChannelizer {
 	 * took it, whether or not the process ever reads it.
 	 */
 	inputWritten: number
+	inputLoss: { droppedInputBytes: number; lastGapAtInputByte?: number }
 	/** The largest `inputBytes` a `progress` line of this generation reported: stdin bytes the process finished. */
 	inputAcked: number
 	/**
@@ -277,7 +276,6 @@ interface SourceChannelizer {
 	owedSince: number | undefined
 	watchdog: ReturnType<typeof setTimeout> | undefined
 	watchdogVerdict: ReturnType<typeof setImmediate> | undefined
-	detachFanout: () => void
 	settlement?: ProcessClaim
 	/** The channels of the last `stats` line (one per 5 s, replaced): at most one per open channel. */
 	lastStats?: Extract<ChannelizerEvent, { type: "stats" }>["channels"]
@@ -1639,30 +1637,17 @@ export class ChannelizerManager
 		}
 		const fanout = this.deps.routing.getFanout(sourceId)
 		const branchId = channelizerBranchId(sourceId)
-		const onBackpressure = (id: string) => {
-			if (id !== branchId || s.gapAtByte !== null) return
-			const t = fanout.getBranchTelemetry(branchId)
-			if (!t) return
-			// A2: the seam is the first byte the branch did not deliver.
-			s.gapAtByte = t.totalBytesWritten - t.droppedBytesTotal
-			s.droppedAtGap = t.droppedBytesTotal
-		}
-		const onDrain = (id: string) => {
-			if (id !== branchId || s.gapAtByte === null) return
-			const t = fanout.getBranchTelemetry(branchId)
-			const dropped = (t?.droppedBytesTotal ?? s.droppedAtGap) - s.droppedAtGap
-			if (dropped > 0)
-				proc.send({
-					v: 1,
-					type: "mark-gap",
-					atInputByte: s.gapAtByte,
-					droppedInputBytes: dropped,
-				})
-			s.gapAtByte = null
-		}
+		// Invalidation comes before branch removal. Retain the loss even if
+		// stdin never reaches the final mark or its reply is already stale.
+		const inputLoss: SourceChannelizer["inputLoss"] = { droppedInputBytes: 0 }
 		const branch = fanout.addBranch({
 			id: branchId,
 			sourceId,
+			onGap: (atInputByte, droppedInputBytes) => {
+				inputLoss.droppedInputBytes += droppedInputBytes
+				inputLoss.lastGapAtInputByte = atInputByte
+				proc.send({ v: 1, type: "mark-gap", atInputByte, droppedInputBytes })
+			},
 			highWaterMark: channelizerInputMark(
 				this.deps.config.inputHighWaterMark,
 				caps.sampleRate,
@@ -1684,21 +1669,16 @@ export class ChannelizerManager
 			retuning: new Set(),
 			pending: 0,
 			movesToPost: [],
-			gapAtByte: null,
-			droppedAtGap: 0,
 			invalidated: false,
 			sawInputEof: false,
 			inputWritten: 0,
+			inputLoss,
 			inputAcked: 0,
 			sawProgress: false,
 			heardAt: this.openNow(),
 			owedSince: undefined,
 			watchdog: undefined,
 			watchdogVerdict: undefined,
-			detachFanout: () => {
-				fanout.off("backpressure", onBackpressure)
-				fanout.off("drain", onDrain)
-			},
 			...(settlement ? { settlement } : {}),
 			takesRecenter,
 			takesAfc,
@@ -1717,8 +1697,6 @@ export class ChannelizerManager
 			if (s.inputWritten <= s.inputAcked) this.markOwed(s)
 			s.inputWritten += chunk.length
 		})
-		fanout.on("backpressure", onBackpressure)
-		fanout.on("drain", onDrain)
 		proc.on("event", (e: ChannelizerEvent) => this.onEvent(s, e))
 		proc.on("exit", (code: number | null, signal: string | null) =>
 			this.onExit(s, code, signal),
@@ -2096,12 +2074,11 @@ export class ChannelizerManager
 		s.invalidated = true
 		for (const wake of [...s.interruptions]) wake()
 		for (const closing of [...s.closing.values()]) closing.finish()
-		s.detachFanout()
 		s.fanout.removeBranch(s.branchId)
 		this.deps.routing.releaseUnused(s.sourceId)
 		this.stopProcess(s.process, s.dir)
 		this.log.info(
-			{ sourceId: s.sourceId, generation: s.generation, cause },
+			{ sourceId: s.sourceId, generation: s.generation, cause, ...s.inputLoss },
 			"Channelizer torn down",
 		)
 	}

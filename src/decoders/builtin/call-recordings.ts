@@ -298,6 +298,8 @@ export async function pruneCallRecordings(
 	retention: CallRecordingRetention,
 	nowMs: number = Date.now(),
 	root?: string,
+	/** A shared directory must never make another producer’s files eligible. */
+	owned?: (basename: string) => boolean,
 ): Promise<PruneResult> {
 	if (root !== undefined) {
 		const pin = await pinRecordingRoot(root)
@@ -326,6 +328,7 @@ export async function pruneCallRecordings(
 		files = guarded.files
 		unsafeSkipped = guarded.unsafeSkipped
 	}
+	if (owned) files = files.filter(file => owned(path.basename(file.path)))
 	files.sort((a, b) => a.mtimeMs - b.mtimeMs)
 
 	const maxAgeMs = retention.maxAgeHours * 3_600_000

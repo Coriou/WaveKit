@@ -16,12 +16,14 @@ import type { ReactNode, KeyboardEvent as ReactKeyboardEvent } from "react"
 import type { RecordingInventoryItem } from "@wavekit/api-types"
 
 import { useReadOnly, useServices } from "../../app/context.ts"
+import type { RecordingsStore } from "../../data/recordings-store.ts"
 import {
 	RECORDINGS_WINDOW_MAX,
 	errorMessage,
 	recordingsUnavailable,
 	useStore,
 } from "../../data/index.ts"
+import { useRecordingNames } from "../../data/recording-names.ts"
 import { showAppToast } from "../../shell/toast.ts"
 import { clockText, useDisplay } from "../display.ts"
 import { shellStore } from "../../shell/store.ts"
@@ -60,6 +62,7 @@ import type { PlaybackService, QueueRef } from "../playback/service.ts"
 import { PlayGlyph, RecIcon } from "./icons.tsx"
 import { listKeyAction } from "./keys.ts"
 import {
+	callParties,
 	copiesToggleLabel,
 	countText,
 	dayEntries,
@@ -861,7 +864,7 @@ function List({
 								)
 							})}
 						</div>
-						<ListFoot />
+						<ListFoot recordings={recordings} />
 					</div>
 				</div>
 			)}
@@ -870,17 +873,24 @@ function List({
 }
 
 /** The end of the list: loading the next page, or a failed one with Try again. */
-function ListFoot() {
-	const recordings = useServices().data.recordings
+export function ListFoot({ recordings }: { recordings: RecordingsStore }) {
 	const loadingMore = useStore(recordings, s => s.loadingMore)
 	const failed = useStore(
 		recordings,
-		s => s.status === "ready" && s.error !== null && s.nextCursor !== null,
+		s =>
+			(s.status === "ready" || s.status === "loading") &&
+			s.pageError !== null &&
+			s.nextCursor !== null,
 	)
-	if (loadingMore) return <p className="wkr-foot">Loading older recordings…</p>
+	if (loadingMore)
+		return (
+			<p className="wkr-foot" data-wk-load-failed={failed ? "" : undefined}>
+				Loading older recordings…
+			</p>
+		)
 	if (failed)
 		return (
-			<p className="wkr-foot">
+			<p className="wkr-foot" data-wk-load-failed="">
 				Could not load older recordings.{" "}
 				<button
 					type="button"
@@ -970,11 +980,10 @@ function useActions(
 						r.frequencyHz,
 						tuningStep(services.data.bandplan.get().view, r.frequencyHz),
 					)
-				else if (r.talkgroup) {
-					services.activity.setSearch(
-						[activityToken("talkgroup", r.talkgroup)],
-						null,
-					)
+				else {
+					const { group } = callParties(r)
+					if (group === null) return
+					services.activity.setSearch([activityToken("talkgroup", group)], null)
 					shellStore.openDrawer("activity")
 				}
 			},
@@ -1025,6 +1034,7 @@ const Row = memo(function Row({
 }: RowProps) {
 	useDisplay() // the time follows Settings › Display
 	useSavedNames() // a saved name renames the row's title and its channel link
+	useRecordingNames() // what Activity says it holds names it
 	const pid = playbackIdOf(r)
 	const phase = usePlaybackMark(pid)
 	const recordings = useServices().data.recordings
@@ -1142,8 +1152,8 @@ export function CopyChip({ item: r }: { item: RecordingInventoryItem }) {
 /** The channel link's words: "History of Club net", "History of 145.6125", "History of TG 2081". */
 export function channelLinkLabel(r: RecordingInventoryItem): string | null {
 	if (r.frequencyHz !== null) return historyLabel(r.frequencyHz)
-	if (r.talkgroup) return `History of TG ${r.talkgroup}`
-	return null
+	const { group } = callParties(r)
+	return group === null ? null : `History of TG ${group}`
 }
 
 /**

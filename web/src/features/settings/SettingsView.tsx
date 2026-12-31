@@ -995,7 +995,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
 							phone={phone}
 						/>
 					) : devicesPage ? (
-						<DevicesPage onSignedOut={() => setPage(null)} />
+						<DevicesPage />
 					) : showGroups ? (
 						SETTING_GROUPS.map(g => {
 							const dot = railDots.get(g.id)

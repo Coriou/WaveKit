@@ -146,6 +146,33 @@ describe("AircraftInfoStore tar1090-db import", () => {
 		expect(reopened.hexForRegistration("N0WK9")).toBe("0A0B09")
 	})
 
+	it.each([true, false])(
+		"limits total CSV bytes across gzip members and keeps the old table (worker=%s)",
+		async worker => {
+			const at = dir()
+			const store = fileStore(at, worker ? workerUrl : undefined)
+			stores.push(store)
+			const file = await gz(at, 3)
+			await store.importAircraftDbFile(file)
+			// 128 MiB of short non-rows followed by a valid row, without a large allocation.
+			const member = gzipSync(("x".repeat(4095) + "\n").repeat(256))
+			await writeFile(
+				file,
+				Buffer.concat([
+					...Array.from({ length: 128 }, () => member),
+					gzipSync(csv(1, "Replacement")),
+				]),
+			)
+			await expect(store.importAircraftDbFile(file)).rejects.toThrow(
+				"exceeds 128 MiB",
+			)
+			expect(store.localAircraftCount()).toBe(3)
+			expect(store.localAircraft("0A0B00")?.owner).toBe("WaveKit Test")
+			expect(existsSync(join(at, "aircraft-db.sqlite.next"))).toBe(false)
+		},
+		20000,
+	)
+
 	it("aborting terminates the worker, deletes the unfinished file and keeps the old rows", async () => {
 		const at = dir()
 		const store = fileStore(at, workerUrl)

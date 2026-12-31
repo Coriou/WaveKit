@@ -43,7 +43,7 @@ describe("dsd-fme P25 recording link", () => {
 				"",
 			)
 			vi.useFakeTimers({ toFake: ["Date"] })
-			const end = async (algLine: string) => {
+			const end = async (algLine: string, trailer?: string) => {
 				const d = createDecoder({
 					mode: "p25",
 					enablePerCallRecording: true,
@@ -65,6 +65,12 @@ describe("dsd-fme P25 recording link", () => {
 				vi.setSystemTime(start.getTime() + 50)
 				adapter.handleOutputLine("Sync: +P25p1 LDU2")
 				adapter.handleOutputLine(algLine)
+				if (trailer !== undefined) {
+					vi.setSystemTime(start.getTime() + 720)
+					adapter.handleOutputLine("Sync: +P25p1 TDULC")
+					expect(ends).toHaveLength(0)
+					adapter.handleOutputLine(trailer)
+				}
 				vi.setSystemTime(start.getTime() + 5000)
 				adapter.checkCallTimeoutAsync()
 				await settleWavLookups(d)
@@ -84,9 +90,17 @@ describe("dsd-fme P25 recording link", () => {
 				expect(e.wavFile).toBeUndefined()
 				expect(e.clearEvidence).toBeUndefined()
 			}
-			const clear = await end(
-				" LDU2 ALG ID: 0x80 KEY ID: 0x0000 MI: 0x0000000000000000",
+			const proof = " LDU2 ALG ID: 0x80 KEY ID: 0x0000 MI: 0x0000000000000000"
+			const late = await end(proof, " LCW Protected")
+			expect(late).toMatchObject([{ flags: { encrypted: true } }])
+			expect(late[0]?.wavFile).toBeUndefined()
+			expect(late[0]?.clearEvidence).toBeUndefined()
+			const released = await end(
+				proof,
+				" LCW Group Voice Channel User - Group 56 Source 1234",
 			)
+			expect(released[0]?.wavFile).toContain(root)
+			const clear = await end(proof)
 			expect(clear[0]).toMatchObject({
 				protocol: "p25p1",
 				encryptionKnown: true,

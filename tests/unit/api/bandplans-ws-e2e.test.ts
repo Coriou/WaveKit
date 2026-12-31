@@ -141,7 +141,7 @@ async function setup(options: SetupOptions) {
 	await server.start()
 	const headers: Record<string, string> = opened
 		? { host, authorization: `Bearer ${opened.token}` }
-		: { host }
+		: { host: "receiver.local" }
 	return { server, service, stateDir, headers }
 }
 

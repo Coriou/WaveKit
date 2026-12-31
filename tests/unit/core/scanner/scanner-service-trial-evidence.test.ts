@@ -22,7 +22,11 @@ import type {
 import type { DiscoveryStore } from "../../../../src/core/scanner/store/discovery-store.js"
 import { classifySpectral } from "../../../../src/core/scanner/classify/classifier.js"
 import { trackOf } from "../../../mocks/scanner/identify-fakes.js"
-import { flushAsync, probeRequest } from "../../../mocks/scanner/probe-fakes.js"
+import {
+	flushAsync,
+	gateDirewolf,
+	probeRequest,
+} from "../../../mocks/scanner/probe-fakes.js"
 import { makeObs } from "../../../mocks/scanner/observations.js"
 import { CENTRE, serviceHarness } from "../../../mocks/scanner/service-fakes.js"
 
@@ -120,6 +124,7 @@ describe("scanner service trial evidence", () => {
 					state: "confirming",
 				})
 			})
+			h.fanout.write(Buffer.from([128, 128]))
 			await pool.release(first.started)
 			const second = pool.request(
 				probeRequest({
@@ -225,57 +230,89 @@ describe("scanner service trial evidence", () => {
 		}
 	})
 
-	it("records nxdn48 and dpmr when both fsk4-6k25 holds run without output", async () => {
-		const h = await harness()
-		try {
-			const id = "fsk4-holds"
-			const discoveryId = plant(h, id)
-			const rows = watchTrials(h.internals.store)
-			const sequence = probeModesFor("fsk4-6k25", []).map(mode => ({
-				...mode,
-				holdMs: 50,
-			}))
-			expect(sequence.map(mode => mode.options["mode"])).toEqual([
-				"nxdn48",
-				"dpmr",
-			])
-			const pool = h.internals.probes
-			const started = pool.request(
-				probeRequest({
-					observationId: id,
-					jobId: h.job.id,
-					sourceId: "rtl",
-					trackId: id,
-					epoch: h.epoch.epoch,
-					targetHz: CENTRE,
-					cls: "fsk4-6k25",
-					protocols: [],
-					holdMs: 100,
-					modes: sequence,
-				}),
-			)
-			if (!("started" in started)) throw new Error("probe did not start")
-			await vi.waitFor(() => {
+	it.each([
+		[0, 0],
+		[1, 0],
+		[1, 1],
+	])(
+		"credits only fed modes across a step (%i then %i silent chunks)",
+		async (first, second) => {
+			const h = await harness()
+			try {
+				const id = "fsk4-holds"
+				const discoveryId = plant(h, id)
+				const rows = watchTrials(h.internals.store)
+				const sequence = probeModesFor("fsk4-6k25", []).map(mode => ({
+					...mode,
+					holdMs: 50,
+				}))
+				expect(sequence.map(mode => mode.options["mode"])).toEqual([
+					"nxdn48",
+					"dpmr",
+				])
+				const pool = h.internals.probes
+				const ready = vi.fn()
+				pool.on("live-input-ready", ready)
+				const clock = pinClock(h.service)
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				const started = pool.request(
+					probeRequest({
+						observationId: id,
+						jobId: h.job.id,
+						sourceId: "rtl",
+						trackId: id,
+						epoch: h.epoch.epoch,
+						targetHz: CENTRE,
+						cls: "fsk4-6k25",
+						protocols: [],
+						holdMs: 100,
+						modes: sequence,
+					}),
+				)
+				if (!("started" in started)) throw new Error("probe did not start")
+				await flushAsync()
+				if (first) h.fanout.write(Buffer.from([128, 128]))
+				clock.now += 50
+				await vi.advanceTimersByTimeAsync(50)
 				expect(pool.status()[0]).toMatchObject({
 					protocol: "dpmr",
 					state: "confirming",
 				})
-			})
-			await delay(120)
-			await pool.release(started.started)
-			await flushAsync()
-			dataLike(h, id)
-			expect(finalTrials(rows)).toEqual([
-				["nxdn48", "dsd-fme", "no-sync"],
-				["dpmr", "dsd-fme", "no-sync"],
-			])
-			const proof = h.service.getDiscovery(discoveryId)?.proof
-			expect(proof?.tried).toEqual(["nxdn48", "dpmr"])
-			expect(proof?.summary).toBe("Digital, not decoded (tried NXDN, dPMR)")
-		} finally {
-			await h.service.stop()
-		}
-	})
+				expect(ready).toHaveBeenCalledTimes(first)
+				const decoder = [...h.decoders.created.values()][0]!
+				const input = decoder.input as PassThrough
+				input.write(Buffer.alloc(0))
+				expect(ready).toHaveBeenCalledTimes(first)
+				if (second) h.fanout.write(Buffer.from([128, 128]))
+				clock.now += 50
+				await vi.advanceTimersByTimeAsync(50)
+				expect(decoder.bytesIn).toBe(second * 2)
+				expect(ready).toHaveBeenCalledTimes(first + second)
+				const tried = [
+					...(first ? ["nxdn48"] : []),
+					...(second ? ["dpmr"] : []),
+				]
+				expect(pool.fullHoldCovers(started.started)).toEqual(tried)
+				await pool.release(started.started)
+				dataLike(h, id)
+				expect(finalTrials(rows)).toEqual([
+					["nxdn48", "dsd-fme", first ? "no-sync" : "cancelled"],
+					["dpmr", "dsd-fme", second ? "no-sync" : "cancelled"],
+				])
+				const discovery = h.service.getDiscovery(discoveryId)
+				// One cancelled mode leaves the plan incomplete even if another ran.
+				expect(discovery?.proof?.tried ?? []).toEqual(second ? tried : [])
+				if (!first) expect(discovery?.undecodedReason).toBeUndefined()
+				if (second)
+					expect(discovery?.proof?.summary).toBe(
+						"Digital, not decoded (tried NXDN, dPMR)",
+					)
+			} finally {
+				vi.useRealTimers()
+				await h.service.stop()
+			}
+		},
+	)
 
 	it("attributes a later missing decoder to the mode that could not run", async () => {
 		const h = await harness()
@@ -291,6 +328,9 @@ describe("scanner service trial evidence", () => {
 			)
 				throw new Error("probe modes missing")
 			const pool = h.internals.probes
+			h.decoders.once("decoder:created", () =>
+				h.fanout.write(Buffer.from([128, 128])),
+			)
 			const started = pool.request(
 				probeRequest({
 					observationId: id,
@@ -463,6 +503,69 @@ describe("scanner service trial evidence", () => {
 		}
 	})
 
+	it.each(["release", "timeout", "step", "connected"])(
+		"counts APRS only after KISS releases live input (%s)",
+		async end => {
+			const h = await harness()
+			try {
+				const id = "live-aprs"
+				const discoveryId = plant(h, id)
+				const rows = watchTrials(h.internals.store)
+				const clock = pinClock(h.service)
+				const pool = h.internals.probes
+				Object.assign(h.service, {
+					allocatePort: () => Promise.resolve(40_000),
+				})
+				const gate = gateDirewolf(h.decoders)
+				const modes = probeModesFor("afsk-fm", ["aprs"])
+				if (end === "step")
+					modes.push(...probeModesFor("fsk2-wide", ["pocsag"]))
+				const holdMs = modes.reduce((total, mode) => total + mode.holdMs, 0)
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				const result = pool.request(
+					probeRequest({
+						observationId: id,
+						jobId: h.job.id,
+						trackId: id,
+						epoch: h.epoch.epoch,
+						targetHz: CENTRE,
+						cls: "afsk-fm",
+						protocols: modes.map(mode => mode.protocol),
+						holdMs,
+						modes,
+					}),
+				)
+				if (!("started" in result)) throw new Error("probe did not start")
+				await flushAsync()
+				expect(gate.ready).toBeDefined()
+				gate.feed()
+				if (end === "connected") gate.ready!()
+				clock.now += 3000
+				if (end === "timeout" || end === "step")
+					await vi.advanceTimersByTimeAsync(3000)
+				if (end === "timeout") expect(pool.status()).toEqual([])
+				else await pool.release(result.started)
+				expect(gate.received()).toBe(end === "connected" ? 2 : 0)
+				dataLike(h, id)
+				const discovery = h.service.getDiscovery(discoveryId)
+				const expected = end === "connected" ? "no-sync" : "cancelled"
+				expect(finalTrials(rows)).toEqual([
+					["aprs", "direwolf", expected],
+					...(end === "step" ? [["pocsag", "multimon-ng", "cancelled"]] : []),
+				])
+				expect(discovery?.proof?.tried ?? []).toEqual(
+					end === "connected" ? ["aprs"] : [],
+				)
+				expect(discovery?.undecodedReason).toBe(
+					end === "connected" ? "no-sync" : undefined,
+				)
+			} finally {
+				vi.useRealTimers()
+				await h.service.stop()
+			}
+		},
+	)
+
 	it("a rejected decoder is cancelled after the request hold", async () => {
 		const h = await harness()
 		try {
@@ -536,6 +639,11 @@ describe("scanner service trial evidence", () => {
 					state: "confirming",
 				})
 			})
+			const ready = vi.fn()
+			pool.on("live-input-ready", ready)
+			h.fanout.write(Buffer.from([128, 128]))
+			h.fanout.write(Buffer.from([128, 128]))
+			expect(ready).toHaveBeenCalledOnce()
 			clock.now += 1_800
 			await pool.release(started.started)
 			await flushAsync()
@@ -550,9 +658,6 @@ describe("scanner service trial evidence", () => {
 		}
 	})
 })
-
-const delay = (ms: number): Promise<void> =>
-	new Promise(resolve => setTimeout(resolve, ms))
 
 type TrialRow = {
 	protocol: string

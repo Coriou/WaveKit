@@ -19,6 +19,7 @@ import type {
 	JsonValue,
 } from "./types.js"
 
+const ACTIVITY_ENVELOPE_VERSION = 1
 const text = (max: number) =>
 	z
 		.string()
@@ -163,7 +164,7 @@ const channelSchema = z
 	.strict()
 const metadataSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(ACTIVITY_ENVELOPE_VERSION),
 		eventId: id,
 		producedAt: timestamp,
 		receivedAt: timestamp,
@@ -310,7 +311,7 @@ function metadataFrom(
 	display: ParsedPresentation,
 ): Record<string, unknown> {
 	return {
-		version: 1,
+		version: ACTIVITY_ENVELOPE_VERSION,
 		eventId: base.eventId,
 		producedAt: base.producedAt,
 		receivedAt: base.receivedAt,

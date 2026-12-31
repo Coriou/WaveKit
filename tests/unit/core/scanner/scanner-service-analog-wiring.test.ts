@@ -7,6 +7,7 @@ import { rm } from "node:fs/promises"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { JobDriver } from "../../../../src/core/scanner/job-runner.js"
 import type { IdentifyAnalogEvidence } from "../../../../src/core/scanner/identify-analog-contract.js"
+import type { SpectrumServiceDeps } from "../../../../src/core/spectrum/spectrum-service.js"
 import { CENTRE, serviceHarness } from "../../../mocks/scanner/service-fakes.js"
 
 const cleanups: (() => Promise<void>)[] = []
@@ -113,4 +114,70 @@ describe("ScannerService passive attempt before the source has caps (WG10 req 4.
 			),
 		).toBe(true)
 	})
+})
+
+it.each(["last release", "shutdown"])(
+	"detaches the recorder's listeners only after the engine stops on %s",
+	async end => {
+		const h = harness({ patch: noPassive })
+		await h.service.start()
+		const { spectrum } = h.service
+		const engine = await spectrum.acquire("rtl", "ws:first")
+		const restart = engine.listeners("stream")[0]
+		const incomplete = engine.listeners("reports-incomplete")[0]
+		expect(restart).toBeDefined()
+		expect(incomplete).toBeDefined()
+		await spectrum.acquire("rtl", "ws:last")
+		await spectrum.release("rtl", "ws:first")
+		expect(engine.listeners("stream")).toContain(restart)
+		expect(engine.listeners("reports-incomplete")).toContain(incomplete)
+		if (end === "last release") await spectrum.release("rtl", "ws:last")
+		else await h.service.stop()
+		expect(engine.listeners("stream")).not.toContain(restart)
+		expect(engine.listeners("reports-incomplete")).not.toContain(incomplete)
+	},
+)
+
+it("detaches recorder listeners when the engine fails before its first stream", async () => {
+	const h = harness({ patch: noPassive, liveCaps: false })
+	await h.service.start()
+	const { spectrum } = h.service
+	const { deps } = spectrum as unknown as { deps: SpectrumServiceDeps }
+	const watched = vi.fn(deps.engineCreated!)
+	deps.engineCreated = watched
+	await expect(spectrum.acquire("rtl", "ws:display")).rejects.toMatchObject({
+		code: "SCANNER_SOURCE_NOT_IQ",
+	})
+	const engine = watched.mock.calls[0]![1]
+	await vi.waitFor(() =>
+		expect(engine.listenerCount("reports-incomplete")).toBe(0),
+	)
+})
+
+it("logs a failed removal hook and still persists engine state and occupancy", async () => {
+	// Stay before the first maintenance tick that independently persists occupancy.
+	const h = harness({ patch: noPassive, now: () => 1000 })
+	await h.service.start()
+	const { spectrum } = h.service
+	const { deps, log } = spectrum as unknown as {
+		deps: SpectrumServiceDeps
+		log: Internals["log"]
+	}
+	const engine = await spectrum.acquire("rtl", "ws:display")
+	const writeEngine = vi.spyOn(deps.persistence, "writeEngine")
+	const writeOccupancy = vi.spyOn(deps.persistence, "writeOccupancy")
+	const warn = vi.spyOn(log, "warn")
+	const err = new Error("removal failed")
+	deps.engineRemoved = () => {
+		throw err
+	}
+	await spectrum.release("rtl", "ws:display")
+	expect(spectrum.engine("rtl")).toBeUndefined()
+	expect(warn).toHaveBeenCalledWith(
+		{ err, sourceId: "rtl" },
+		expect.any(String),
+	)
+	expect(writeEngine).toHaveBeenCalledTimes(1)
+	expect(writeOccupancy).toHaveBeenCalledTimes(1)
+	expect(await spectrum.acquire("rtl", "ws:again")).not.toBe(engine)
 })

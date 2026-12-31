@@ -5,7 +5,7 @@
 
 import { gzipSync } from "node:zlib"
 import { DatabaseSync } from "node:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
@@ -454,6 +454,42 @@ describe("AircraftEnrichmentService", () => {
 			// Fresh: no second download.
 			await service.refreshLocalDb()
 			expect(fetch).toHaveBeenCalledTimes(1)
+		})
+
+		it("stops an oversized response before import and removes the partial file", async () => {
+			const store = memoryStore()
+			await store.replaceAircraftDb(lines(["0A0B11;ZZ-WKA;A320;00;;;;"]))
+			store.setMeta("aircraft_db_updated_at", "123")
+			const imported = vi.spyOn(store, "importAircraftDbFile")
+			const chunk = new Uint8Array(1024 * 1024)
+			const cancel = vi.fn()
+			let sent = 0
+			const fetch = fakeFetch(
+				() =>
+					new Response(
+						new ReadableStream({
+							pull(controller) {
+								if (++sent > 40) controller.close()
+								else controller.enqueue(chunk)
+							},
+							cancel,
+						}),
+						{ headers: { "content-length": "123" } },
+					),
+			)
+			service = new AircraftEnrichmentService(
+				{ ...config, stateDir: dir },
+				logger,
+				{ fetch, store },
+			)
+			await service.start()
+			await service.refreshLocalDb(true)
+			expect(sent).toBeGreaterThanOrEqual(33)
+			expect(cancel).toHaveBeenCalledOnce()
+			expect(imported).not.toHaveBeenCalled()
+			expect(store.localAircraft("0A0B11")?.registration).toBe("ZZ-WKA")
+			expect(store.meta("aircraft_db_updated_at")).toBe("123")
+			expect(readdirSync(dir)).toEqual([])
 		})
 
 		it("keeps the current table when the download fails", async () => {

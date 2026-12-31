@@ -77,6 +77,32 @@ describe("SpectrumScene", () => {
 		expect(renderer.offsets.at(-1)).toEqual([0, -3, -1])
 	})
 
+	it("clears just the overwritten offset as the ring catches up after retuning", () => {
+		const { renderer, scene } = setup()
+		const offsets = new Float32Array(3)
+		let bytes = 0
+		renderer.uploadRowOffsets = (values, first = 0) => {
+			offsets.set(values, first)
+			bytes += values.byteLength
+		}
+		const row = new Uint8Array(4)
+		const moved = { ...axis, startHz: axis.startHz + 1500 }
+		for (let i = 0; i < 3; i++) scene.addRow(axis, row, 4)
+		scene.addRow(moved, row, 4)
+		expect([...offsets]).toEqual([0, -1.5, -1.5])
+		expect(bytes).toBe(12)
+		scene.addRow(moved, row, 4)
+		expect([...offsets]).toEqual([0, 0, -1.5])
+		scene.addRow(moved, row, 4)
+		expect([...offsets]).toEqual([0, 0, 0])
+		scene.addRow(moved, row, 4)
+		expect(bytes).toBe(20)
+		scene.addRow(axis, row, 4)
+		expect([...offsets]).toEqual([1.5, 0, 1.5])
+		scene.reset()
+		expect([...offsets]).toEqual([0, 0, 0])
+	})
+
 	it("view and level changes only invalidate (no row re-upload)", () => {
 		const { renderer, scene, invalidations } = setup()
 		scene.addRow(axis, new Uint8Array(4), 4)

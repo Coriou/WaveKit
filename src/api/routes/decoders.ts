@@ -123,8 +123,9 @@ export function suspendedStartReason(status: InternalDecoderStatus): string {
 		case "unsupported-sample-rate":
 		case "unsupported-frontend-rate":
 		case "unsupported-decoder-input-rate":
-		case "source-rate-unknown":
 			return "suspended until the source rate is usable"
+		case "source-rate-unknown":
+			return "suspended until the source rate and centre frequency are known"
 		case undefined:
 			return "suspended"
 		default:
@@ -1257,7 +1258,7 @@ export const decoderRoutes: FastifyPluginAsync<DecoderRoutesOptions> = async (
 
 				return {
 					message: status.suspended
-						? `Decoder '${id}' restart recorded; suspended until the source rate is usable`
+						? `Decoder '${id}' restart recorded; ${suspendedStartReason(status)}`
 						: `Decoder '${id}' restarted successfully`,
 					decoder: toApiDecoderStatus(status),
 				}

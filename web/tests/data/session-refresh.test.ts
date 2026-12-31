@@ -6,11 +6,17 @@ import {
 	SESSION_LIFETIME_MS,
 	SESSION_REFRESH_BELOW_MS,
 	SESSION_REFRESH_MIN_GAP_MS,
+	START_RETRY_MAX_MS,
 	createDataLayer,
 	shouldRefreshSession,
 } from "../../src/data/index.ts"
 import { recordingReadiness } from "../../src/data/recording-readiness.ts"
-import { connectionNotice } from "../../src/features/connection/notice.ts"
+import { PcmPlayer } from "../../src/features/listen/pcm-player.ts"
+import { createServices } from "../../src/app/services.ts"
+import {
+	connectionNotice,
+	pairPrompt,
+} from "../../src/features/connection/notice.ts"
 import { isReadOnly } from "../../src/app/context.ts"
 import { json } from "./fake-fetch.ts"
 import { fakeSockets } from "./fake-socket.ts"
@@ -314,11 +320,11 @@ describe("session refresh when the tab is shown, and stale answers", () => {
 	})
 })
 
-describe("an expired session", () => {
-	const notice = (data: ReturnType<typeof createDataLayer>) =>
-		connectionNotice("open", data.access.get(), isReadOnly(data.access.get()))
+const prompt = (data: ReturnType<typeof createDataLayer>) =>
+	isReadOnly(data.access.get()) ? pairPrompt(data.access.get()) : null
 
-	it("says Session expired, pair again when this browser was paired before", async () => {
+describe("an expired session", () => {
+	it("asks to pair again when this browser was paired before", async () => {
 		const storage = memoryStorage({ [PAIRED_KEY]: String(T0 - 1) })
 		const { fetch } = core({
 			session: () => json(401, { code: "AUTH_REQUIRED" }),
@@ -332,7 +338,7 @@ describe("an expired session", () => {
 		})
 		await data.start()
 		expect(data.access.get().sessionExpired).toBe(true)
-		expect(notice(data)?.title).toBe("Session expired, pair again")
+		expect(prompt(data)?.title).toBe("Pair this browser again")
 		data.dispose()
 	})
 
@@ -349,12 +355,13 @@ describe("an expired session", () => {
 		})
 		await data.start()
 		expect(data.access.get().sessionExpired).toBe(false)
-		expect(notice(data)?.title).toBe("Pair this browser")
+		expect(prompt(data)?.title).toBe("Pair this browser")
 		data.dispose()
 	})
 
 	it("remembers a session, and forgets it on a sign-out here", async () => {
 		const storage = memoryStorage()
+		const reload = vi.fn()
 		const { fetch } = core({
 			session: () => json(200, session(T0 + 29 * DAY)),
 		})
@@ -366,14 +373,15 @@ describe("an expired session", () => {
 			createSocket: fakeSockets().factory,
 			now: () => T0,
 			storage,
+			reload,
 			focusTarget: null,
 		})
 		await data.start()
 		expect(storage.map.get(PAIRED_KEY)).toBe(String(T0 + 29 * DAY))
 		await data.logout()
 		expect(storage.map.has(PAIRED_KEY)).toBe(false)
-		expect(data.access.get().sessionExpired).toBe(false)
-		expect(notice(data)?.title).toBe("Pair this browser")
+		expect(reload).toHaveBeenCalledWith(false)
+		expect(prompt(data)).toBeNull() // only the new document may ask for a code
 		data.dispose()
 	})
 })
@@ -425,4 +433,254 @@ describe("recordings still being saved, across sessions", () => {
 		expect(recordingReadiness.retryIn("dsd~a.wav")).toBeNull()
 		data.dispose()
 	})
+})
+
+describe("a change of session", () => {
+	beforeEach(() => vi.useFakeTimers())
+	afterEach(() => {
+		vi.restoreAllMocks()
+		vi.unstubAllGlobals()
+		vi.useRealTimers()
+	})
+
+	it.each(["focus", "logout", "revoke-all", "no recording"])(
+		"hands off the local WAV, closes the protected screen and reloads once (%s)",
+		async reason => {
+			vi.stubGlobal("AudioContext", class {})
+			const tap = vi.spyOn(PcmPlayer.prototype, "setTap")
+			const closed = vi.spyOn(PcmPlayer.prototype, "dispose")
+			const focus = new FocusTarget()
+			const sockets = fakeSockets()
+			const order: string[] = []
+			const writes: string[] = []
+			let paired = true
+			const { fetch } = core({
+				session: () =>
+					paired ? json(200, session(T0 + 30 * DAY)) : json(401, {}),
+			})
+			const services = createServices({
+				fetch: async (url, init) => {
+					if (init?.method === "POST") {
+						writes.push(url)
+						return json(200, {})
+					}
+					return fetch(url, init)
+				},
+				createSocket: sockets.factory,
+				now: () => T0,
+				focusTarget: focus,
+				reload: next => order.push(next ? "paired" : "reload"),
+			})
+			const { data, listen, playback } = services
+			await services.start()
+			sockets.last().open()
+			data.access.subscribe(s => {
+				if (!s.access) order.push("clear")
+			})
+			playback.update(s => ({ ...s, id: "call", phase: "playing" }))
+			const recording = reason !== "no recording"
+			if (recording) {
+				const started = listen.startRecording(wav => order.push(String(wav.size)))
+				expect(started).toBe(true)
+				tap.mock.calls[0]?.[0]?.(new Float32Array(8000), 8000)
+			}
+			paired = false
+			if (reason === "logout") await data.logout()
+			else if (reason === "revoke-all") await data.revokeAllDevices()
+			else focus.focus()
+			await flush()
+			expect(data.access.get()).toMatchObject({ access: null, session: null })
+			const notice = connectionNotice(data.connection.get(), data.access.get())
+			expect(notice?.busy).toBe(true)
+			expect(playback.get().phase).toBe("idle")
+			expect(listen.get().recording).toBeNull()
+			expect(closed).toHaveBeenCalled()
+			expect(writes.filter(url => !url.startsWith("/api/access/"))).toEqual([])
+			focus.focus()
+			if (recording) {
+				await vi.advanceTimersByTimeAsync(1999)
+				expect(order).toEqual(["16044", "clear"])
+				await vi.advanceTimersByTimeAsync(1)
+			}
+			const expected = recording
+				? ["16044", "clear", "reload"]
+				: ["clear", "reload"]
+			expect(order).toEqual(expected)
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(order).toEqual(expected)
+			services.dispose()
+		},
+	)
+
+	it.each(["legacy", "transient"])(
+		"rechecks a paired tab's missing session route (%s)",
+		async scenario => {
+			const focus = new FocusTarget()
+			const sockets = fakeSockets()
+			const reload = vi.fn()
+			let sessions = 0
+			let bootstraps = 0
+			const services = createServices({
+				focusTarget: focus,
+				createSocket: sockets.factory,
+				now: () => T0,
+				reload,
+				fetch: async path => {
+					if (path === "/api/access/bootstrap") {
+						bootstraps++
+						return bootstraps > 1 && scenario === "legacy"
+							? json(404, {})
+							: json(200, BOOTSTRAP)
+					}
+					if (path === "/api/access/session") {
+						sessions++
+						if (sessions === 2 || (sessions > 2 && scenario === "legacy"))
+							return json(404, {})
+						return json(200, session(T0 + SESSION_LIFETIME_MS))
+					}
+					return json(404, {})
+				},
+			})
+			await services.start()
+			sockets.last().open()
+			services.playback.update(s => ({ ...s, id: "call", phase: "playing" }))
+			focus.focus()
+			await flush()
+			expect(bootstraps).toBe(2)
+			expect(sessions).toBe(2)
+			if (scenario === "legacy") {
+				expect(services.playback.get().phase).toBe("idle")
+				expect(services.data.access.get().session).toBeNull()
+				expect(sockets.last().readyState).toBe(3)
+				expect(reload).toHaveBeenCalledWith(false)
+				focus.focus()
+				await vi.advanceTimersByTimeAsync(6 * START_RETRY_MAX_MS)
+				expect(reload).toHaveBeenCalledTimes(1)
+				expect(sessions).toBe(2)
+			} else {
+				await vi.advanceTimersByTimeAsync(6 * START_RETRY_MAX_MS)
+				expect(sessions).toBe(3)
+				expect(reload).not.toHaveBeenCalled()
+				expect(services.playback.get().phase).toBe("playing")
+				expect(services.data.access.get().session).not.toBeNull()
+				expect(sockets.last().readyState).toBe(1)
+			}
+			expect(bootstraps).toBe(2)
+			services.dispose()
+		},
+	)
+
+	it("rechecks bootstrap on a missing session route and only leaves Pair for legacy", async () => {
+		const focus = new FocusTarget()
+		const reload = vi.fn()
+		let missing = false
+		let legacy = false
+		let reads = 0
+		const data = createDataLayer({
+			focusTarget: focus,
+			createSocket: fakeSockets().factory,
+			reload,
+			fetch: async path => {
+				if (path.endsWith("/bootstrap")) {
+					reads++
+					return legacy ? json(404, {}) : json(200, BOOTSTRAP)
+				}
+				return json(missing ? 404 : 401, {})
+			},
+		})
+		await data.start()
+		missing = true
+		focus.focus()
+		await flush()
+		expect(reads).toBe(2)
+		expect(reload).not.toHaveBeenCalled()
+		legacy = true
+		await vi.advanceTimersByTimeAsync(30_000)
+		expect(reads).toBe(3)
+		expect(reload).toHaveBeenCalledWith(true)
+		data.dispose()
+	})
+
+	it.each(["missing", "off", "bootstrap", "session", "error"])(
+		"retries unavailable access (%s) without offering Pair or loading views",
+		async fault => {
+			let ready = false
+			const sockets = fakeSockets()
+			const load = vi.fn(async () => {})
+			const { fetch } = core({
+				session: () => json(200, session(T0 + 30 * DAY)),
+			})
+			const data = createDataLayer({
+				createSocket: sockets.factory,
+				now: () => T0,
+				fetch: async (path, init) => {
+					if (!ready) {
+						if (path.endsWith("/" + fault))
+							return new Promise<Response>(() => {})
+						if (fault === "error" && path.endsWith("/session"))
+							return json(503, {})
+						if (fault === "off" || fault === "missing")
+							return json(200, {
+								...BOOTSTRAP,
+								access: {
+									mode: "protected",
+									sessionAvailable: fault === "off" ? false : undefined,
+								},
+							})
+					}
+					return fetch(path, init)
+				},
+			})
+			const started = data.start(load)
+			expect(data.access.get().access).toBeNull()
+			await vi.advanceTimersByTimeAsync(5_000)
+			await started
+			expect(data.access.get().error).not.toBeNull()
+			expect(prompt(data)).toBeNull()
+			expect(sockets.sockets).toHaveLength(0)
+			expect(load).not.toHaveBeenCalled()
+			ready = true
+			await vi.advanceTimersByTimeAsync(15_000)
+			expect(data.access.get().session).not.toBeNull()
+			expect(load).toHaveBeenCalledTimes(1)
+			data.dispose()
+		},
+	)
+
+	it.each(["focus", "visible", "timer", "close"])(
+		"reloads once on %s and stays put while the session is unchanged",
+		async event => {
+			let paired = event === "close"
+			const { fetch } = core({
+				session: () =>
+					paired ? json(200, session(T0 + 30 * DAY)) : json(401, {}),
+			})
+			const focus = new FocusTarget()
+			const tab = new VisibilityTarget()
+			const sockets = fakeSockets()
+			const reload = vi.fn()
+			const data = createDataLayer({
+				fetch,
+				reload,
+				createSocket: sockets.factory,
+				now: () => T0,
+				focusTarget: focus,
+				visibilityTarget: tab,
+			})
+			await data.start()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(reload).not.toHaveBeenCalled()
+			expect(sockets.sockets).toHaveLength(paired ? 1 : 0)
+			paired = !paired
+			if (event === "close") sockets.last().drop()
+			if (event === "visible") tab.show("visible")
+			if (event === "focus") focus.focus()
+			await vi.advanceTimersByTimeAsync(event === "timer" ? 30_000 : 0)
+			expect(reload).toHaveBeenCalledWith(paired)
+			focus.focus()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(reload).toHaveBeenCalledTimes(1)
+			data.dispose()
+		},
+	)
 })

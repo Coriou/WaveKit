@@ -22,7 +22,7 @@ export interface StationIdentity {
 	readonly region: BandRegion
 	/** WG4: revision of the persisted UI layer (0 when none); send it as If-Match. */
 	readonly revision?: number
-	/** WG4: whether PATCH /api/station is mounted for this deployment. */
+	/** WG4: whether PATCH /api/station is mounted and the station store opened for edits. */
 	readonly writable?: boolean
 }
 

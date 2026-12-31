@@ -386,6 +386,7 @@ describe("AmbientEvidence with the shared pairing", () => {
 			for (const c of contexts)
 				expect(c).toEqual({
 					sourceId: "rtl",
+					epoch: 3,
 					hz: 153_350_000,
 					at: clock.now,
 					protocol: "pocsag",

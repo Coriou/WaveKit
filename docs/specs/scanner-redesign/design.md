@@ -130,7 +130,7 @@ toleranceHz: number, sourceId?: string): Discovery[]`). `DiscoveryStore` impleme
   after a restart only proofs rebuilt from a persisted `Observation.decode` (live, replay or
   ambient) survive as `decoded`; `analog-tone`, `analog-voice`, `digital-undecoded` and
   `carrier-only` proofs are lost and those discoveries read `weak` (3.6) until new evidence
-  arrives. This is designed behaviour, documented in docs/SCANNER.md; persisting trial evidence
+  arrives. This is designed behaviour, documented in [scanner evidence](../../engineering/scanner-rules.md#channel-gated-discovery-and-replay); persisting trial evidence
   across a restart is an open item (tasks.md § Open items, WG13).
 - **A5: unsupported on replay.** `IqReplayTrialOutcome` gains `"unsupported"` so a replay
   trial can carry requirement 4.5 (the decoder program was missing before any output). It is

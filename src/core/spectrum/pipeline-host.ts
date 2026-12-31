@@ -47,7 +47,8 @@ export interface PipelineHost {
 	 * implement it.
 	 */
 	eluSample?(): WorkerEluSample | null
-	close(): Promise<void>
+	/** False if the worker exited abnormally or had to be terminated. */
+	close(): Promise<boolean | void>
 }
 
 /** WG11 req 2.2: a cumulative worker event-loop sample and the generation of the worker it came from. */
@@ -444,20 +445,23 @@ export class ThreadPipelineHost implements PipelineHost {
 		return elu === null ? null : { generation: this.generation, elu }
 	}
 
-	async close(): Promise<void> {
-		if (this.exited) return
+	async close(): Promise<boolean> {
+		if (this.exited) return false
 		this.closing = true
-		const exited = new Promise<void>(resolve =>
-			this.worker.once("exit", () => resolve()),
+		const exited = new Promise<number>(resolve =>
+			this.worker.once("exit", resolve),
 		)
 		this.post({ type: "close" })
+		let forced = false
 		const timer = setTimeout(() => {
+			forced = true
 			void this.worker.terminate().catch((err: unknown) => {
 				this.log.warn({ err }, "Spectrum worker terminate failed")
 			})
 		}, CLOSE_TIMEOUT_MS)
-		await exited
+		const code = await exited
 		clearTimeout(timer)
+		return !forced && code === 0
 	}
 
 	private post(message: MainToWorker, transfer: ArrayBuffer[] = []): void {

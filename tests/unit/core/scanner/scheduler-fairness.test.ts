@@ -50,8 +50,8 @@ const WATCH_MS = 8_000
 /** A hang that starts before a hold's cap may run this long to class the gap (1000 ms + a block). */
 const CLASS_HANG_MS = 1_050
 /**
- * L, the longest follow of voice on traffic from the start of a visit's holds (docs/SCANNER.md,
- * Fair holds): max(one coarse sweep, 28 000 − away − 5000), away = (hops − 1 + ⌈hops / 3⌉) ×
+ * L, the longest follow of voice on traffic from the start of a visit's holds
+ * (docs/engineering/scanner-rules.md#fair-holds): max(one coarse sweep, 28 000 − away − 5000), away = (hops − 1 + ⌈hops / 3⌉) ×
  * DWELL_MS + SETTLE_MS + 3 blocks. 2 hops: 28 000 − 3450 − 5000 = 19 550 ms; 3 hops: 28 000 −
  * 4600 − 5000 = 18 400 ms; 7 hops: 28 000 − 11 500 − 5000 = 11 500 ms.
  */
@@ -176,7 +176,7 @@ const wholeBlocks = (
 	return Math.max(0, Math.floor((Math.min(b, to) - first) / BLOCK_MS))
 }
 /**
- * The sweep saw the start of transmission `i` (docs/SCANNER.md, Fair holds: a full visit of its
+ * The sweep saw the start of transmission `i` (docs/engineering/scanner-rules.md#fair-holds: a full visit of its
  * hop missed it before it appeared): a full visit (minSurfaceBlocks + 1 blocks of listening or
  * more) of a hop holding its frequency, starting after the previous transmission on that frequency
  * started (the job start for the first one) and before this one did, during which no transmission

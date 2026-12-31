@@ -311,6 +311,7 @@ describe("decoder logs carry no option text, paths or hosts", () => {
 			const { logs, logger } = capture()
 			const d = new DsdFmeDecoder(
 				config("dsd-fme", {
+					mode: "nxdn48",
 					enablePerCallRecording: true,
 					perCallRecordingDir: dir,
 				}),

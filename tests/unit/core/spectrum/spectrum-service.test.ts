@@ -23,7 +23,7 @@ import type {
 	PipelineHost,
 	PipelineHostHandlers,
 } from "../../../../src/core/spectrum/pipeline-host.js"
-import type { OccupancyState } from "../../../../src/core/spectrum/occupancy.js"
+import { OccupancyHistory, type OccupancyState } from "../../../../src/core/spectrum/occupancy.js"
 import type {
 	BlockSummary,
 	EngineState,
@@ -453,6 +453,72 @@ describe("SpectrumService", () => {
 		await service.stop()
 	})
 
+	it("skips 288 idle exports but retries a refused or failed occupancy save", async () => {
+		const { service, mem } = make()
+		const history = new OccupancyHistory()
+		history.observe(0, { startHz: 1, endHz: 2 }, [], 50)
+		mem.occupancy.set("rtl", history.exportState())
+		await service.start()
+		const write = vi.spyOn(mem.persistence, "writeOccupancy")
+		const encode = vi.spyOn(OccupancyHistory.prototype, "exportState")
+		try {
+			for (let i = 0; i < 288; i++) await service.persist()
+			expect(encode).not.toHaveBeenCalled()
+			expect(write).not.toHaveBeenCalled()
+			await service.replaceLearnedState("rtl", {
+				engine: null,
+				occupancy: mem.occupancy.get("rtl")!,
+			})
+			write
+				.mockResolvedValueOnce(false)
+				.mockRejectedValueOnce(new Error("disk"))
+			for (let i = 0; i < 4; i++) await service.persist()
+			expect(write).toHaveBeenCalledTimes(3)
+		} finally {
+			encode.mockRestore()
+			await service.stop()
+		}
+	})
+
+	it("saves edits during a write and keeps a replacement dirty through shutdown", async () => {
+		const { service, mem } = make()
+		let generation = 1
+		mem.persistence.generation = () => generation
+		await service.start()
+		const { histories } = service as unknown as {
+			histories: Map<string, OccupancyHistory>
+		}
+		const history = histories.get("rtl")!
+		const observe = () => history.observe(0, { startHz: 1, endHz: 2 }, [], 50)
+		observe()
+		const held = gate()
+		const write = vi.spyOn(mem.persistence, "writeOccupancy")
+		write.mockImplementationOnce(() => held.promise)
+		const saving = service.persist()
+		expect(write).toHaveBeenCalledWith("rtl", history.exportState(), 1)
+		observe()
+		held.open()
+		await saving
+		await service.persist()
+		expect(mem.occupancy.get("rtl")).toEqual(history.exportState())
+
+		observe()
+		const old = gate()
+		write.mockImplementationOnce(() => old.promise)
+		const switching = service.persist()
+		generation++
+		await service.replaceLearnedState("rtl", { engine: null, occupancy: null })
+		old.open()
+		await switching
+		await service.stop()
+		expect(write).toHaveBeenLastCalledWith(
+			"rtl",
+			histories.get("rtl")!.exportState(),
+			2,
+		)
+		expect(mem.occupancy.get("rtl")?.buckets).toEqual([])
+	})
+
 	it("feeds the occupancy history and seeds hops from it", async () => {
 		const { service, fanout } = make()
 		await service.start()
@@ -866,6 +932,31 @@ describe("SpectrumService", () => {
 			["rtl", "20:512"],
 		])
 		await b.service.stop()
+	})
+
+	it("grants a final drain only after fresh reports, never from persisted fallback state", async () => {
+		for (const fail of [true, false]) {
+			const { service, mem, host } = make({ fake: true })
+			mem.engines.set("rtl", {
+				version: 1,
+				absoluteFloors: [],
+				spurs: [],
+				kByRange: [],
+			})
+			await service.start()
+			const engine = await service.acquire("rtl", "job:a")
+			if (fail)
+				vi.spyOn(host(), "exportState").mockRejectedValue(
+					new WaveKitError("timeout", "SCANNER_WORKER_TIMEOUT"),
+				)
+			const events: string[] = []
+			service.on("stream", () => events.push("close"))
+			await service.stop(drained => {
+				expect(drained).toBe(engine)
+				events.push("drain")
+			})
+			expect(events).toEqual(fail ? ["close"] : ["close", "drain"])
+		}
 	})
 
 	it("stop() cancels in-flight subscribes", async () => {

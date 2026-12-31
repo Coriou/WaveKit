@@ -18,6 +18,7 @@ import {
 	type ResetReason,
 	type SpectrumFrameMeta,
 	type SpectrumLayout,
+	type TuningTrust,
 	type SpectrumLevels,
 	type SpectrumLinkState,
 	type SpectrumSize,
@@ -72,6 +73,8 @@ export interface PipelineDeps {
 	) => SceneRenderer | null
 	frame: { request: FrameRequest; cancel: FrameCancel }
 	timers: TimerApi
+	/** Wall clock for the navigation trace's draw echo, ms since the Unix epoch (tests inject one). */
+	wallNow?: () => number
 }
 
 /** Said when the spectrum is drawn without WebGL2. */
@@ -148,8 +151,14 @@ export class SpectrumPipeline {
 	private metaFresh = true
 	/** `at` (ms) of the newest row held. */
 	private newestAt: number | null = null
+	/** Dev builds: the tuning trust of the newest row held (echoed with each draw as `navDrawn`). */
+	private newestRowTrust: TuningTrust | null = null
 	/** After an ack that kept the rows: frames at or before this (ms) are already held. */
 	private heldUntil: number | null = null
+	/** The view sequence last posted by the main thread (the navigation trace's echo). */
+	private viewSeq = 0
+	/** Dev and test builds: each draw is echoed as `navDrawn` while a navigation trace runs. */
+	private echoDraws = false
 	private state: {
 		size: SpectrumSize
 		layout: SpectrumLayout
@@ -179,6 +188,11 @@ export class SpectrumPipeline {
 	}
 
 	handle(msg: MainToWorker): void {
+		// dev and test builds only: a production bundle holds none of the navigation trace
+		if (import.meta.env.DEV && msg.type === "navTrace") {
+			this.echoDraws = msg.on
+			return
+		}
 		switch (msg.type) {
 			case "init":
 				this.init(msg)
@@ -188,6 +202,7 @@ export class SpectrumPipeline {
 				return
 			case "view":
 				if (this.state) this.state.view = msg.view
+				if (msg.seq !== undefined) this.viewSeq = msg.seq
 				this.scene?.setView(msg.view)
 				return
 			case "levels":
@@ -417,6 +432,17 @@ export class SpectrumPipeline {
 				if (!this.scene) return
 				this.scene.render()
 				this.draws++
+				if (import.meta.env.DEV && this.echoDraws)
+					this.deps.post({
+						type: "navDrawn",
+						seq: this.viewSeq,
+						atEpochMs: (
+							this.deps.wallNow ??
+							(() => performance.timeOrigin + performance.now())
+						)(),
+						...this.scene.drawnSpan(),
+						tuningTrust: this.newestRowTrust,
+					})
 			},
 			this.deps.frame.request,
 			this.deps.frame.cancel,
@@ -448,6 +474,7 @@ export class SpectrumPipeline {
 
 	private reset(reason: ResetReason): void {
 		this.newestAt = null
+		this.newestRowTrust = null
 		this.heldUntil = null
 		this.history?.reset()
 		this.scene?.reset()
@@ -496,6 +523,7 @@ export class SpectrumPipeline {
 		history.commit()
 		this.frames++
 		this.newestAt = Number.isFinite(at) ? at : null
+		if (import.meta.env.DEV) this.newestRowTrust = frame.tuningTrust ?? null
 		if (this.scene) {
 			this.scene.addRow(axis, slot, count)
 		} else if (this.offscreen) {

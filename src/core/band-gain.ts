@@ -244,6 +244,7 @@ export interface BandGainFs {
 }
 
 export interface BandGainSettingsServiceOptions {
+	readOnly?: boolean
 	stateDir: string
 	/** The validated YAML section (re-validated here). */
 	config: z.output<typeof BandGainSettingsSchema>
@@ -267,7 +268,10 @@ export class BandGainSettingsService {
 	private saved: readonly SavedOperatorGainRecord[] = []
 	private savedChain: Promise<void> = Promise.resolve()
 
+	private readonly readOnly: boolean
+
 	constructor(options: BandGainSettingsServiceOptions) {
+		this.readOnly = options.readOnly === true
 		this.log = createComponentLogger(options.logger, "BandGainSettings")
 		this.file = join(options.stateDir, BAND_GAIN_FILE_NAME)
 		this.savedFile = join(options.stateDir, BAND_GAIN_SAVED_FILE_NAME)
@@ -453,6 +457,7 @@ export class BandGainSettingsService {
 		gains: readonly SavedOperatorGainRecord[],
 		required?: string | ((record: SavedOperatorGainRecord) => boolean),
 	): Promise<boolean> {
+		if (this.readOnly) return Promise.resolve(false)
 		const isRequired =
 			typeof required === "function"
 				? required

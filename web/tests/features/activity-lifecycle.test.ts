@@ -1,13 +1,17 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { ServicesContext } from "../../src/app/context.ts"
+import { createServices } from "../../src/app/services.ts"
+import * as lifecycle from "../../src/features/activity/lifecycle.ts"
+import ActivityDrawer from "../../src/shell/drawers/ActivityDrawer.tsx"
 
 import { ApiClient } from "../../src/data/api-client.ts"
-import {
-	fetchActivityAvailability,
-	lifecycleNotice,
-} from "../../src/features/activity/lifecycle.ts"
 import { buildMockServer } from "../../mock/server.ts"
 import type { MockServer } from "../../mock/server.ts"
 
+const { fetchActivityAvailability, lifecycleNotice } = lifecycle
 const servers: MockServer[] = []
 
 afterEach(async () => {
@@ -105,12 +109,39 @@ describe("Activity store lifecycle in the drawer", () => {
 		expect(lifecycleNotice(await fetchActivityAvailability(api))).toBeNull()
 	})
 
+	it.each([404, 503])(
+		"marks only terminal unavailability in the drawer (%s)",
+		async status => {
+			const services = createServices({
+				fetch: async () => new Response("{}", { status }),
+			})
+			const poll = vi.spyOn(lifecycle, "useActivityAvailability")
+			try {
+				await services.activity.feed.setQuery({})
+				poll.mockReturnValue(await fetchActivityAvailability(services.data.api))
+				const html = renderToStaticMarkup(
+					createElement(
+						ServicesContext.Provider,
+						{ value: services },
+						createElement(ActivityDrawer, { onClose: () => undefined }),
+					),
+				)
+				expect(html).toContain(status === 404 ? "turned off" : "is unavailable")
+				expect(html.includes("data-wk-load-failed")).toBe(status === 503)
+			} finally {
+				poll.mockRestore()
+				services.dispose()
+			}
+		},
+	)
+
 	it("keeps the off notice for a disabled core and reads older cores", async () => {
 		const off = await fetchActivityAvailability(
 			answering(404, { code: "ACTIVITY_DISABLED" }),
 		)
 		expect(off).toEqual({ kind: "off" })
 		expect(lifecycleNotice(off)?.text).toMatch(/turned off/)
+		expect(lifecycleNotice(off)?.failed).toBeUndefined()
 		// An older core: 200 without a lifecycle is an open store.
 		const older = await fetchActivityAvailability(
 			answering(200, { enabled: true, stats: { rows: 1 } }),
@@ -121,6 +152,6 @@ describe("Activity store lifecycle in the drawer", () => {
 			answering(503, { code: "ACTIVITY_UNAVAILABLE" }),
 		)
 		expect(failed).toMatchObject({ lifecycle: { state: "unavailable" } })
-		expect(lifecycleNotice(failed)?.tone).toBe("warn")
+		expect(lifecycleNotice(failed)).toMatchObject({ tone: "warn", failed: true })
 	})
 })

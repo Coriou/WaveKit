@@ -235,23 +235,29 @@ const raw = fc
 			sync: "none" as const,
 			dwellSinceMonoMs: 0,
 		}))
-		const incumbents: ActivityIncumbent[] = [...settled, ...g.incumbents].map(
-			inc => ({
-				key: placementKey(inc.decoder, sourceId(inc.source), "channel", inc.hz),
-				decoderId: inc.decoder,
-				sourceId: sourceId(inc.source),
-				hz: inc.hz,
-				primary: inc.primary,
-				dwellSinceMonoMs: inc.dwellSinceMonoMs,
-				...(inc.sync === "live"
-					? { syncSeen: true, syncUntilMonoMs: g.nowMonoMs + 5_000 }
-					: inc.sync === "expired"
-						? { syncSeen: true, syncUntilMonoMs: g.nowMonoMs - 1 }
-						: inc.sync === "open"
-							? { syncSeen: true }
-							: {}),
-			}),
-		)
+		const drawnIncumbents: ActivityIncumbent[] = [
+			...settled,
+			...g.incumbents,
+		].map(inc => ({
+			key: placementKey(inc.decoder, sourceId(inc.source), "channel", inc.hz),
+			decoderId: inc.decoder,
+			sourceId: sourceId(inc.source),
+			hz: inc.hz,
+			primary: inc.primary,
+			dwellSinceMonoMs: inc.dwellSinceMonoMs,
+			...(inc.sync === "live"
+				? { syncSeen: true, syncUntilMonoMs: g.nowMonoMs + 5_000 }
+				: inc.sync === "expired"
+					? { syncSeen: true, syncUntilMonoMs: g.nowMonoMs - 1 }
+					: inc.sync === "open"
+						? { syncSeen: true }
+						: {}),
+		}))
+		// One entry per placement key, as in a settled plan. With duplicates the two
+		// planners may report a different activity label for the same slot.
+		const incumbents = [
+			...new Map(drawnIncumbents.map(inc => [inc.key, inc])).values(),
+		]
 		return {
 			decoders: g.decoders,
 			sources: ss,
@@ -674,29 +680,33 @@ const GROUPING_RUNS = 200
 const GROUPING_TIMEOUT_MS = GROUPING_RUNS * 8 * 8
 
 describe("the split planner against the frozen pre-change planner", () => {
-	it("activityQueries returns exactly the reference planner's queries without snapshots", () => {
-		let queried = 0
-		fc.assert(
-			fc.property(raw, input => {
-				const old = referencePlan(input).activity?.queries ?? []
-				expect(activityQueries(input)).toStrictEqual(old)
-				expect(activityPlanQueries(input).queries).toStrictEqual(old)
-				if (old.length > 0) queried++
-			}),
-			{ numRuns: 200 },
-		)
-		expect(queried).toBeGreaterThan(40)
-	})
+	// Check reach on a reproducible corpus. Keep 200 fresh comparisons per
+	// property as well (PLANNER_PROPERTY_SEED replays a counterexample).
+	const samples = [
+		{ sample: "coverage", options: { seed: 42 } },
+		{ sample: "random", options: Number.isNaN(SEED) ? {} : { seed: SEED } },
+	]
 
-	// Generator reach, measured over four runs of 400 inputs (random seeds):
-	// non-empty wanted 100 % (400/400 each time), non-empty queries 94-96 %
-	// (375-384), non-empty moves 32-38 % (127-152). Each is asserted >= 20 %.
-	// A failure prints fast-check's seed and path (fc.assert's message, with
-	// the counterexample); PLANNER_PROPERTY_SEED replays a seed.
-	it(
-		"plans what the reference plans, without and with the grouping of the same pass",
-		{ timeout: GROUPING_TIMEOUT_MS },
-		() => {
+	it.each(samples)(
+		"activityQueries returns exactly the reference planner's queries without snapshots ($sample)",
+		({ sample, options }) => {
+			let queried = 0
+			fc.assert(
+				fc.property(raw, input => {
+					const old = referencePlan(input).activity?.queries ?? []
+					expect(activityQueries(input)).toStrictEqual(old)
+					expect(activityPlanQueries(input).queries).toStrictEqual(old)
+					if (old.length > 0) queried++
+				}),
+				{ numRuns: 200, ...options },
+			)
+			if (sample === "coverage") expect(queried).toBeGreaterThan(40)
+		},
+	)
+
+	it.each(samples)(
+		"plans what the reference plans, without and with the grouping of the same pass ($sample)",
+		({ sample, options }) => {
 			const reach = {
 				runs: 0,
 				reference: 0,
@@ -757,12 +767,17 @@ describe("the split planner against the frozen pre-change planner", () => {
 					if (lookups > 0) reach.lookups++
 					if (pre.activity.epochs.length < pre.sources.length) reach.unranked++
 				}),
-				{
-					numRuns: GROUPING_RUNS,
-					verbose: 1,
-					...(Number.isNaN(SEED) ? {} : { seed: SEED }),
-				},
+				{ numRuns: GROUPING_RUNS, verbose: 1, ...options },
 			)
+			expect(
+				reach.reference +
+					reach.projection +
+					reach.victim +
+					reach.yield +
+					reach.kept +
+					reach.limited,
+			).toBe(reach.runs)
+			if (sample === "random") return
 			expect(reach.wanted / reach.runs).toBeGreaterThanOrEqual(0.2)
 			expect(reach.queries / reach.runs).toBeGreaterThanOrEqual(0.2)
 			expect(reach.moves / reach.runs).toBeGreaterThanOrEqual(0.2)
@@ -782,15 +797,8 @@ describe("the split planner against the frozen pre-change planner", () => {
 			expect(reach.victim / reach.runs).toBeGreaterThanOrEqual(0.1)
 			expect(reach.projection).toBeGreaterThan(0)
 			expect(reach.victim).toBeGreaterThan(0)
-			expect(
-				reach.reference +
-					reach.projection +
-					reach.victim +
-					reach.yield +
-					reach.kept +
-					reach.limited,
-			).toBe(reach.runs)
 		},
+		GROUPING_TIMEOUT_MS,
 	)
 })
 

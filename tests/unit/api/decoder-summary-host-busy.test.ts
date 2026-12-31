@@ -193,6 +193,10 @@ describe("the start response names the real reason", () => {
 			"suspended until the tuned frequency is in its band",
 		],
 		["insufficient-sample-rate", "suspended until the source rate is usable"],
+		[
+			"source-rate-unknown",
+			"suspended until the source rate and centre frequency are known",
+		],
 		["tuner-scanning", "suspended while the scanner holds the tuner"],
 	] as const)("suspension %s", (reasonCode, text) => {
 		expect(

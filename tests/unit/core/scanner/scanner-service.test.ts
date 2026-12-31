@@ -1,5 +1,7 @@
 import type { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { CURRENT_SCANNER_STATE_FORMAT as current } from "../../../../src/core/state-backup.js"
+import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import type { ProbePool } from "../../../../src/core/scanner/probes/probe-pool.js"
@@ -55,6 +57,56 @@ async function untilRunning(h: Harness, id: string, seed = 20): Promise<void> {
 }
 
 describe("ScannerService", () => {
+	it("reads a newer installation's jobs without restoring its lease or writing on spectrum release", async () => {
+		const a = serviceHarness({ patch: noPassive })
+		await a.service.start()
+		const job = await a.service.createJob(sweep(50))
+		await untilRunning(a, job.id)
+		const jobs = join(a.dir, "jobs.json")
+		await vi.waitFor(
+			() => expect(readFileSync(jobs, "utf8")).toContain('"lease"'),
+			WAIT,
+		)
+		const crash = readFileSync(jobs, "utf8")
+		await a.service.stop()
+		writeFileSync(jobs, crash)
+		writeFileSync(
+			join(a.dir, "state-format.json"),
+			JSON.stringify({ ...current, revision: current.revision + 1 }),
+		)
+		const writes = (
+			[
+				"load",
+				"append",
+				"pruneJournal",
+				"writeSnapshotOf",
+				"writeSettings",
+				"writeJobs",
+				"writeEngine",
+				"writeOccupancy",
+				"writeConsolidationPlan",
+				"removeConsolidationPlan",
+			] as const
+		).map(method => vi.spyOn(ScannerPersistence.prototype, method))
+		try {
+			const b = serviceHarness({ dir: a.dir })
+			await b.service.start()
+			expect(b.service.getJob(job.id)).toMatchObject({ state: "paused" })
+			b.tuner.states.get("rtl")!.frequency = 450_100_000
+			b.sources.emit("payload-started", "rtl")
+			await b.service.spectrum.acquire("rtl", "ws:display")
+			feedTone(b.fanout, 0.3, 93_750)
+			await settled(b.service)
+			await b.service.spectrum.release("rtl", "ws:display")
+			await b.service.stop()
+			expect(b.tuner.sent).toEqual([])
+			for (const write of writes) expect(write).not.toHaveBeenCalled()
+			expect(readFileSync(jobs, "utf8")).toEqual(crash)
+		} finally {
+			for (const write of writes) write.mockRestore()
+		}
+	}, 20000)
+
 	it("preserves external-control resume readiness while the arbiter owns refusal", async () => {
 		const h = serviceHarness({ patch: noPassive })
 		await h.service.start()
@@ -441,7 +493,7 @@ describe("ScannerService", () => {
 		await h.service.stop()
 	})
 
-	it("moves an operator-paused lease holder to preempted-job and hands the lease back to it", async () => {
+	it("keeps a manual pause through a successful takeover until explicit resume", async () => {
 		const h = serviceHarness({
 			patch: s => {
 				s.passive.enabled = false
@@ -452,12 +504,18 @@ describe("ScannerService", () => {
 		await untilRunning(h, first.id)
 		await h.service.pauseJob(first.id)
 		const second = await h.service.createJob(sweep(60))
+		await settled(h.service)
 		expect(h.service.getJob(first.id)).toMatchObject<Partial<ScanJob>>({
 			state: "paused",
-			reason: "preempted-job",
+			reason: "operator",
 		})
+		expect(h.decoders.held.get("rtl")).toEqual(new Set([second.id]))
 		await h.service.cancelJob(second.id)
 		await settled(h.service)
+		expect(holderOf(h)).toBeUndefined()
+		expect(h.decoders.isSourceHeld("rtl")).toBe(false)
+		expect(h.service.getJob(first.id)?.reason).toBe("operator")
+		await h.service.resumeJob(first.id, { takeover: false })
 		expect(holderOf(h)).toBe(first.id)
 		await h.service.stop()
 	})
@@ -687,25 +745,6 @@ describe("ScannerService", () => {
 		})
 	})
 
-	it("starts with empty state when the persisted state cannot be read", async () => {
-		const h = serviceHarness()
-		// a journal "file" that is a directory: load() rejects with EISDIR
-		mkdirSync(join(h.dir, "journal", "observations-20261010.jsonl"), {
-			recursive: true,
-		})
-		await h.service.start()
-		expect(h.service.listDiscoveries({}).items).toEqual([])
-		const job = await h.service.createJob({
-			sourceId: "rtl",
-			mode: "in-window",
-			ranges: [{ startHz: 446_000_000, endHz: 446_300_000 }],
-		})
-		await settled(h.service)
-		expect(h.service.getJob(job.id)?.state).toBe("running")
-		expect(h.service.getJob("passive-rtl")?.state).toBe("running")
-		await h.service.stop()
-	})
-
 	// Lifecycle regression coverage.
 
 	const noPassive = (s: { passive: { enabled: boolean } }): void => {
@@ -716,13 +755,6 @@ describe("ScannerService", () => {
 			recursive: true,
 		})
 	}
-	const internalsOf = (h: Harness) =>
-		h.service as unknown as {
-			persistence: { loadConfig(): Promise<unknown> }
-			drivers: Map<string, { dispose(): Promise<void> }>
-			checkPassiveCost(now: number): Promise<void>
-		}
-
 	it("keeps jobs, the persisted lease and settings when only the journal is unreadable (finding 1)", async () => {
 		const a = serviceHarness({ patch: noPassive })
 		await a.service.start()
@@ -749,36 +781,19 @@ describe("ScannerService", () => {
 			state: "paused",
 			reason: "core-restart",
 		})
-		// the persisted lease is recovered: the pre-crash centre is restored on connection
-		b.tuner.states.get("rtl")!.frequency = 450_100_000
+		expect(b.service.status().stateIssue).toBe("state-unreadable")
 		b.sources.emit("payload-started", "rtl")
-		await vi.waitFor(
-			() =>
-				expect(
-					b.tuner.sent.some(
-						c => c.origin === "scanner" && c.name === "set-frequency",
-					),
-				).toBe(true),
-			WAIT,
-		)
-		expect(
-			b.tuner.sent.filter(
-				c => c.origin === "scanner" && c.name === "set-frequency",
-			),
-		).toEqual([expect.objectContaining({ value: CENTRE })])
-		// PATCH merges with the overrides read from settings.json
-		await b.service.patchSettings({ storage: { maxRecordingsMb: 100 } })
-		const saved = JSON.parse(
-			readFileSync(join(a.dir, "settings.json"), "utf8"),
-		).settings
-		expect(saved).toEqual({
-			detection: { sensitivity: "high" },
-			storage: { maxRecordingsMb: 100 },
-		})
+		await settled(b.service)
+		expect(b.tuner.sent).toEqual([])
+		expect(b.service.settings().detection.sensitivity).toBe("high")
+		await expect(
+			b.service.patchSettings({ storage: { maxRecordingsMb: 100 } }),
+		).rejects.toMatchObject({ statusCode: 503 })
+		expect(readFileSync(join(a.dir, "jobs.json"), "utf8")).toBe(crashedJobs)
 		await b.service.stop()
 	})
 
-	it("never writes jobs, settings or engine state when none of the state can be read (finding 1 backstop)", async () => {
+	it("never writes jobs, settings or engine state when the journal cannot be read", async () => {
 		const a = serviceHarness({ patch: noPassive })
 		await a.service.start()
 		await a.service.createJob({
@@ -792,8 +807,6 @@ describe("ScannerService", () => {
 		const files = ["jobs.json", "settings.json", join("engine", "rtl.json")]
 		const before = files.map(f => readFileSync(join(a.dir, f), "utf8"))
 		const b = serviceHarness({ dir: a.dir, patch: noPassive })
-		internalsOf(b).persistence.loadConfig = () =>
-			Promise.reject(new Error("unreadable"))
 		await b.service.start()
 		await expect(b.service.createJob(sweep(50))).rejects.toMatchObject({
 			statusCode: 503,
@@ -802,14 +815,14 @@ describe("ScannerService", () => {
 		await expect(
 			b.service.patchSettings({ storage: { maxRecordingsMb: 100 } }),
 		).rejects.toMatchObject({ statusCode: 503 })
-		const inWindow = await b.service.createJob({
-			sourceId: "rtl",
-			mode: "in-window",
-			ranges: [{ startHz: 446_000_000, endHz: 446_300_000 }],
-		})
-		await settled(b.service)
-		expect(b.service.getJob(inWindow.id)?.state).toBe("running")
-		await b.service.cancelJob(inWindow.id)
+		await expect(
+			b.service.createJob({
+				sourceId: "rtl",
+				mode: "in-window",
+				ranges: [{ startHz: 446_000_000, endHz: 446_300_000 }],
+			}),
+		).rejects.toMatchObject({ statusCode: 503 })
+		expect(b.service.getJob("passive-rtl")).toBeUndefined()
 		await b.service.stop()
 		expect(files.map(f => readFileSync(join(a.dir, f), "utf8"))).toEqual(before)
 	})
@@ -1013,7 +1026,7 @@ describe("ScannerService", () => {
 		await h.service.stop()
 	})
 
-	it("widens a queued filtered arbitration with an unfiltered request (R3)", async () => {
+	it("widening a queued idle check cannot include waiters displaced before a tune", async () => {
 		const { h, mid } = await twoWaiters()
 		const internals = h.service as unknown as {
 			queueArbitration(
@@ -1024,11 +1037,10 @@ describe("ScannerService", () => {
 		internals.queueArbitration("rtl", () => false)
 		internals.queueArbitration("rtl")
 		await settled(h.service)
-		// the widened run handed the best waiter its preemptor-idle; high (created after mid) grew
-		// mid's impact, so it is blocked rather than running. A filtered-only run leaves it waiting.
+		// The takeover also rules out an immediate return, before any impact check.
 		expect(h.service.getJob(mid.id)).toMatchObject<Partial<ScanJob>>({
 			state: "paused",
-			reason: "resume-blocked",
+			reason: "preempted-job",
 		})
 		await h.service.stop()
 	}, 20_000)

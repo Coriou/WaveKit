@@ -224,7 +224,8 @@ describe("ScannerService (S1-B final review)", () => {
 		expect(schedulerBlocks(h, b.id)).toBe(blockSamplesOf(engineConfig(h)!))
 		// B ends: the lease goes back to A, and so do A's integration and threshold.
 		await h.service.cancelJob(b.id)
-		await settled(h.service)
+		expect(holderOf(h)).toBe(a.id)
+		expect(h.decoders.held.get("rtl")).toEqual(new Set([a.id]))
 		expect(h.service.getJob(a.id)?.state).toBe("running")
 		const cfg = engineConfig(h)!
 		expect(cfg.integrationMs).toBe(50)
@@ -264,32 +265,177 @@ describe("ScannerService (S1-B final review)", () => {
 		await h.service.stop()
 	})
 
-	it("frees a preempted-job waiter's decoders when the preemptor loses the lease to the operator (finding 3)", async () => {
+	it.each(["rest", "relay"] as const)(
+		"keeps the %s tune when the preemptor is cancelled until explicit resume",
+		async takeover => {
+			const h = serviceHarness({ patch: noPassive })
+			await h.service.start()
+			try {
+				const a = await h.service.createJob(sweep(30))
+				await untilRunning(h, a.id)
+				const b = await h.service.createJob(sweep(60))
+				await untilRunning(h, b.id, 40)
+				expect(h.decoders.held.get("rtl")).toEqual(new Set([b.id]))
+				if (takeover === "relay") {
+					h.tuner.setControl("rtl", "external")
+					h.tuner.states.get("rtl")!.frequency = 433_920_000
+					h.tuner.setControl("rtl", "internal")
+				} else
+					await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+				const before = h.tuner.sent.length
+				await settled(h.service)
+				expect(h.service.getJob(b.id)?.reason).toBe(
+					takeover === "relay" ? "preempted-relay" : "preempted-operator",
+				)
+				expect(h.decoders.held.size).toBe(0)
+				await h.service.cancelJob(b.id)
+				await settled(h.service)
+				expect(h.service.getJob(a.id)).toMatchObject({
+					state: "paused",
+					reason: "preempted-job",
+				})
+				expect(holderOf(h)).toBeUndefined()
+				expect(h.decoders.held.size).toBe(0)
+				expect(scannerFrequencyWrites(h, before)).toEqual([])
+				expect(h.tuner.states.get("rtl")!.frequency).toBe(433_920_000)
+				await h.service.resumeJob(a.id, { takeover: false })
+				expect(holderOf(h)).toBe(a.id)
+				expect(h.decoders.held.get("rtl")).toEqual(new Set([a.id]))
+			} finally {
+				await h.service.stop()
+			}
+		},
+		20_000,
+	)
+
+	it("lets a displaced sweep resume on its own idle deadline after a tune", async () => {
+		let now = 100_000
+		const h = serviceHarness({ patch: noPassive, now: () => now })
+		await h.service.start()
+		try {
+			const low = await h.service.createJob({
+				...sweep(30),
+				resume: { autoAfterIdleMs: 1000 },
+			})
+			await untilRunning(h, low.id)
+			const high = await h.service.createJob(sweep(60))
+			await untilRunning(h, high.id)
+			await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+			await settled(h.service)
+			await h.service.cancelJob(high.id)
+			expect(holderOf(h)).toBeUndefined()
+			now += 1000
+			await vi.waitFor(() => expect(holderOf(h)).toBe(low.id), WAIT)
+			await settled(h.service)
+			expect(h.decoders.held.get("rtl")).toEqual(new Set([low.id]))
+		} finally {
+			await h.service.stop()
+		}
+	}, 20_000)
+
+	it("rechecks a queued hand-back when a tune arrives between leases", async () => {
 		const h = serviceHarness({ patch: noPassive })
 		await h.service.start()
-		const a = await h.service.createJob(sweep(30))
-		await untilRunning(h, a.id)
-		const b = await h.service.createJob(sweep(60))
-		await untilRunning(h, b.id, 40)
-		expect(h.service.getJob(a.id)?.reason).toBe("preempted-job")
-		expect([...(h.decoders.held.get("rtl") ?? [])].sort()).toEqual(
-			[a.id, b.id].sort(),
-		)
-		h.tuner.external("rtl", "set-frequency", 433_920_000, "rest")
-		await settled(h.service)
-		expect(h.service.getJob(b.id)?.reason).toBe("preempted-operator")
-		expect(h.service.getJob(a.id)).toMatchObject<Partial<ScanJob>>({
-			state: "paused",
-			reason: "preempted-job",
-		})
-		// No sweep holds the tuner and the operator owns it: configured decoders run again.
-		expect(h.decoders.isSourceHeld("rtl")).toBe(false)
-		// The preemptor ends: the lease goes back to A, which holds the decoders again.
-		await h.service.cancelJob(b.id)
-		await settled(h.service)
-		expect(h.service.getJob(a.id)?.state).toBe("running")
-		expect([...(h.decoders.held.get("rtl") ?? [])]).toEqual([a.id])
-		await h.service.stop()
+		try {
+			const low = await h.service.createJob(sweep(30))
+			await untilRunning(h, low.id)
+			const high = await h.service.createJob(sweep(60))
+			await untilRunning(h, high.id)
+			const driver = (
+				h.service as unknown as { drivers: Map<string, JobRunner> }
+			).drivers.get(low.id)!
+			const dispatch = driver.dispatch.bind(driver)
+			let before = -1
+			vi.spyOn(driver, "dispatch").mockImplementation(async e => {
+				const pending = dispatch(e)
+				if (e.type === "preemptor-idle" && before < 0) {
+					expect(holderOf(h)).toBeUndefined()
+					before = h.tuner.sent.length
+					await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+				}
+				await pending
+			})
+			await h.service.cancelJob(high.id)
+			await settled(h.service)
+			expect(before).toBeGreaterThan(0)
+			expect(scannerFrequencyWrites(h, before)).toEqual([])
+			expect(holderOf(h)).toBeUndefined()
+			expect(h.decoders.held.size).toBe(0)
+			expect(h.service.getJob(low.id)?.reason).toBe("preempted-job")
+		} finally {
+			await h.service.stop()
+		}
+	}, 20_000)
+
+	it("checks both waiters and frees the last key if an in-window job grew their impact", async () => {
+		const h = serviceHarness({ patch: noPassive })
+		await h.service.start()
+		try {
+			const low = await h.service.createJob(sweep(30))
+			await untilRunning(h, low.id)
+			const mid = await h.service.createJob(sweep(40))
+			await untilRunning(h, mid.id)
+			const high = await h.service.createJob(sweep(60))
+			await untilRunning(h, high.id)
+			await h.service.createJob({ sourceId: "rtl", mode: "in-window" })
+			expect(h.decoders.held.get("rtl")).toEqual(new Set([high.id]))
+			await h.service.cancelJob(high.id)
+			expect(h.service.getJob(mid.id)?.reason).toBe("resume-blocked")
+			expect(h.service.getJob(low.id)?.reason).toBe("resume-blocked")
+			expect(holderOf(h)).toBeUndefined()
+			expect(h.decoders.held.size).toBe(0)
+		} finally {
+			await h.service.stop()
+		}
+	}, 20_000)
+
+	it("waits for the second hand-back before cancel resolves after a failed decoder hold", async () => {
+		const h = serviceHarness({ patch: noPassive })
+		await h.service.start()
+		const gate = Promise.withResolvers<void>()
+		try {
+			// Each of the two waiters consented to the other.
+			const mid = await h.service.createJob({
+				...sweep(60),
+				sensitivity: "high",
+			})
+			await untilRunning(h, mid.id)
+			await h.service.pauseJob(mid.id)
+			await h.tuner.setFrequency("rtl", CENTRE, { origin: "rest" })
+			await settled(h.service)
+			const low = await h.service.createJob(sweep(30))
+			await untilRunning(h, low.id)
+			await h.service.resumeJob(mid.id, { takeover: true })
+			const high = await h.service.createJob(sweep(70))
+			await untilRunning(h, high.id)
+			const hold = h.decoders.holdSource.bind(h.decoders)
+			const attempts: string[] = []
+			vi.spyOn(h.decoders, "holdSource").mockImplementation(
+				async (id, reason, jobId) => {
+					attempts.push(jobId)
+					if (attempts.length === 1) throw new Error("hold failed")
+					await gate.promise
+					await hold(id, reason, jobId)
+				},
+			)
+			let answered = false
+			const cancel = h.service.cancelJob(high.id).then(() => {
+				answered = true
+			})
+			await vi.waitFor(() => expect(attempts).toHaveLength(2), WAIT)
+			expect(answered).toBe(false)
+			gate.resolve()
+			await cancel
+			// The same waiter gets one retry within this round.
+			expect(attempts).toEqual([mid.id, mid.id])
+			expect(holderOf(h)).toBe(mid.id)
+			expect(h.service.getJob(mid.id)?.state).toBe("running")
+			expect(h.service.getJob(low.id)?.reason).toBe("preempted-job")
+			expect(h.decoders.held.get("rtl")).toEqual(new Set([mid.id]))
+		} finally {
+			gate.resolve()
+			await h.service.stop()
+		}
 	}, 20_000)
 
 	it("answers every SCANNER_SOURCE_BUSY with details.reason (finding 4)", async () => {

@@ -10,6 +10,7 @@ import {
 	DEFAULT_LEVELS,
 	MAX_BINS,
 	type MainToWorker,
+	type NavDrawnMessage,
 	type ResetReason,
 	type SpectrumFrameMeta,
 	type SpectrumLayout,
@@ -21,6 +22,7 @@ import {
 	type SpectrumSize,
 	type SpectrumSubscription,
 	type SpectrumViewSpan,
+	type TuningTrust,
 	type WorkerToMain,
 } from "./protocol.ts"
 import { DEFAULT_THEME, matchAccentRamp } from "./ramp.ts"
@@ -68,6 +70,25 @@ export interface SpectrumHealth {
 	link: SpectrumLinkState
 	/** The last error the engine reported; null when none. */
 	lastError: string | null
+}
+
+/** A draw as the navigation trace reads it: `atMs` on this page's performance clock (dev and test builds). */
+export interface NavDrawn {
+	seq: number
+	atMs: number
+	startHz: number | null
+	endHz: number | null
+	rowCentreHz: number | null
+	/** The tuning trust of that newest row, as the worker held it (absent from an older worker). */
+	tuningTrust?: TuningTrust | null
+}
+
+/** What the navigation trace asks of an engine (web/src/plot/nav-trace.ts; dev and test builds). */
+export interface NavTraceEngine {
+	/** The sequence of the last view this engine was given. */
+	viewSeq(): number
+	/** Echo every draw to `listener`; null stops. */
+	traceDraws(listener: ((drawn: NavDrawn) => void) | null): void
 }
 
 export type SpectrumEngineStatus =
@@ -162,6 +183,8 @@ export class SpectrumEngine {
 	private probeSeq = 0
 	private readonly probes = new Map<number, (db: number | null) => void>()
 	private readonly webglProbes = new Map<number, (available: boolean) => void>()
+	private seq = 0
+	private drawListener: ((drawn: NavDrawn) => void) | null = null
 
 	constructor(canvas: HTMLCanvasElement, opts: SpectrumEngineOptions = {}) {
 		this.canvas = canvas
@@ -235,6 +258,12 @@ export class SpectrumEngine {
 					if (!this.scene) return
 					this.scene.render()
 					this.draws++
+					if (import.meta.env.DEV && this.drawListener)
+						this.drawListener({
+							seq: this.seq,
+							atMs: performance.now(),
+							...this.scene.drawnSpan(),
+						})
 				},
 				frame.request,
 				frame.cancel,
@@ -262,8 +291,28 @@ export class SpectrumEngine {
 
 	/** Visible span (zoom/pan); null shows the whole capture. */
 	setView(view: SpectrumViewSpan | null): void {
+		// the sequence is the navigation trace's (dev and test builds); a production build posts the view alone
+		if (import.meta.env.DEV) this.seq++
 		if (this.scene) this.scene.setView(view)
-		else this.post({ type: "view", view })
+		else
+			this.post(
+				import.meta.env.DEV
+					? { type: "view", view, seq: this.seq }
+					: { type: "view", view },
+			)
+	}
+
+	/** The sequence of the last view given (the navigation trace reads which one was drawn; 0 in production). */
+	viewSeq(): number {
+		return this.seq
+	}
+
+	/** Dev and test builds: every draw is echoed to `listener` (null stops); a production build does nothing. */
+	traceDraws(listener: ((drawn: NavDrawn) => void) | null): void {
+		if (!import.meta.env.DEV) return
+		this.drawListener = listener
+		if (this.mode === "offscreen")
+			this.post({ type: "navTrace", on: listener !== null })
 	}
 
 	setLevels(levels: SpectrumLevels): void {
@@ -411,6 +460,10 @@ export class SpectrumEngine {
 	}
 
 	private onWorker(msg: WorkerToMain): void {
+		if (import.meta.env.DEV && msg.type === "navDrawn") {
+			this.onDrawn(msg)
+			return
+		}
 		switch (msg.type) {
 			case "meta":
 				this.latestMeta = msg.meta
@@ -459,6 +512,20 @@ export class SpectrumEngine {
 				this.emitStatus(msg)
 				return
 		}
+	}
+
+	/** A worker draw on this page's clock (the worker's epoch time less this page's origin). */
+	private onDrawn(msg: NavDrawnMessage): void {
+		this.drawListener?.({
+			seq: msg.seq,
+			atMs: msg.atEpochMs - performance.timeOrigin,
+			startHz: msg.startHz,
+			endHz: msg.endHz,
+			rowCentreHz: msg.rowCentreHz,
+			...(msg.tuningTrust !== undefined
+				? { tuningTrust: msg.tuningTrust }
+				: {}),
+		})
 	}
 
 	private emitStatus(status: SpectrumEngineStatus): void {

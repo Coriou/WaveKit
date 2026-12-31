@@ -1,4 +1,4 @@
-// What the connection chip says. Pure.
+// What the connection chip and the pairing page say. Pure.
 import type { AccessStoreState, ConnectionState } from "../../data/index.ts"
 
 export interface ConnectionNotice {
@@ -6,10 +6,32 @@ export interface ConnectionNotice {
 	detail: string | null
 	busy: boolean
 	tone: "quiet" | "amber"
-	/** The chip opens the pairing sheet (a protected core that pairs browsers). */
-	pair: boolean
 	/** The chip is a link: the same page on the address the receiver is likely to accept. */
 	href?: string
+}
+
+export interface PairPrompt {
+	title: string
+	/** The core pairs browsers: the page takes a code. */
+	pair: boolean
+}
+
+/** The pairing page's words, for a protected core without a session for this browser. */
+export function pairPrompt(state: AccessStoreState): PairPrompt {
+	return {
+		title:
+			state.sessionExpired === true
+				? "Pair this browser again"
+				: "Pair this browser",
+		pair:
+			state.access?.mode === "protected" &&
+			state.access.bootstrap.access.pairingAvailable,
+	}
+}
+
+/** The code as typed or pasted: the spaces and line ends a copy picks up are dropped. */
+export function pastedCode(text: string): string {
+	return text.replace(/\s/g, "").slice(0, 11)
 }
 
 /** The names a browser uses for this machine; a core that accepts one refuses the others. */
@@ -53,7 +75,8 @@ function cameFrom(other: string, referrer: string | undefined): boolean {
 }
 
 /**
- * Null while everything is fine (open socket, legacy core or a protected core with a session).
+ * Null while everything is fine (open socket). A core that has no session for this browser is not a
+ * connection fault: the pairing page stands in for the whole app then (PairPage.tsx).
  * `pageHref` is the address bar: with it, a refused loopback address links to the other name,
  * unless the page was just sent here from that name (`referrer`): the core accepts neither, and
  * the chip names its access settings instead of sending the reader back and forth.
@@ -61,26 +84,9 @@ function cameFrom(other: string, referrer: string | undefined): boolean {
 export function connectionNotice(
 	connection: ConnectionState,
 	access: AccessStoreState,
-	readOnly: boolean,
 	pageHref?: string,
 	referrer?: string,
 ): ConnectionNotice | null {
-	if (readOnly) {
-		const pair =
-			access.access?.mode === "protected" &&
-			access.access.bootstrap.access.pairingAvailable
-		return {
-			title: access.sessionExpired
-				? "Session expired, pair again"
-				: "Pair this browser",
-			detail: pair
-				? "Read-only until paired · Enter a code"
-				: "Read-only · This receiver is not pairing browsers",
-			busy: false,
-			tone: "amber",
-			pair,
-		}
-	}
 	if (
 		access.access === null &&
 		isAddressRefusal(access.code) &&
@@ -98,7 +104,6 @@ export function connectionNotice(
 					: `Open ${new URL(other).host} instead`,
 			busy: false,
 			tone: "amber",
-			pair: false,
 			...(other === null ? {} : { href: other }),
 		}
 	}
@@ -108,7 +113,6 @@ export function connectionNotice(
 			detail: "Retrying…",
 			busy: true,
 			tone: "amber",
-			pair: false,
 		}
 	if (connection === "connecting")
 		return {
@@ -116,7 +120,6 @@ export function connectionNotice(
 			detail: null,
 			busy: true,
 			tone: "quiet",
-			pair: false,
 		}
 	if (connection === "closed")
 		return {
@@ -124,18 +127,17 @@ export function connectionNotice(
 			detail: "Live updates paused",
 			busy: true,
 			tone: "quiet",
-			pair: false,
 		}
 	return null
 }
 
-/** What the pairing sheet says when POST /api/access/pair fails (`code` from the core, null otherwise). */
+/** What the pairing page says when POST /api/access/pair fails (`code` from the core, null otherwise). */
 export function pairError(code: string | null, answered: boolean): string {
 	switch (code) {
 		case "PAIRING_INVALID":
-			return "That code is not valid. It may be used or older than 10 minutes; ask for a new one."
+		// a letter no code holds (I, L, O, U): a wrong code too
 		case "MALFORMED_REQUEST":
-			return "Check the code (ten letters or digits) and the name."
+			return "That code is wrong, used or expired. Get a new one."
 		case "PAIRING_RATE_LIMITED":
 			return "Too many tries. Wait a minute, then try again."
 		case "SESSION_CAPACITY":

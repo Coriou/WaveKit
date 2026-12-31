@@ -162,14 +162,13 @@ export function pwa(): Plugin {
 					this.error(
 						"wavekit-pwa: sw.js imports another chunk; it must stay a standalone classic script",
 					)
-				// The manifest and icons emitted above are in the bundle already; a Set keeps addAll free of duplicates.
-				const files = [
-					...new Set([
-						...Object.keys(bundle).filter(isPrecached),
-						"index.html",
-					]),
-				].sort()
-				const hash = createHash("sha256")
+				// Pin the HTML to this worker. The server may publish another
+				// index between fetching sw.js and starting the install.
+				const index = bundle["index.html"]
+				if (index?.type !== "asset" || typeof index.source !== "string")
+					this.error("wavekit-pwa: the built index.html is missing")
+				const files = Object.keys(bundle).filter(isPrecached).sort()
+				const hash = createHash("sha256").update(sw.code)
 				for (const name of files) {
 					hash.update(name)
 					const out = bundle[name]
@@ -177,12 +176,15 @@ export function pwa(): Plugin {
 				}
 				const version = hash.digest("hex").slice(0, 12)
 				const list = JSON.stringify(JSON.stringify(files))
+				const html = JSON.stringify(index.source)
 				sw.code = sw.code
 					.replace(/(["'])__WK_PRECACHE__\1/, list)
 					.replace(/(["'])__WK_VERSION__\1/, JSON.stringify(version))
+					.replace(/(["'])__WK_HTML__\1/, () => html)
 				if (
 					sw.code.includes("__WK_PRECACHE__") ||
-					sw.code.includes("__WK_VERSION__")
+					sw.code.includes("__WK_VERSION__") ||
+					sw.code.includes("__WK_HTML__")
 				)
 					this.error("wavekit-pwa: could not bake the file list into sw.js")
 			},

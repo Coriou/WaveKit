@@ -116,6 +116,36 @@ function inventory(root: string) {
 }
 
 describe("the recorder's verdict on a catalogue item", () => {
+	it("lists only linked measurements and announces a late link without reindexing", async () => {
+		const root = await storage()
+		const key = await put(root, A.id, 1)
+		const signal = { startedAt: "2026-10-12T00:00:05.000Z", durationMs: 80 }
+		let linked = false
+		const inv = createRecordingInventory({
+			dsdFmeDirs: () => [],
+			scannerRecordingsDir: () => join(root, "recordings"),
+			activityEventId: id => (linked && id === key ? "evt" : null),
+			recordingMeasurements: id =>
+				linked && id === key ? { content: "data-burst", signal } : undefined,
+			logger,
+		})
+		closers.push(() => inv.close?.())
+		const before = await inv.list({})
+		expect(before.items[0]).not.toHaveProperty("signal")
+		expect(before.items[0]).not.toHaveProperty("content")
+		linked = true
+		inv.linksChanged?.([key])
+		const after = await inv.list({})
+		expect(after.revision).toBeGreaterThan(before.revision!)
+		expect(after.items[0]).toMatchObject({
+			key,
+			activityEventId: "evt",
+			content: "data-burst",
+			signal,
+			durationMs: 100,
+		})
+	})
+
 	it("lists keptBy, speech, startedAt and the observation from the receipt; unknown when absent or malformed", async () => {
 		const root = await storage()
 		const heard = await put(

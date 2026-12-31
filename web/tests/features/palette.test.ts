@@ -877,7 +877,14 @@ describe("palette: scan control", () => {
 
 	it("offers no Resume for the waits with no button in the scan row", () => {
 		expect(resumeRow({ reason: "source-down" })).toHaveLength(0)
-		expect(resumeRow({ reason: "preempted-job" })).toHaveLength(0)
+		expect(
+			resumeRow({
+				reason: "preempted-job",
+				preemptedBy: { jobId: "j2", name: null },
+			}),
+		).toHaveLength(0)
+		// the other scan is gone: nothing else brings this one back
+		expect(resumeRow({ reason: "preempted-job" })).toHaveLength(1)
 		expect(resumeRow({ reason: "resume-blocked" })).toHaveLength(1)
 	})
 })

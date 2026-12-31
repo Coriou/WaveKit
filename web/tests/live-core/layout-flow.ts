@@ -491,7 +491,7 @@ async function sample(
 						r: el.getBoundingClientRect(),
 					}))
 					.filter(b => b.r.width > 0 && b.r.height > 0)
-				const parts = new Set(["drawer", "pane", "grip"])
+				const parts = new Set(["drawer", "pane"])
 				for (let i = 0; i < boxes.length; i++)
 					for (let j = i + 1; j < boxes.length; j++) {
 						const a = boxes[i]

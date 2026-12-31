@@ -1,4 +1,5 @@
 import { stringify } from "yaml"
+import { parseBeastMessage } from "../../../src/decoders/builtin/readsb.js"
 import type { Fixture } from "./manifest.js"
 
 export type FixturePath = "raw" | "channelizer"
@@ -97,14 +98,15 @@ export function fixturePaths(f: Fixture, paths: FixturePath[]): FixturePath[] {
 export interface FixtureSelection {
 	paths: FixturePath[]
 	fixtures: Fixture[]
-	/** Private fixtures absent here (no private access); listed, never silently dropped. */
+	/** Optional files absent here, listed separately. */
+	skippedLarge: string[]
 	skippedPrivate: string[]
 }
 
 /**
  * The gate's selection (final review infra I1): a run that would compare nothing throws instead of passing.
  * WAVEKIT_FIXTURE_PATHS must be distinct entries of raw/channelizer; every WAVEKIT_FIXTURE_IDS entry must name a cu8
- * fixture that is present and that a selected path runs; without ids an absent public or generated fixture (a
+ * fixture that is present and that a selected path runs; without ids an absent required public or generated fixture (a
  * failed download or sha mismatch) throws, and an empty selection throws.
  */
 export function selectFixtures(input: {
@@ -112,6 +114,8 @@ export function selectFixtures(input: {
 	pathsEnv: string | undefined
 	idsEnv: string | undefined
 	exists: (file: string) => boolean
+	/** The suite can defer required-file errors to its final completeness check. */
+	onMissing?: (reason: string) => void
 }): FixtureSelection {
 	const rawPaths = (input.pathsEnv ?? "raw").split(",").map(p => p.trim())
 	if (
@@ -127,7 +131,7 @@ export function selectFixtures(input: {
 		f.format === "cu8" && fixturePaths(f, paths).length > 0
 	const absent = (f: Fixture) =>
 		new Error(
-			`fixture ${f.id}: ${f.file} absent; run fixtures/download.sh (a sha mismatch deletes the output)`,
+			`not run: fixture ${f.id}: ${f.file} absent${f.large ? " (count unknown)" : ""}; run fixtures/download.sh (a sha mismatch deletes the output)`,
 		)
 	if (input.idsEnv !== undefined) {
 		const ids = input.idsEnv.split(",").map(id => id.trim())
@@ -144,24 +148,36 @@ export function selectFixtures(input: {
 				throw new Error(
 					`fixture ${id} (${f.role}) runs on no selected path (${paths.join(",")})`,
 				)
-			if (!input.exists(f.file)) throw absent(f)
+			if (!input.exists(f.file)) {
+				if (!input.onMissing) throw absent(f)
+				input.onMissing(absent(f).message)
+				return undefined
+			}
 			return f
 		})
-		return { paths, fixtures, skippedPrivate: [] }
+		return {
+			paths,
+			fixtures: fixtures.filter(f => f !== undefined),
+			skippedPrivate: [],
+			skippedLarge: [],
+		}
 	}
 	const fixtures: Fixture[] = []
 	const skippedPrivate: string[] = []
+	const skippedLarge: string[] = []
 	for (const f of input.fixtures) {
 		if (!runnable(f)) continue
 		if (input.exists(f.file)) fixtures.push(f)
 		else if (f.fetch.kind === "private") skippedPrivate.push(f.id)
+		else if (f.large) skippedLarge.push(f.id)
+		else if (input.onMissing) input.onMissing(absent(f).message)
 		else throw absent(f)
 	}
-	if (fixtures.length === 0)
+	if (fixtures.length === 0 && !input.onMissing)
 		throw new Error(
-			`no fixture to replay on ${paths.join(",")} (private fixtures absent: ${skippedPrivate.join(", ") || "none"})`,
+			`not run: no fixture to replay on ${paths.join(",")} (private fixtures absent: ${skippedPrivate.join(", ") || "none"}, large absent, count unknown: ${skippedLarge.join(", ") || "none"})`,
 		)
-	return { paths, fixtures, skippedPrivate }
+	return { paths, fixtures, skippedPrivate, skippedLarge }
 }
 
 export function padCommand(
@@ -219,18 +235,70 @@ export function isSubset(expected: unknown, actual: unknown): boolean {
 	return Object.is(expected, actual)
 }
 
+function validAdsb({ icao, modeS }: Record<string, unknown>): boolean {
+	if (typeof icao !== "string" || !/^[0-9a-f]{6}$/i.test(icao)) return false
+	if (/^(000000|ffffff)$/i.test(icao)) return false
+	if (!modeS || typeof modeS !== "object") return false
+	const { df, crcOk, frame } = modeS as Record<string, unknown>
+	if ((df !== 17 && df !== 18) || crcOk !== true) return false
+	if (typeof frame !== "string" || !/^[0-9a-f]{28}$/i.test(frame)) return false
+	const parsed = parseBeastMessage(
+		0x33,
+		Buffer.alloc(0),
+		0,
+		Buffer.from(frame, "hex"),
+	)
+	return (
+		parsed?.modeS?.crcOk === true &&
+		parsed.modeS.df === df &&
+		parsed.icao === icao.toUpperCase()
+	)
+}
+
 function counted(f: Fixture, observed: ObservedOutput[]): ObservedOutput[] {
 	const types = f.expected.output_types
-	return observed.filter(o =>
-		types ? types.includes(o.type) : !UNCOUNTED_TYPES.has(o.type),
-	)
+	return observed.filter(o => {
+		if (types ? !types.includes(o.type) : UNCOUNTED_TYPES.has(o.type))
+			return false
+		return f.id !== "sdrangel_adsb" || validAdsb(o.data)
+	})
 }
 
 export function matchExpected(
 	f: Fixture,
 	observed: ObservedOutput[],
 ): { ok: boolean; count: number; missing: Record<string, unknown>[] } {
-	const outputs = counted(f, observed)
+	let outputs = counted(f, observed)
+	if (f.id === "composed_ism_433920k_2048k") {
+		// rtl_433 can group several rows into one JSON event. A duplicate
+		// row in a burst cannot replace a missing repetition of that code.
+		const [sensor, ...codes] = f.expected.payloads
+		const count = outputs.filter(o => isSubset(sensor, o.data)).length
+		const missing = codes.filter(
+			({ model, code }) =>
+				outputs.filter(
+					({ data }) =>
+						data["model"] === model &&
+						Array.isArray(data["codes"]) &&
+						data["codes"].includes(code),
+				).length < 3,
+		)
+		if (count < f.expected.min_count) missing.push(sensor!)
+		return { ok: !missing.length, count, missing }
+	}
+	if (f.id === "composed_pocsag_466075k_2048k" || f.id === "sigid_pocsag") {
+		// Keep bare addresses in the path diff, never in the page total.
+		outputs = outputs.flatMap(({ type, data }) => {
+			const mode = data["messageType"]
+			const text = data["message"]
+			if (type !== "message" || typeof text !== "string") return []
+			if (mode !== "alpha" && mode !== "numeric") return []
+			// The generator appends EOT and zero padding to alpha codewords.
+			const message =
+				mode === "alpha" ? text.replace(/<EOT>(?:<NUL>)*$/, "") : text
+			return message.trim() ? [{ type, data: { ...data, message } }] : []
+		})
+	}
 	const missing = f.expected.payloads.filter(
 		p => !outputs.some(o => isSubset(p, o.data)),
 	)
@@ -244,9 +312,17 @@ export function matchExpected(
 export function keySet(f: Fixture, observed: ObservedOutput[]): string[] {
 	const fields = f.expected.key_fields ?? []
 	const keys = new Set(
-		counted(f, observed).map(o =>
-			JSON.stringify(fields.map(k => o.data[k] ?? null)),
-		),
+		counted(f, observed).flatMap(({ data }) => {
+			const key = (row: Record<string, unknown>) =>
+				JSON.stringify(fields.map(k => row[k] ?? null))
+			if (
+				f.id === "composed_ism_433920k_2048k" &&
+				Array.isArray(data["codes"]) &&
+				data["codes"].length
+			)
+				return data["codes"].map((code: unknown) => key({ ...data, code }))
+			return [key(data)]
+		}),
 	)
 	return [...keys].sort()
 }

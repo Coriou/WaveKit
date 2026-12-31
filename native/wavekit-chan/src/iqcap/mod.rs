@@ -344,8 +344,11 @@ pub fn replay(r: &ReplayArgs) -> i32 {
     }
 }
 
+const QUEUE_DEPTH: usize = 32;
+const INPUT_BYTES: usize = 64 * 1024;
+
 enum Msg {
-    Input(Vec<u8>),
+    Input(Vec<u8>, usize),
     InputEof,
     Line(RawLine),
     ControlEof,
@@ -404,18 +407,20 @@ pub fn run(cfg: Config) -> i32 {
         }
     };
     // Bounded: at most 32 × 64 KiB of stdin queued; control lines share the queue, in order.
-    let (tx, rx) = mpsc::sync_channel::<Msg>(32);
+    let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_DEPTH);
+    // Reuse full-size buffers without waiting for one. At most one buffer per queue
+    // slot plus one at the reader and one at the engine. Only the read prefix is IQ.
+    let (recycle, spare) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH + 2);
     {
         let tx = tx.clone();
         thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             loop {
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = spare.try_recv().unwrap_or_else(|_| vec![0; INPUT_BYTES]);
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        buf.truncate(n);
-                        if tx.send(Msg::Input(buf)).is_err() {
+                        if tx.send(Msg::Input(buf, n)).is_err() {
                             return;
                         }
                     }
@@ -441,7 +446,10 @@ pub fn run(cfg: Config) -> i32 {
     emit(&mut events);
     for msg in rx {
         match msg {
-            Msg::Input(b) => engine.input(&b, &mut events),
+            Msg::Input(b, n) => {
+                engine.input(&b[..n], &mut events);
+                let _ = recycle.try_send(b);
+            }
             Msg::Line(l) => {
                 if engine.line(l, &mut events) == Flow::Exit {
                     emit(&mut events);

@@ -94,6 +94,58 @@ describe("DiscoveryStore.voicePrior", () => {
 		expect(prior?.knownObservation?.("a1")).toBe(true)
 		expect(prior?.knownObservation?.("b1")).toBe(true)
 		expect(prior?.knownObservation?.("nope")).toBe(false)
+		// Indexed analog-fm snapshots are not proofs. Lookup is per
+		// observation and sees evidence that arrives during the hold.
+		expect(prior?.observationProof?.("b1")).toBe(false)
+		expect(prior?.observationProof?.("nope")).toBeNull()
+		expect(store.recordAnalog("b1", tone(T0 + 6500))).toBe(true)
+		expect(prior?.observationProof?.("b1")).toBe(true)
+		expect(
+			store.recordAnalog("a2", {
+				...tone(T0 + 5500),
+				outcome: "heard",
+				voice: true,
+				tone: { ctcssHz: null, dcs: null },
+			}),
+		).toBe(true)
+		expect(prior?.observationProof?.("a2")).toBe(true)
+		expect(prior?.observationProof?.("a1")).toBe(false)
+	})
+
+	it("reports no proof only once a closed observation has no work outstanding", () => {
+		const store = newStore()
+		const id = store.ingest(obs("o", T0)).discoveryId!
+		store.ingest(
+			makeObs({
+				id: "live",
+				centreHz: CH,
+				startedAt: T0 + 5000,
+				cls: "analog-fm",
+				open: true,
+				gate: "passed",
+			}),
+		)
+		let pending = true
+		const prior = store.voicePrior(id, subject => subject === "o" && pending)!
+		expect(prior.knownObservation?.("live")).toBe(true)
+		expect(prior.observationProof?.("live")).toBeNull()
+		expect(prior.observationProof?.("o")).toBeNull()
+		pending = false
+		expect(prior.observationProof?.("o")).toBe(false)
+		for (const outcome of ["pending", "running", "carrier-only"] as const) {
+			expect(
+				store.recordTrial("o", {
+					protocol: "analog-fm",
+					decoder: "analog-demod",
+					at: T0 + 500,
+					order: 1,
+					outcome,
+				}),
+			).toBe(true)
+			expect(prior.observationProof?.("o")).toBe(
+				outcome === "carrier-only" ? false : null,
+			)
+		}
 	})
 
 	it("a discovery decoded DMR at any earlier time is a suspect prior (held, never refused), labelled as the owner's", () => {
@@ -102,6 +154,7 @@ describe("DiscoveryStore.voicePrior", () => {
 		const prior = store.voicePrior(id) ?? null
 		// The owner's own label, marked as the owner's, with the live owner's id.
 		expect(prior?.id).toBe(id)
+		expect(prior?.observationProof?.("dig")).toBe(true)
 		expect(prior?.labels).toContainEqual(
 			expect.objectContaining({
 				protocol: "dmr",
@@ -198,7 +251,7 @@ describe("DiscoveryStore.voicePrior", () => {
 	})
 
 	describe("the pager prior is per channel: three capcode twins on one channel", () => {
-		// Feature: recording-verdict, the per-channel pager prior (docs/SCANNER.md, "Known digital or paging channels").
+		// Feature: recording-verdict, the per-channel pager prior (docs/engineering/scanner-rules.md#known-digital-or-paging-channels).
 		const H = 3_600_000
 		/** Twins d1, d2, d3 (capcodes 1, 2, 3 paged at T0), then pages of capcode 1 only. */
 		function twins(pageAt: readonly number[], cls: "fsk2-wide" = "fsk2-wide") {
@@ -946,7 +999,7 @@ describe("DiscoveryStore.voicePrior", () => {
 })
 
 describe("a lone sync-only DMR row is evidence, never the published label", () => {
-	// Feature: discovery-store, sync-only dsd-fme rows (docs/SCANNER.md, "Identification from running decoders").
+	// Feature: discovery-store, sync-only dsd-fme rows (docs/engineering/scanner-rules.md#identification-from-running-decoders).
 	const MIN = 60_000
 	const syncRow = (
 		store: DiscoveryStore,

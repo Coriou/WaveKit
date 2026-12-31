@@ -2,8 +2,7 @@
 
 Status: implemented (lanes merged, Main wiring done); E2 decided 2026-10-16: keep as
 shipped. Requirements in [requirements](requirements.md),
-tasks in [tasks](tasks.md). Background: the scanner ([SCANNER.md](../../SCANNER.md) plan
-preview, WG2 [lockouts](../web-gaps-2/design.md)), WG2 CTCSS/DTMF (the tone path), band
+tasks in [tasks](tasks.md). Background: the scanner ([plan preview](../../engineering/scanner-rules.md#preview-period-and-probability-of-intercept), WG2 [lockouts](../web-gaps-2/design.md)), WG2 CTCSS/DTMF (the tone path), band
 plans ([band-plans](../band-plans/requirements.md), WG5 [import formats](../web-gaps-5/design.md)),
 [receiver capabilities](../receiver-capabilities/requirements.md), the access spec (protected
 mode).

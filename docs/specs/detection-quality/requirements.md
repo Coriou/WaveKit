@@ -277,6 +277,16 @@ its median reaches 15 dB).
   one-channel rule. Two equal airband peaks 8 kHz apart with a 14 dB valley therefore stay two
   pieces (a window-wide coarsest-raster limit, 20 kHz, joined them).
 
+  Exception to the last two merges for a weaker station beside a narrow line. For peaks
+  within sideband reach from equal level to 30 dB apart, keep them separate
+  if they straddle a coarse channel edge and both have a grid. Require at least 6 bins and
+  0.75 of the smaller one-channel limit between peaks, and a valley at least 12 dB below
+  the weaker peak. Three bins either side of the stronger peak must read at least 12 dB
+  below it. The weaker peak's reflection about the stronger (plus or minus one bin) must
+  be in the FFT and at least 12 dB below the weaker peak, preserving paired AM sidebands.
+  The tracker applies this same exception before joining pieces across a masked spur.
+  It uses the measured power in the gap and the same channel edges and limits as the segmenter.
+
   Without a raster in the window only the dip rule applies, so FM broadcast (no band plan)
   stays one segment. A track's reported OBW never exceeds its widest single-block segment
   (a weak track's -20 dB width otherwise reaches the floor and becomes the union of every

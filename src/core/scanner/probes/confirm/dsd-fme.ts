@@ -91,7 +91,7 @@ export function toDsdFmeScannerEvent(
 ): DsdFmeScannerEvent | null {
 	if (out.type !== "call_start" && out.type !== "call_end") return null
 	const parsed = CallDataSchema.safeParse(out.data)
-	if (!parsed.success) return null
+	if (!parsed.success || parsed.data.flags?.["retuned"] === true) return null
 	return { kind: out.type, at: out.timestamp.getTime(), call: parsed.data }
 }
 

@@ -230,6 +230,9 @@ interface Seen {
 
 /** The adapter method that called `callee` (the frame below it in the stack). */
 function emitter(stack: string): string {
+	// A held end publishes after emitOutput returned. Its synchronous
+	// voice state still identifies the original emission site.
+	if (stack.includes("DsdFmeDecoder.drainOutbox (")) return "drainOutbox"
 	const frames = stack.split("\n").slice(1)
 	for (let i = frames.length - 2; i >= 0; i--) {
 		const f = frames[i]!
@@ -389,9 +392,10 @@ describe("dsd-fme DMR publication sites (behavioural)", () => {
 		h.at(1, LC())
 		h.at(60, M("VC*"))
 		h.at(420, M("TLC"))
+		expectGated(h.seen.slice(-1), "base:handleOutputLine", "voice-call")
 		h.at(421, LC())
 		h.at(480, M("IDLE"))
-		expectGated(h.seen, "base:handleOutputLine", "call_end")
+		expectGated(h.seen, "drainOutbox", "call_end")
 	})
 
 	it("an unnamed call's held end, closed by the next sync without its trailer (resolveHeldEnd)", () => {

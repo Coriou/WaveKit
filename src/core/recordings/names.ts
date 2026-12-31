@@ -52,14 +52,7 @@ const DV_CALL_HASH_SPACE = 36n ** 8n
 const DV_CALL_HASH_MEMO_MAX = 256
 const hashedFields = new Map<string, string>()
 
-/**
- * Whether the catalogue lists, serves or presents a link to the dv call recorder's files (kind
- * `dv-call`). Off: no decoder yet feeds the recorder a call tap (addCallTap), so no per-call
- * trust check stands behind such a file, and a file in that directory is refused by name (fail
- * closed; it stays on disk under the usual retention). Re-enable in this one line once a tap
- * writes only calls whose Activity row passes callTrustAdmits. Links the sweep removed while
- * this was off do not come back.
- */
+/** Legacy unbound names only. New V. and C. files require a verified binding. */
 export const DV_CALL_RECORDINGS_SERVED: boolean = false
 
 /**

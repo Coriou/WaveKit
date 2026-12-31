@@ -1,4 +1,8 @@
 /** Scanner-owned prepared-link media lifecycle. No native/channel consumer is adopted here. */
+import {
+	ANALOG_RECEIPT_VERSION,
+	RECORDING_OPERATION_VERSION,
+} from "../../state-versions.js"
 import { SCANNER_RECORDER_ERRORS } from "@wavekit/api-types"
 import type { RecordingTone } from "@wavekit/api-types"
 import { randomUUID } from "node:crypto"
@@ -19,7 +23,10 @@ import { dirname, join, resolve, sep } from "node:path"
 import { z } from "zod"
 import { WaveKitError } from "../../../utils/errors.js"
 import { isTxId } from "../../transmissions/types.js"
-import { ADMISSION_MIN_FRAMES } from "../channel/speech-content.js"
+import {
+	ADMISSION_MIN_FRAMES,
+	type RecordingAudioContent,
+} from "../channel/speech-content.js"
 import {
 	WavFileWriter,
 	wavHeader,
@@ -32,6 +39,7 @@ import type { RecordingProtection } from "../../recordings/contract.js"
 import type {
 	NoiseQuarantineFacts,
 	NoiseQuarantineIds,
+	NoiseQuarantineRecall,
 } from "./noise-quarantine.js"
 import { ScannerApiError } from "../errors.js"
 import type {
@@ -442,7 +450,7 @@ const OutputSchema = z
 	.strict()
 export const AnalogReceiptSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(ANALOG_RECEIPT_VERSION),
 		operationId: UUIDSchema,
 		producerRecordingId: UUIDSchema,
 		producerId: z.literal("scanner-analog"),
@@ -532,9 +540,10 @@ export type AnalogReceipt = Readonly<
 		durability: Readonly<z.infer<typeof AnalogReceiptSchema>["durability"]>
 	}
 >
+const ANALOG_INTENT_VERSION = 1
 const IntentSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(ANALOG_INTENT_VERSION),
 		operationId: UUIDSchema,
 		producerRecordingId: UUIDSchema,
 		producerRunId: UUIDSchema,
@@ -634,16 +643,33 @@ export interface AnalogMetadataAdapter {
 	commitPlanCurrent(plan: RecordingCommitPlan): boolean
 	/**
 	 * `extra`: what the commit's listeners need beside the plan, never persisted with it: the
-	 * file's transmissions (start id first) and its first-sample wall time (the receipt's).
+	 * file's transmissions (start id first), first-sample wall time and detected span.
 	 */
 	publishCommit(plan: RecordingCommitPlan, extra: AnalogCommitExtra): void
 }
 export interface AnalogCommitExtra {
+	readonly signalSamples?: { start: number; end: number }
 	readonly txIds: readonly string[]
 	readonly startedAt: string | null
+	readonly signal?: AnalogSignalSpan
+	readonly content?: RecordingAudioContent
+	readonly possibleSpeech?: boolean
+}
+/** First to last accepted detection in the available input of this segment. */
+export interface AnalogSignalSpan {
+	readonly startedAt: string
+	readonly durationMs: number
 }
 /** What the producer knows of a file's end, besides its cut (AnalogHandle.finish). */
 export interface AnalogFinishFacts {
+	/** Source sample bounds for replay attribution only. Never published or persisted. */
+	readonly signalSamples?: AnalogCommitExtra["signalSamples"]
+	/** Audio evidence for the Activity title, independent of the admission verdict. */
+	readonly content?: RecordingAudioContent
+	/** Even weak or joined speech vetoes a data title at commit. */
+	readonly possibleSpeech?: boolean
+	/** For Activity only. Neither receipt nor recording retention depends on it. */
+	readonly signal?: AnalogSignalSpan
 	/**
 	 * Whether a joined track was still on the air at the cut: false when only the file's silent
 	 * hang after the transmission's end was cut off. Written to the receipt as `cutActive`.
@@ -720,9 +746,10 @@ export interface AnalogHandle {
 	 * Ends the operation unfinalized (receipt `aborted`, like every cancel). `noise`: the file was
 	 * measured as noise (`discarded:noise`): its written audio is moved to the noise quarantine
 	 * (noise-quarantine.ts, Context.noiseQuarantine) instead of deleted; a failed move, or no
-	 * quarantine configured, deletes it as any other cancel does.
+	 * quarantine configured, deletes it as any other cancel does. A privacy veto can still
+	 * withdraw the noise file until the operation settles.
 	 */
-	cancel(cut?: AnalogCut, noise?: NoiseQuarantineFacts): void
+	cancel(cut?: AnalogCut, noise?: NoiseQuarantineFacts, veto?: AbortSignal): void
 	/**
 	 * Set once `ready` resolved: what the admission left short (AnalogRoomShort), null when it
 	 * left room for the next recording (or was refused). Absent on handles that never admit.
@@ -833,6 +860,7 @@ interface Context {
 		source: string,
 		ids: NoiseQuarantineIds,
 		facts: NoiseQuarantineFacts,
+		recall?: NoiseQuarantineRecall,
 	) => Promise<boolean>
 }
 interface Inventory {
@@ -1007,10 +1035,15 @@ interface Operation {
 	cancelled: AnalogCut | null
 	/** A noise cancel's measured facts: the writer's part unlink quarantines instead (once). */
 	noise: NoiseQuarantineFacts | null
+	noiseRecall?: NoiseQuarantineRecall
 	/** The first finish's AnalogFinishFacts.cutActive; null: none given. */
 	cutActive: boolean | null
 	/** The first finish's verdict facts (keptBy, speechHeard, startedAt) as given and valid. */
 	verdict: AnalogVerdict
+	signal?: AnalogSignalSpan
+	signalSamples?: AnalogCommitExtra["signalSamples"]
+	content?: RecordingAudioContent
+	possibleSpeech?: boolean
 	/** The first finish's AnalogFinishFacts.admission as given (validated when the sidecar is written). */
 	admission: unknown
 	/** The first finish's AnalogFinishFacts.tone as given; undefined: none (validated on write). */
@@ -1217,6 +1250,16 @@ export class AnalogOperations {
 		return n
 	}
 
+	/**
+	 * The discovery ids of the operations active now (folder ids as admitted: a merged-away id
+	 * stays its own): at most MAX_ACTIVE_ANALOG_OPERATIONS.
+	 */
+	activeDiscoveryIds(): Set<string> {
+		const ids = new Set<string>()
+		for (const op of this.active.values()) ids.add(op.intent.discoveryId)
+		return ids
+	}
+
 	get ready(): boolean {
 		return (
 			!this.stopped &&
@@ -1313,7 +1356,7 @@ export class AnalogOperations {
 	begin(input: AnalogInput): AnalogHandle {
 		const id = randomUUID()
 		const intent = IntentSchema.parse({
-			version: 1,
+			version: ANALOG_INTENT_VERSION,
 			operationId: id,
 			producerRecordingId: id,
 			producerRunId: this.runId,
@@ -1405,15 +1448,22 @@ export class AnalogOperations {
 					op.cutActive = facts.cutActive
 				if (!op.finish && facts !== undefined) {
 					op.verdict = verdictOf(facts)
+					if (facts.signal) op.signal = { ...facts.signal }
+					if (facts.signalSamples) op.signalSamples = { ...facts.signalSamples }
+					if (facts.content) op.content = facts.content
+					if (facts.possibleSpeech) op.possibleSpeech = true
 					op.admission = facts.admission ?? null
 					op.tone = facts.tone
 					op.txIds = analogTxIdsOf(op.txIds[0], facts.txIds)
 				}
 				return this.finishOperation(op, AnalogCutSchema.parse(cut))
 			},
-			cancel: (cut = "cancelled", noise) => {
+			cancel: (cut = "cancelled", noise, veto) => {
 				if (op.decision) return
-				if (noise !== undefined && !op.cancelled) op.noise = noise
+				if (noise !== undefined && !op.cancelled) {
+					op.noise = noise
+					if (veto) op.noiseRecall = { veto }
+				}
 				op.cancelled ??= AnalogCutSchema.parse(cut)
 				op.accepting = false
 				op.writer?.cancel()
@@ -1867,7 +1917,11 @@ export class AnalogOperations {
 						observationId: op.intent.observationId,
 					}
 					// Moved: the part is gone, as an unlink leaves it. Not moved: deleted below.
-					if (await quarantine(path, ids, noise).catch(() => false)) return
+					if (
+						!op.noiseRecall?.veto.aborted &&
+						(await quarantine(path, ids, noise, op.noiseRecall).catch(() => false))
+					)
+						return
 				}
 				await (injected?.unlink(path) ?? this.io.unlink(path))
 			},
@@ -2033,7 +2087,7 @@ export class AnalogOperations {
 				await this.io.unlink(this.stagePath(op.intent))
 				this.valid(op)
 				const metadata = PreparedRecordingMetadataSchema.parse({
-					version: 1,
+					version: RECORDING_OPERATION_VERSION,
 					operationId: op.intent.operationId,
 					producerRecordingId: op.intent.operationId,
 					discoveryId: op.intent.discoveryId,
@@ -2134,6 +2188,10 @@ export class AnalogOperations {
 					this.context.adapter.publishCommit(plan, {
 						txIds: [...op.txIds],
 						startedAt: receipt.startedAt ?? null,
+						...(op.signal ? { signal: op.signal } : {}),
+						...(op.signalSamples ? { signalSamples: op.signalSamples } : {}),
+						...(op.content ? { content: op.content } : {}),
+						...(op.possibleSpeech ? { possibleSpeech: true } : {}),
 					})
 				} catch {
 					/* immutable commit survives listeners */
@@ -2220,6 +2278,12 @@ export class AnalogOperations {
 				}
 				// Not finalized: nothing became removable, so the settle does not count (B2).
 				await this.settleInventory(op, false)
+				// A veto can arrive during the move, sidecar write or staging cleanup.
+				const recall = op.noiseRecall
+				if (recall?.veto.aborted && recall.remove && !(await recall.remove())) {
+					cleanup = "pending"
+					error = "cleanup-failed"
+				}
 				const slot = this.available.get(op.intent.alias)
 				if (slot && !slot.available) this.available.delete(op.intent.alias)
 				op.decision = this.makeReceipt(
@@ -2339,7 +2403,7 @@ export class AnalogOperations {
 	): AnalogReceipt {
 		return freeze(
 			AnalogReceiptSchema.parse({
-				version: 1,
+				version: ANALOG_RECEIPT_VERSION,
 				operationId: op.intent.operationId,
 				producerRecordingId: op.intent.operationId,
 				producerId: "scanner-analog",
@@ -3797,6 +3861,7 @@ export class AnalogOperations {
 		ownedMedia: boolean,
 		stillOwned: () => boolean = () =>
 			this.heldElsewhere(intent, [intent.discoveryId]) === undefined,
+		mediaRemoved?: () => void,
 	): Promise<void> {
 		// Fail closed: a throwing ownership answer keeps the media.
 		const ownedNow = (): boolean => {
@@ -3816,7 +3881,13 @@ export class AnalogOperations {
 			if (oldest.done !== true) this.retiring.delete(oldest.value)
 		}
 		try {
-			await this.removeOwnedFiles(intent, ownedIntent, ownedMedia, ownedNow)
+			await this.removeOwnedFiles(
+				intent,
+				ownedIntent,
+				ownedMedia,
+				ownedNow,
+				mediaRemoved,
+			)
 		} catch (cause) {
 			// The cleanup gave up (a refusal, an owner that moved, an I/O failure): the operation
 			// stays inventoried, so a later writeCopy may write again (a retried cleanup removes
@@ -3834,6 +3905,7 @@ export class AnalogOperations {
 		ownedIntent: boolean,
 		ownedMedia: boolean,
 		ownedNow: () => boolean,
+		mediaRemoved?: () => void,
 	): Promise<void> {
 		if (ownedIntent) await this.validateCleanupMarker(intent)
 		const remove = async (path: string): Promise<void> => {
@@ -3857,6 +3929,8 @@ export class AnalogOperations {
 			} catch (cause) {
 				if (nativeCode(cause) !== "ENOENT") throw cause
 			}
+			// The WAV is gone even if a later cleanup step fails.
+			if (path === final) mediaRemoved?.()
 			await this.checkpoint("cleanup-removed", intent.operationId)
 		}
 		const final = this.finalPath(intent)
@@ -3929,6 +4003,7 @@ export class AnalogOperations {
 	 * loads nothing and removes nothing (every file shown as no copy until the next recovery).
 	 * An unknown inventory (a re-scan during recovery failed: the listing may be empty or partial)
 	 * removes nothing either: only the valid marks of the operations it still lists are loaded.
+	 * A failed read gets one retry. Leave an unreadable mark for the next recovery.
 	 * Foreign names are left alone.
 	 */
 	private async loadCopies(): Promise<void> {
@@ -3952,13 +4027,15 @@ export class AnalogOperations {
 			const mark = copyMarkIdOf(name)
 			if (mark === null) continue
 			const path = join(dir, name)
-			const facts =
-				mark.temp || !this.inventory.intents.has(mark.operationId)
-					? null
-					: await this.readCopyMark(path, mark.operationId)
-			if (facts !== null) {
-				this.copyIndex.set(mark.operationId, facts)
-				continue
+			if (!mark.temp && this.inventory.intents.has(mark.operationId)) {
+				let facts = await this.readCopyMark(path, mark.operationId)
+				if (facts === "unreadable")
+					facts = await this.readCopyMark(path, mark.operationId)
+				if (facts === "unreadable") continue
+				if (facts !== null) {
+					this.copyIndex.set(mark.operationId, facts)
+					continue
+				}
 			}
 			// Never swept on a doubtful listing of the operations (checked per mark: a read above
 			// may itself have made the inventory unknown).
@@ -3978,11 +4055,11 @@ export class AnalogOperations {
 				/* durability only */
 			}
 	}
-	/** A mark's bounded strict read (no symlink, a regular file ≤ COPY_FACTS_MAX_BYTES), or null. */
+	/** Only a definitely invalid mark returns null and may be swept. */
 	private async readCopyMark(
 		path: string,
 		operationId: string,
-	): Promise<CopyFacts | null> {
+	): Promise<CopyFacts | null | "unreadable"> {
 		try {
 			await this.safeTarget(path)
 			const handle = await (this.io.readOpen?.(
@@ -4001,18 +4078,22 @@ export class AnalogOperations {
 						bytes.length - offset,
 						offset,
 					)
-					if (bytesRead <= 0) return null
+					if (bytesRead <= 0) return "unreadable"
 					offset += bytesRead
 				}
-				return copyFactsOf(
-					JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-					operationId,
-				)
+				try {
+					return copyFactsOf(
+						JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+						operationId,
+					)
+				} catch {
+					return null
+				}
 			} finally {
 				await handle.close()
 			}
 		} catch {
-			return null
+			return "unreadable"
 		}
 	}
 	/**
@@ -4416,9 +4497,10 @@ export class AnalogOperations {
 				this.auditTouched?.add(intent.operationId)
 				try {
 					await this.context.adapter.inverse(intent.operationId)
-					await this.cleanupOwned(intent, true, true, stillRetirable)
-					this.available.delete(intent.alias)
-					deleted.push(intent.artifact)
+					await this.cleanupOwned(intent, true, true, stillRetirable, () => {
+						this.available.delete(intent.alias)
+						deleted.push(intent.artifact)
+					})
 				} finally {
 					// What is on disk now, whether the cleanup ended or stopped part-way.
 					try {

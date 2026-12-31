@@ -5,9 +5,9 @@
  */
 
 /**
- * Whether a DMR call's recording may be written, kept or linked to its Activity row. Off until
- * the DMR clearance gate passes its final review: no DMR recording is linked or playable, and
- * the digital-voice call recorder writes no DMR audio. Re-enabling is this one line.
+ * Native names and unbound taps cannot prove DMR clearance. The app's
+ * completed-call path checks the final verdict and the exact binding
+ * separately, both when writing and when presenting a link.
  */
 export const DMR_RECORDING_LINK_ENABLED = false
 
@@ -59,6 +59,14 @@ const DSD_FME_CALL_SYSTEM = /^\d{8}_\d{6}_\d{5}_([A-Za-z0-9]+)_/
  */
 export function dsdFmeCallProtocol(name: string): string | null {
 	return DSD_FME_CALL_SYSTEM.exec(name)?.[1] ?? null
+}
+
+/** A native file must name the decoded protocol, including DSTAR for D-STAR. */
+export function dsdFmeCallMatches(name: string, protocol: string): boolean {
+	const system = dsdFmeCallProtocol(name)
+	return (
+		system !== null && normalizedLabel(system) === normalizedLabel(protocol)
+	)
 }
 
 /**
@@ -147,7 +155,7 @@ export interface CallTrustFields {
  * (CLEAR_EVIDENCE_PROTOCOLS) only with `encryptionKnown: true` and `clearEvidence: true`; for
  * P25 phase 2, dPMR, ProVoice, EDACS and M17 (NEVER_CLEAR_PROTOCOLS) never; for DMR (its
  * publication gate always says) only with `encryptionKnown: true`; for D-STAR and YSF (no
- * privacy field) unless `encryptionKnown` is false; for no label or one off the recordable
+ * privacy field) with an explicit false encrypted flag; for no label or one off the recordable
  * allow-list never. Fail closed: a call_end that does not prove it is clear is not.
  */
 export function callTrustAdmits(
@@ -155,18 +163,18 @@ export function callTrustAdmits(
 	data: CallTrustFields,
 ): boolean {
 	const flags = data.flags
-	const flagged =
-		typeof flags === "object" &&
-		flags !== null &&
-		(flags as Record<string, unknown>)["encrypted"] !== false &&
-		(flags as Record<string, unknown>)["encrypted"] !== undefined
-	if (data.encrypted === true || flagged) return false
+	const flagged = (flags as { encrypted?: unknown } | null)?.encrypted
+	if (flagged !== undefined && flagged !== false) return false
+	if (data.encrypted !== undefined && data.encrypted !== false) return false
 	if (typeof protocol !== "string") return false
 	const label = normalizedLabel(protocol)
 	if (NEVER_CLEAR_PROTOCOLS.has(label)) return false
 	if (CLEAR_EVIDENCE_PROTOCOLS.has(label))
 		return data.encryptionKnown === true && data.clearEvidence === true
 	if (DMR_PROTOCOLS.has(label)) return data.encryptionKnown === true
-	if (!protocolRecordable(label)) return false
-	return data.encryptionKnown !== false
+	return (
+		(label === "ysf" || label === "dstar") &&
+		(data.encryptionKnown === undefined || data.encryptionKnown === true) &&
+		(data.encrypted === false || flagged === false)
+	)
 }

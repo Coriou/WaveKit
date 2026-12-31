@@ -416,7 +416,12 @@ describe("Task42 real startup recovery", () => {
 				})
 				await writeFile(join(h.dir, "discoveries.json"), "corrupt snapshot")
 			} else {
-				await writeFile(join(h.dir, "journal"), "not a directory")
+				// Readable but damaged. A journal that cannot be read opens the state read-only instead.
+				await mkdir(join(h.dir, "journal"), { recursive: true })
+				await writeFile(
+					join(h.dir, "journal", "observations-20261011.jsonl"),
+					"corrupt line\n",
+				)
 			}
 			await h.service.start()
 			expect(h.internals.stateLoaded).toBe(true)

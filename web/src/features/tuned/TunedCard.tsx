@@ -31,6 +31,7 @@ import {
 	knownAt,
 	useStore,
 } from "../../data/index.ts"
+import { useRecordingNames } from "../../data/recording-names.ts"
 import { CardHandle } from "../../shell/CardHandle.tsx"
 import { useDevicePrefs } from "../../shell/hooks.ts"
 import {
@@ -381,6 +382,7 @@ export function CardLineButton({
 
 export function TunedCard() {
 	useDisplay() // times and units follow Settings › Display
+	useRecordingNames() // what a recording holds names it
 	const services = useServices()
 	const { data, decoders: feed, activity, tuning, tuned } = services
 	const readOnly = useReadOnly()

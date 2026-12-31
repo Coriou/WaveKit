@@ -392,17 +392,18 @@ describe("Task42 persistence authority health", () => {
 			expect(store.preparedRecordingOperations()).toEqual([])
 		}))
 
-	it("marks degraded successful snapshot fallback, unreadable journal and dropped corruption", async () =>
+	it("rejects unreadable history but salvages malformed snapshot and journal contents", async () =>
 		withDir(async dir => {
 			await writeFile(join(dir, "discoveries.json"), "{broken")
 			const persistence = new ScannerPersistence({ dir, logger, now })
 			expect((await persistence.load()).recoveryHealth).toBe("degraded")
 			expect(persistence.recoveryHealth()).toBe("degraded")
 			await writeFile(join(dir, "journal"), "not a directory")
-			expect(
-				(await new ScannerPersistence({ dir, logger, now }).load())
-					.recoveryHealth,
-			).toBe("degraded")
+			const blocked = new ScannerPersistence({ dir, logger, now })
+			await expect(blocked.load()).rejects.toMatchObject({
+				code: "SCANNER_PERSIST_FAILED",
+			})
+			expect(blocked.recoveryHealth()).toBe("degraded")
 			await rm(join(dir, "journal"))
 			await mkdir(join(dir, "journal"))
 			await writeFile(

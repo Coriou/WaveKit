@@ -2733,7 +2733,7 @@ export class SweepScheduler {
 				this.spec = spec
 				return []
 			}
-			return this.leaveParkFor(plan, spec)
+			return this.restartPlan(plan, spec)
 		}
 		if (this.parkedVisit) this.unpark()
 		this.pendingReplan = { plan, spec }
@@ -3920,9 +3920,9 @@ export class SweepScheduler {
 		const carried = this.openTracks()
 		const base = this.continuedBase()
 		this.endVisit(now)
-		this.applyReplan()
+		const edited = this.applyReplan()
 		const actions = [...prefix]
-		if (!wasRevisit) {
+		if (!wasRevisit && !edited) {
 			this.coarseIndex++
 			this.coarseSinceRevisit++
 		}
@@ -4031,11 +4031,24 @@ export class SweepScheduler {
 		)
 	}
 
-	/** A parked one-hop plan moved. Ends an open hold, leaves the park, and tunes once. */
-	private leaveParkFor(
-		plan: HopPlan,
-		spec: NormalisedJobSpec,
-	): SchedulerAction[] {
+	/** A paused edit can move a park without a tuner write. A subsequent
+	 * edit may still be queued for the boundary, which the re-tune provides. */
+	resendVisit(): SchedulerAction[] {
+		if (!this.visit) return []
+		const { hopIndex, gainTenthsDb } = this.visit
+		const { centreHz } = this.plan.hops[hopIndex]!
+		const next = this.pendingReplan
+		if (
+			next &&
+			(next.plan.usableHalfSpanHz !== this.plan.usableHalfSpanHz ||
+				next.plan.hops[hopIndex]?.centreHz !== centreHz)
+		)
+			return this.restartPlan(next.plan, next.spec)
+		return [{ type: "tune", hopIndex, centreHz, gainTenthsDb }]
+	}
+
+	/** A moved park or a new receiver rate invalidates the current visit immediately. */
+	restartPlan(plan: HopPlan, spec: NormalisedJobSpec): SchedulerAction[] {
 		const prefix: SchedulerAction[] =
 			this.phase === "hold" ? [{ type: "stop-probes" }] : []
 		this.endVisit(this.now())
@@ -4043,7 +4056,7 @@ export class SweepScheduler {
 		this.pendingReplan = null
 		this.plan = plan
 		this.spec = spec
-		this.hops = [this.freshHop(plan.hops[0])]
+		this.hops = plan.hops.map(hop => this.freshHop(hop))
 		this.coarseIndex = 0
 		this.coarseSinceRevisit = 0
 		return [...prefix, ...this.tuneTo(0, false)]
@@ -4306,9 +4319,10 @@ export class SweepScheduler {
 		return this.longHoldLock > 0 && this.lockHop === hopIndex
 	}
 
-	private applyReplan(): void {
+	/** True when the new ranges determine the next coarse visit themselves. */
+	private applyReplan(): boolean {
 		const pending = this.pendingReplan
-		if (pending === null) return
+		if (pending === null) return false
 		this.pendingReplan = null
 		const old = this.plan
 		const oldCoarseCentre =
@@ -4319,13 +4333,31 @@ export class SweepScheduler {
 		const accounted = new Set<number>()
 		const nearestOld = nearestHopIn(old)
 		const nearestNew = nearestHopIn(pending.plan)
-		const mapped = pending.plan.hops.map((hop): HopState | null => {
+		const edited =
+			JSON.stringify(this.spec.ranges) !==
+				JSON.stringify(pending.spec.ranges) ||
+			JSON.stringify(this.spec.exclusions) !==
+				JSON.stringify(pending.spec.exclusions) ||
+			Math.abs(
+				pending.plan.hops[nearestNew(oldCoarseCentre)]!.centreHz -
+					oldCoarseCentre,
+			) > old.usableHalfSpanHz
+		const visited = new Set<number>()
+		const mapped = pending.plan.hops.map((hop, index): HopState | null => {
 			const i = nearestOld(hop.centreHz)
 			const prev = this.hops[i]
 			const near =
 				Math.abs((old.hops[i]?.centreHz ?? Number.NaN) - hop.centreHz) <=
 				pending.plan.usableHalfSpanHz
 			if (prev === undefined || !near) return null
+			// A nearby window can carry activity history, but does not prove a visit.
+			const same =
+				old.hops[i]?.centreHz === hop.centreHz &&
+				old.usableHalfSpanHz === pending.plan.usableHalfSpanHz &&
+				old.dcGuardHz === pending.plan.dcGuardHz &&
+				JSON.stringify(old.hops[i]?.excluded) === JSON.stringify(hop.excluded)
+			if (same && this.visited.has(i)) visited.add(index)
+			if (edited && !same) return null
 			const first = !accounted.has(i)
 			accounted.add(i)
 			return {
@@ -4336,11 +4368,6 @@ export class SweepScheduler {
 				phases: first ? prev.phases : emptyPhases(),
 			}
 		})
-		const visited = new Set<number>()
-		for (const i of this.visited) {
-			const centre = old.hops[i]?.centreHz
-			if (centre !== undefined) visited.add(nearestNew(centre))
-		}
 		const oldHops = this.hops
 		this.plan = pending.plan
 		this.spec = pending.spec
@@ -4366,6 +4393,12 @@ export class SweepScheduler {
 		this.visited = visited
 		this.lockHop = null
 		this.coarseIndex = nearestNew(oldCoarseCentre)
+		if (edited) {
+			this.lastCoverage = null
+			this.coarseIndex = 0
+			while (visited.has(this.coarseIndex)) this.coarseIndex++
+		}
 		this.boundMemory()
+		return edited
 	}
 }

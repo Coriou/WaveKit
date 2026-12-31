@@ -33,6 +33,7 @@ import { WaveKitError } from "../../../utils/errors.js"
 import { createComponentLogger, createLogger } from "../../../utils/logger.js"
 import type { Logger } from "../../../utils/logger.js"
 import type { LockoutTarget } from "../plan/lockouts.js"
+import { channelOf } from "../bandplan/channel.js"
 import {
 	frequencyKey,
 	gridToleranceHz,
@@ -57,7 +58,7 @@ import {
 	type VoicePrior,
 } from "../channel/recording-verdict.js"
 import { hintOf } from "../classify/hint.js"
-import type { DiscoveryCompact } from "@wavekit/api-types"
+import type { DiscoveryCompact, VoiceProofRefusal } from "@wavekit/api-types"
 import {
 	LIST_PACE_EVERY_STEPS,
 	createListPace,
@@ -248,6 +249,12 @@ export type StoreChange =
 	| "merged"
 	| "deleted"
 	| "transient"
+/** One synchronous edit can emit several lines. Only the journal listener supplies their promises. */
+export class EditReceipt {
+	lines = 0
+	readonly appends: Promise<number>[] = []
+}
+
 export interface JournalEntry {
 	seq: number
 	at: string
@@ -311,7 +318,53 @@ export interface IngestOptions {
 	 * retracted as before.
 	 */
 	artefactWaived?: boolean
+	/**
+	 * A recording's own audio proves this observation's voice (WidebandAnalogRecorder voice proof,
+	 * ScannerService.proveVoice): its classed, voiced file would otherwise be lost for want of a
+	 * discovery. Only the SNR and duration admission rules are bypassed (DQ 1.3, 1.4, 1.4b, 1.4c,
+	 * 1.4d, 1.4e: admits); invalid input (1.7), the overload floor (1.2), the DC pedestal and the
+	 * local contrast (1.15), sticky spur, image and truncated flags, an anchor hold, a channel
+	 * anchor's reach, empty job ids, an unpassed gate and a band-edge track under the 15 dB track
+	 * SNR (1.4c's edge rule) still refuse. The record it creates is a plain one (no analog voice
+	 * proof). `protect`: discoveries with an open analog operation, never evicted to make its room
+	 * (without another victim the ingest stays transient, `voiceProofRefused: "store-full"`). Each
+	 * refusal names its rule (`voiceProofRefused`, VoiceProofStoreRefusal).
+	 */
+	voiceProof?: { readonly protect: ReadonlySet<string> }
 }
+
+/**
+ * Why a voice-proof ingest stayed transient (IngestOptions.voiceProof), one code per rule:
+ * `restoring`, `sticky-flag` (a spur, image or truncated flag, new or remembered), `anchor-hold`
+ * (a decode anchor holds the observation), `no-jobs`, `gate` (not passed), `anchor-reach` (a
+ * proven channel anchor owns the channel), `invalid` (1.7), `dc-pedestal` and `local-contrast`
+ * (1.15), `overload-floor` (1.2), `edge` (1.4c's edge rule), `store-full`. An unnamed path (a
+ * known observation's re-ingest) leaves it absent.
+ */
+export type VoiceProofStoreRefusal = Extract<
+	VoiceProofRefusal,
+	| "restoring"
+	| "sticky-flag"
+	| "anchor-hold"
+	| "no-jobs"
+	| "gate"
+	| "anchor-reach"
+	| "invalid"
+	| "dc-pedestal"
+	| "local-contrast"
+	| "overload-floor"
+	| "edge"
+	| "store-full"
+>
+
+/** admits' refusals, by rule (VoiceProofStoreRefusal; `refuse`: the SNR and duration rules). */
+type AdmitRefusal =
+	| "refuse"
+	| "invalid"
+	| "dc-pedestal"
+	| "local-contrast"
+	| "overload-floor"
+	| "edge"
 
 /** LO-locked spurs: a line's width as the tracker compares it (floor `DQ_LO_LOCK_WIDTH_FLOOR_HZ`). */
 function loWidth(obwHz: number): number {
@@ -362,6 +415,7 @@ export interface DiscoveryStoreOptions {
 	maxDiscoveries: number
 	now: () => number
 	newId: () => string
+	/** Accepted for compatibility. Discovery creation follows `track.gate`. */
 	minSurfaceBlocks?: number
 	rasters?: (sourceId: string, centreHz: number) => Raster[]
 	/**
@@ -373,9 +427,9 @@ export interface DiscoveryStoreOptions {
 	/** WG9 req 2.6: inactive prune and capacity eviction skip a discovery holding kept recordings. */
 	discoveryHoldsKept?: (discoveryId: string) => boolean
 	/**
-	 * Whether an observation is still open (not closed, still tracked). Read only when the anchor
-	 * holds are full (holdForAnchor) to drop holds of observations whose close never reached the
-	 * store; a throwing port answers "open" (the hold stays). Absent: every hold counts as open.
+	 * Whether an observation is still open (not closed, still tracked). Read when the anchor holds
+	 * are full (holdForAnchor), to drop holds of observations whose close never reached the store,
+	 * and when a channel decode meets one without an end (channelProofObservation); a throwing port answers "open" (the hold stays). Absent: every hold counts as open.
 	 */
 	observationOpen?: (observationId: string) => boolean
 	/** WG9 R2: the eviction-blocked-by-kept warning; a module-level fallback logger without one. */
@@ -443,6 +497,8 @@ type Ingested = {
 	discoveryId: string | null
 	change: StoreChange
 	attributed?: Attribution[]
+	/** Why a voice-proof ingest (IngestOptions.voiceProof) stayed transient, when a rule names it. */
+	voiceProofRefused?: VoiceProofStoreRefusal
 }
 
 const METADATA_MAX = 64
@@ -619,12 +675,6 @@ interface ChannelProof {
 }
 
 /**
- * How many of a discovery's newest observations channelProofObservation looks at: a decode is
- * stamped within the pairing window of the transmission it decoded, so only the last few can.
- */
-const CHANNEL_PROOF_SCAN = 16
-
-/**
  * The observation of `list` (a discovery's observations, oldest first) a channel decode at wall
  * time `at` of `epoch` cites, frozen when it arrives (proveByChannel): the one observation of
  * that epoch on the air then (from AMBIENT_PAIR_MS before its start to AMBIENT_PAIR_MS after its
@@ -638,15 +688,21 @@ function channelProofObservation(
 	list: readonly Observation[],
 	epoch: number,
 	at: number,
-): string {
-	let found: string | null = null
-	const stop = Math.max(0, list.length - CHANNEL_PROOF_SCAN)
-	for (let i = list.length - 1; i >= stop; i--) {
+	isOpen: (observationId: string) => boolean,
+): Observation | string {
+	let found: Observation | null = null
+	// The retained window is bounded by OBSERVATIONS_PER_DISCOVERY. A delayed decode
+	// can match an earlier observation even when newer ones do not pair.
+	for (let i = list.length - 1; i >= 0; i--) {
 		const o = list[i]!
 		if (o.sampleRange.epoch !== epoch) continue
 		const start = Date.parse(o.startedAt)
+		// Only an observation still tracked in this run extends to now. One left open by a
+		// crash is restored without its end, and a new run reuses its epoch number.
 		const end =
-			o.endedAt === undefined ? Number.POSITIVE_INFINITY : Date.parse(o.endedAt)
+			o.endedAt === undefined && isOpen(o.id)
+				? Number.POSITIVE_INFINITY
+				: Date.parse(o.endedAt ?? o.startedAt)
 		if (
 			!Number.isFinite(at) ||
 			!Number.isFinite(start) ||
@@ -656,7 +712,7 @@ function channelProofObservation(
 		)
 			continue
 		if (found !== null) return `channel:${discoveryId}`
-		found = o.id
+		found = o
 	}
 	return found ?? `decode:${discoveryId}`
 }
@@ -1251,6 +1307,7 @@ export class DiscoveryStore
 	implements ObservationEvidenceSink, DiscoveryNearQuery
 {
 	private maxDiscoveries: number
+	private evictionPaused = false
 	private readonly now: () => number
 	/** DQ 1.4: weak undecoded candidates, memory only. */
 	private readonly pending: PendingAdmission
@@ -1316,8 +1373,6 @@ export class DiscoveryStore
 	private readonly obsBinHz = new Map<string, number>()
 	private lastPendingSweep = Number.NEGATIVE_INFINITY
 	private readonly newId: () => string
-	/** Accepted for the frame display role (R 2.5). Creation follows `track.gate`. */
-	private minSurfaceBlocks: number
 	private readonly rastersFor: (sourceId: string, centreHz: number) => Raster[]
 	private readonly channelRastersFor: (
 		sourceId: string,
@@ -1513,7 +1568,6 @@ export class DiscoveryStore
 		this.now = opts.now
 		this.pending = new PendingAdmission(opts.now)
 		this.newId = opts.newId
-		this.minSurfaceBlocks = opts.minSurfaceBlocks ?? 2
 		this.rastersFor = opts.rasters ?? (() => [])
 		this.channelRastersFor = opts.channelRasters ?? (() => [])
 		const open = opts.observationOpen
@@ -2140,11 +2194,17 @@ export class DiscoveryStore
 	): Ingested {
 		// Read (and, on a close, released) before any early return, so every close path releases.
 		const held = this.heldByAnchor(input)
+		const proof = opts.voiceProof
+		// A voice proof's refusal names its rule (IngestOptions.voiceProof).
+		const refused = (reason: VoiceProofStoreRefusal): Ingested =>
+			proof === undefined
+				? TRANSIENT
+				: { ...TRANSIENT, voiceProofRefused: reason }
 		// A sliced restore is between turns: the store is half built, so an observation is not
 		// admitted (transient, as below the gate; the next block observes it again).
 		if (this.restoring) {
 			this.ingestsDuringRestore += 1
-			return TRANSIENT
+			return refused("restoring")
 		}
 		this.sweepPendingIfDue()
 		const known = this.observationIndex.get(input.id)
@@ -2158,17 +2218,22 @@ export class DiscoveryStore
 		// DQ 1.4: a flagged observation's pending evidence stops counting.
 		if (flagged) this.pending.forget(input.sourceId, input.id)
 		if (known !== undefined) {
-			if (flagged) return this.retract(known)
+			if (flagged) {
+				const r = this.retract(known)
+				return proof === undefined || r.discoveryId !== null
+					? r
+					: { ...r, voiceProofRefused: "sticky-flag" }
+			}
 			return this.reingest(known, input)
 		}
-		if (flagged) return TRANSIENT
-		if (held) return TRANSIENT
-		if (input.jobIds.length === 0) return TRANSIENT
+		if (flagged) return refused("sticky-flag")
+		if (held) return refused("anchor-hold")
+		if (input.jobIds.length === 0) return refused("no-jobs")
 		if (
 			input.track.gate !== "passed" &&
 			!decodeProvesSignal(input, opts.decode)
 		)
-			return TRANSIENT
+			return refused("gate")
 		const label = labelFromEvidence(emptyProof(input))
 		const decodedAs = decodeProtocolOf(opts.decode)
 		const sticky = this.stickyMatch(
@@ -2215,11 +2280,21 @@ export class DiscoveryStore
 				Math.round(place.frequencyHz),
 			) !== undefined
 		)
-			return TRANSIENT
+			return refused("anchor-reach")
 		const evidenceLess = !decodeProvesSignal(input, opts.decode)
-		const admission = evidenceLess ? this.admits(input) : "create"
-		if (admission === "refuse") return TRANSIENT
-		const created = this.createFrom(input, label, target.coChannel)
+		const admission = evidenceLess
+			? this.admits(input, proof !== undefined)
+			: "create"
+		if (admission !== "create" && admission !== "promoted")
+			return admission === "refuse" ? TRANSIENT : refused(admission)
+		const created = this.createFrom(
+			input,
+			label,
+			target.coChannel,
+			proof?.protect,
+		)
+		if (proof !== undefined && created.discoveryId === null)
+			return { ...created, voiceProofRefused: "store-full" }
 		// A threshold, overload or decode create consumes the bucket's entry. A promotion
 		// already deleted the one entry it selected; consuming again could take a neighbour.
 		// Any create clears the channel's push-to-talk airtime (1.4d): banked credit must not
@@ -2689,8 +2764,8 @@ export class DiscoveryStore
 	 *
 	 * Reach is CHANNEL_OWNER_REACH_HZ, 4 000 Hz exclusive (see there).
 	 *
-	 * The decode lands on the owner's newest observation of its epoch when that observation pairs
-	 * with it in time (pairsInTime, the ambient pairing window) and the owner holds no other
+	 * The decode lands on an observation only when exactly one in the epoch pairs in time
+	 * (channelProofObservation, the ambient pairing window) and the owner holds no other
 	 * identity: its observation evidence, then the record (appendObservationEvidence,
 	 * applyEvidenceResult, as a stored replay does), so the proof persists. Otherwise (the
 	 * observation is from another epoch, another run, long closed, or the owner holds another
@@ -2705,16 +2780,16 @@ export class DiscoveryStore
 		d: Discovery,
 		ev: DecodeEvidence & { identity: Identity },
 	): Ingested {
-		const list = this.byDiscovery.get(d.id) ?? []
-		let paired: Observation | undefined
-		for (let i = list.length - 1; i >= 0; i--) {
-			const o = list[i]!
-			if (o.sampleRange.epoch !== ev.epoch) continue
-			if (pairsInTime(o, ev.at)) paired = o
-			break
-		}
+		const paired = channelProofObservation(
+			d.id,
+			this.byDiscovery.get(d.id) ?? [],
+			ev.epoch,
+			ev.at,
+			this.observationOpen,
+		)
 		if (
-			paired !== undefined &&
+			typeof paired !== "string" &&
+			pairsInTime(paired, ev.at) &&
 			(d.identity === undefined || sameIdentity(d.identity, ev.identity)) &&
 			this.appendObservationEvidence(paired.id, ev)
 		) {
@@ -2723,7 +2798,7 @@ export class DiscoveryStore
 			const survivor = this.discoveryIdOf(paired.id) ?? d.id
 			return { discoveryId: survivor, change: applied.change ?? "updated" }
 		}
-		return this.proveByChannel(d, ev)
+		return this.proveByChannel(d, ev, paired)
 	}
 
 	/**
@@ -2736,6 +2811,13 @@ export class DiscoveryStore
 	private proveByChannel(
 		d: Discovery,
 		ev: DecodeEvidence & { identity: Identity },
+		paired = channelProofObservation(
+			d.id,
+			this.byDiscovery.get(d.id) ?? [],
+			ev.epoch,
+			ev.at,
+			this.observationOpen,
+		),
 	): Ingested {
 		// An older decode never replaces the newer identity the proof cites.
 		const previous = this.channelProofs.get(d.id)
@@ -2762,12 +2844,7 @@ export class DiscoveryStore
 			identity: { kind: ev.identity.kind, value: ev.identity.value },
 			replayed: ev.origin === "probe",
 			at: ev.at,
-			observationId: channelProofObservation(
-				d.id,
-				this.byDiscovery.get(d.id) ?? [],
-				ev.epoch,
-				ev.at,
-			),
+			observationId: typeof paired === "string" ? paired : paired.id,
 		})
 		this.invalidateLabel(d.id)
 		const after = this.discoveryView(d)
@@ -2790,12 +2867,17 @@ export class DiscoveryStore
 		})
 	}
 
-	/** Canonical destination for confirmed, trusted decode-anchored protocols. */
+	/**
+	 * Canonical destination for confirmed, trusted decode-anchored protocols.
+	 * An ambiguous live placement names its discovery only, even if one of its
+	 * matching observations has already fallen out of the stored window.
+	 */
 	anchorDecode(
 		sourceId: string,
 		hz: number,
 		ev: DecodeEvidence,
 		trust: Discovery["tuningTrust"] | undefined,
+		ambiguousTargetId?: string,
 	): Ingested {
 		if (!canAnchor(ev, hz, trust) || !ev.identity) return TRANSIENT
 		const anchorHz = anchorHzOf(ev.protocol, hz)
@@ -2819,11 +2901,16 @@ export class DiscoveryStore
 					this.retakeAnchor(owner, ev.protocol)
 				}
 				existingId = owner.id
-			} else if (route.kind === "record")
-				return this.proveChannelDiscovery(route.owner, {
-					...ev,
-					identity: ev.identity,
-				})
+			} else if (route.kind === "record") {
+				const checked = { ...ev, identity: ev.identity }
+				if (route.owner.id === ambiguousTargetId)
+					return this.proveByChannel(
+						route.owner,
+						checked,
+						`channel:${route.owner.id}`,
+					)
+				return this.proveChannelDiscovery(route.owner, checked)
+			}
 		} else
 			existingId = this.decodeAnchors.get(
 				decodeAnchorKey(sourceId, ev.protocol, anchorHz),
@@ -2886,8 +2973,15 @@ export class DiscoveryStore
 	 * airtime over separate transmissions (1.4d), which consume the bucket's pending entry like a
 	 * threshold create. A short burst's 18 dB threshold also needs a track SNR of at least 15 dB (1.4c).
 	 * Last, repeated gate passes on one channel (1.4e, off unless `DQ_REPEAT_ENABLED`).
+	 * `voiceProof` (IngestOptions.voiceProof): past 1.7, 1.15 and 1.2 it creates at once, without
+	 * the threshold, a pending note, a sustained run, airtime or repeats (1.3, 1.4, 1.4b to 1.4e),
+	 * except that an edge track's own SNR must reach 15 dB (1.4c's edge rule). Each refusal names
+	 * its rule (AdmitRefusal); `refuse` is the SNR and duration rules'.
 	 */
-	private admits(input: ObservationInput): "create" | "promoted" | "refuse" {
+	private admits(
+		input: ObservationInput,
+		voiceProof = false,
+	): "create" | "promoted" | AdmitRefusal {
 		const track = input.track
 		const snr = admissionSnrOf(track)
 		const overload: unknown = (
@@ -2895,33 +2989,43 @@ export class DiscoveryStore
 		)?.overload
 		// Every refusal also ends the observation's sustained run (DQ 1.4b): a rejected sample
 		// never keeps a run alive.
-		const refuse = (): "refuse" => {
+		const refuse = <R extends AdmitRefusal>(reason: R): R => {
 			this.pending.dropRun(input.sourceId, input.id)
-			return "refuse"
+			return reason
 		}
 		if (
 			!Number.isFinite(track.centreHz) ||
 			!Number.isFinite(snr) ||
 			typeof overload !== "boolean"
 		)
-			return refuse()
+			return refuse("invalid")
 		// DQ 1.15: the DC pedestal and plateaus without local contrast never create. A supplied
 		// local SNR must be finite and at least 6 dB; only an absent one (no channel plan, or no
 		// neighbour bins) skips the check.
-		if (input.dcCentred === true) return refuse()
+		if (input.dcCentred === true) return refuse("dc-pedestal")
 		const local = track.localSnrDb
 		if (
 			local !== undefined &&
 			!(Number.isFinite(local) && local >= DQ_LOCAL_SNR_DB)
 		)
-			return refuse()
-		if (overload) return snr >= DQ_OVERLOAD_CREATE_SNR_DB ? "create" : refuse()
+			return refuse("local-contrast")
+		if (overload)
+			return snr >= DQ_OVERLOAD_CREATE_SNR_DB
+				? "create"
+				: refuse("overload-floor")
 		// DQ 1.4c: the threshold reads the best of several slot readings; a short burst's own
 		// track SNR must also clear the measured noise maximum. Non-finite blocks or track SNR
 		// never corroborate (the safe answer: the burst waits for more sightings). An edge track
 		// (past the 0.8 usable span, on the passband shoulder) never takes the long-track
 		// exemption: its own SNR must clear the noise maximum too, however long it lasts.
 		const edge = track.flags.edge === true
+		// A recording's own voice proves the signal: the SNR and duration rules are not asked, but
+		// an edge track's own SNR must still clear the noise maximum (it may be a shoulder image).
+		if (voiceProof)
+			return !edge ||
+				(Number.isFinite(track.snrDb) && track.snrDb >= DQ_CREATE_TRACK_SNR_DB)
+				? "create"
+				: refuse("edge")
 		if (
 			snr >= DQ_CREATE_SNR_DB &&
 			((!edge &&
@@ -3517,14 +3621,19 @@ export class DiscoveryStore
 	}
 
 	/** Runtime settings change (Task 35): the new bounds apply from the next ingest/eviction pass. */
-	setLimits(opts: { maxDiscoveries: number; minSurfaceBlocks: number }): void {
+	setLimits(opts: {
+		maxDiscoveries: number
+		minSurfaceBlocks?: number
+		evictionPaused?: boolean
+	}): void {
 		this.maxDiscoveries = opts.maxDiscoveries
-		this.minSurfaceBlocks = opts.minSurfaceBlocks
+		this.evictionPaused = opts.evictionPaused === true
 	}
 
 	setOperator(
 		id: string,
 		patch: Partial<NonNullable<Discovery["operator"]>>,
+		edit?: EditReceipt,
 	): Discovery {
 		const d = this.discoveries.get(id)
 		if (d === undefined)
@@ -3543,7 +3652,7 @@ export class DiscoveryStore
 		const op = newOp()
 		op.discoveries.add(id)
 		mark(op, id, "updated")
-		this.finish("operator", op)
+		this.finish("operator", op, edit)
 		return this.presentDiscovery(d)
 	}
 
@@ -4231,7 +4340,10 @@ export class DiscoveryStore
 	 * `knownObservation` that the store indexes it at all (one map read).
 	 * Undefined for a folder nobody owns. Reads only (but the memo's one-time rebuild).
 	 */
-	voicePrior(folderId: string): VoicePrior | undefined {
+	voicePrior(
+		folderId: string,
+		pending?: (observationId: string) => boolean,
+	): VoicePrior | undefined {
 		const owner = this.folderOwner(folderId)
 		const d = owner === undefined ? undefined : this.discoveries.get(owner)
 		if (d === undefined) return undefined
@@ -4296,6 +4408,32 @@ export class DiscoveryStore
 			},
 			knownObservation: observationId =>
 				this.observationIndex.has(observationId),
+			// Only the overlapping observation's own proof qualifies. A label
+			// on its discovery may come from an entirely different call.
+			observationProof: observationId => {
+				const o = this.observationIndex.get(observationId)
+				if (!o) return null
+				const kind = this.observationAssessment(o).proof?.kind
+				if (
+					kind === "decoded" ||
+					kind === "analog-tone" ||
+					kind === "analog-voice"
+				)
+					return true
+				// Closing a track can precede both trial completion and the
+				// application of replay or recorder evidence.
+				if (
+					o.endedAt === undefined ||
+					pending?.(observationId) ||
+					this.evidenceByObservation
+						.get(observationId)
+						?.trials.some(
+							t => t.outcome === "pending" || t.outcome === "running",
+						)
+				)
+					return null
+				return false
+			},
 			digitalProofs: () => this.digitalProofs(d.id),
 			digitalSeenAt: () => this.digitalSeenAt(d.id),
 			tdmaSeenAt: () => this.tdmaSeenAt(d.id),
@@ -4783,6 +4921,7 @@ export class DiscoveryStore
 			if (
 				d.operator?.keep === true ||
 				d.operator?.lockout === true ||
+				this.evictionPaused ||
 				d.lastSeenAt >= cutoff ||
 				this.holdsKept(d.id)
 			)
@@ -5056,6 +5195,32 @@ export class DiscoveryStore
 					bandwidthHz: d.bandwidthHz,
 				})
 		return out
+	}
+
+	/** Whether `id` is a stored discovery now (not an alias, not deleted). */
+	has(id: string): boolean {
+		return this.discoveries.has(id)
+	}
+
+	isLockedOut(id: string): boolean {
+		return Boolean(this.discoveries.get(id)?.operator?.lockout)
+	}
+
+	isKept(id: string): boolean {
+		return this.discoveries.get(id)?.operator?.keep === true
+	}
+
+	/** Reconfirmation compares the stored class but only the published confidence. */
+	confirmationOf(
+		id: string,
+	): Pick<Discovery, "id" | "confidence" | "class"> | undefined {
+		const d = this.discoveries.get(id)
+		if (!d) return undefined
+		return {
+			id: d.id,
+			confidence: this.publishedLabel(d).confidence,
+			class: d.class,
+		}
 	}
 
 	get(id: string): Discovery | undefined {
@@ -5391,15 +5556,25 @@ export class DiscoveryStore
 	}
 
 	near(hz: number, toleranceHz: number, sourceId?: string): Discovery[] {
-		if (
-			!Number.isFinite(hz) ||
-			!Number.isFinite(toleranceHz) ||
-			toleranceHz < 0
-		)
-			return []
 		return this.discoveriesNear(hz, toleranceHz, sourceId).map(d =>
 			this.presentDiscovery(d),
 		)
+	}
+
+	/** The ranker's slice of near(), in the same order. No stored proof escapes. */
+	activityNear(hz: number, toleranceHz: number, sourceId: string) {
+		return this.discoveriesNear(hz, toleranceHz, sourceId).map(d => {
+			const view = this.discoveryView(d)
+			const { protocol, confidence } = publishedOf(view)
+			const proof = shownOf(view) ? view.proof : null
+			return {
+				id: d.id,
+				frequencyHz: d.frequencyHz,
+				protocol,
+				confidence,
+				...(proof ? { proof: { kind: proof.kind, at: proof.at } } : {}),
+			}
+		})
 	}
 
 	/** Inclusive window on `frequencyHz`, sorted by |Δf| then id. */
@@ -5408,6 +5583,12 @@ export class DiscoveryStore
 		toleranceHz: number,
 		sourceId?: string,
 	): Discovery[] {
+		if (
+			!Number.isFinite(hz) ||
+			!Number.isFinite(toleranceHz) ||
+			toleranceHz < 0
+		)
+			return []
 		return this.discoveriesInWindow(hz, toleranceHz, sourceId).sort(
 			(a, b) =>
 				Math.abs(a.frequencyHz - hz) - Math.abs(b.frequencyHz - hz) ||
@@ -5938,8 +6119,9 @@ export class DiscoveryStore
 		obs: ObservationInput,
 		label: EvidenceLabel,
 		coChannel: string[],
+		protect?: ReadonlySet<string>,
 	): Ingested {
-		if (!this.makeRoom()) return TRANSIENT
+		if (!this.makeRoom(protect)) return TRANSIENT
 		return this.commit("observation", op => {
 			const d = this.newDiscovery(op, obs, label, coChannel)
 			const partners = [...d.coChannel]
@@ -7270,6 +7452,7 @@ export class DiscoveryStore
 	 */
 	private makeRoom(protect?: ReadonlySet<string>): boolean {
 		if (this.discoveries.size < this.maxDiscoveries) return true
+		if (this.evictionPaused) return false
 		const op = newOp()
 		let fits = true
 		const evicted: Discovery[] = []
@@ -8738,7 +8921,7 @@ export class DiscoveryStore
 		return out
 	}
 
-	private finish(kind: JournalEntry["op"], op: Op): void {
+	private finish(kind: JournalEntry["op"], op: Op, edit?: EditReceipt): void {
 		// DQ 2.3: records whose co-channel list a prune or cap changed outside the op's own marks.
 		if (this.linkTouched.size > 0) {
 			const deleted = new Set(op.deleted)
@@ -8825,8 +9008,11 @@ export class DiscoveryStore
 			payload,
 		}
 		this.publish([...op.discoveries, ...op.deleted, ...op.changes.keys()])
-		this.emit("mutation", entry)
-		this.emitHeldRest(entry.at, kind, heldRest)
+		if (edit) {
+			edit.lines = 1 + heldRest.length
+			this.emit("mutation", entry, edit)
+		} else this.emit("mutation", entry)
+		this.emitHeldRest(entry.at, kind, heldRest, edit)
 		this.flushRemoval()
 		for (const [id, change] of op.changes) {
 			if (change === "merged")
@@ -8846,9 +9032,10 @@ export class DiscoveryStore
 		at: string,
 		kind: JournalEntry["op"],
 		parts: readonly HeldJournalPart[],
+		edit?: EditReceipt,
 	): void {
-		for (const part of parts)
-			this.emit("mutation", {
+		for (const part of parts) {
+			const entry: Omit<JournalEntry, "seq"> = {
 				at,
 				op: kind,
 				payload: {
@@ -8857,7 +9044,10 @@ export class DiscoveryStore
 					deleted: [],
 					...heldFields(part),
 				} satisfies StoreMutation,
-			} satisfies Omit<JournalEntry, "seq">)
+			}
+			if (edit) this.emit("mutation", entry, edit)
+			else this.emit("mutation", entry)
+		}
 	}
 
 	/** One warning per refusal episode of the full ownership table (counts only). */
@@ -9124,18 +9314,6 @@ export function estimateFrequencyError(
 	const hz = median(best.map(d => d.measuredOffsetHz))
 	const centreHz = median(best.map(d => d.frequencyHz))
 	return { hz, ppm: centreHz > 0 ? (hz / centreHz) * 1e6 : 0, n: best.length }
-}
-
-/** The nearest channel of the finest positive raster (ties: the lower), or null. */
-function channelOf(hz: number, rasters: readonly Raster[]): number | null {
-	let r: Raster | undefined
-	for (const x of rasters)
-		if (x.spacingHz > 0 && (r === undefined || x.spacingHz < r.spacingHz)) r = x
-	if (r === undefined || !Number.isFinite(hz)) return null
-	return Math.round(
-		r.firstChannelHz +
-			Math.round((hz - r.firstChannelHz) / r.spacingHz) * r.spacingHz,
-	)
 }
 
 /**

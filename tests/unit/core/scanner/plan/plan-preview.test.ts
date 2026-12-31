@@ -134,6 +134,30 @@ const errors = (p: PlanPreview) =>
 const PMR = { startHz: MHz(446.0), endHz: MHz(446.2) }
 
 describe("previewPlan derived defaults", () => {
+	it.each([102, 170])(
+		"refuses a sweep needing too many hops before modelling its schedule to %i MHz",
+		end => {
+			const p = previewPlan(
+				{
+					mode: "sweep",
+					ranges: [{ startHz: MHz(100), endHz: MHz(end), rasters: [] }],
+					tuner: { sampleRateHz: 256_000 },
+					fftSize: 16384,
+				},
+				ctx({
+					settings: settings(s => {
+						s.detection.dcGuardHz = 89_875
+					}),
+				}),
+			)
+			expect(p.plan.hops.length).toBe(0)
+			expect(
+				p.issues.find(i => i.severity === "error" && i.code === "plan-empty")
+					?.message,
+			).toMatch(/hops.*(range|guard)/i)
+		},
+	)
+
 	it("absent protocols are the ranges' ones, else every protocol; the answer states which", () => {
 		const fromPlan = previewPlan({ bandplans: ["uhf-land-mobile"] }, ctx())
 		expect(fromPlan.spec.protocols.length).toBeGreaterThan(0)

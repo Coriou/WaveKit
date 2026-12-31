@@ -11,6 +11,8 @@ import {
 import type {
 	RecordingInventoryItem,
 	RecordingInventoryKind,
+	RecordingSort,
+	RecordingGroupSort,
 } from "@wavekit/api-types"
 import { z } from "zod"
 
@@ -19,14 +21,16 @@ export interface InventoryEntry {
 	item: RecordingInventoryItem
 }
 
-export interface CursorValue {
-	m: number
-	i: string
-}
+export type CursorValue = z.infer<typeof CursorSchema>
+export type GroupCursor = z.infer<typeof GroupCursorSchema>
 
 export interface NormalisedQuery {
 	limit: number
 	cursor: CursorValue | null
+	sort: RecordingSort
+	groupSort: RecordingGroupSort | null
+	groupCursor: GroupCursor | null
+	groupHz: number | "unknown" | null
 	kind: RecordingInventoryKind | null
 	decoderId: string | null
 	kept: boolean | null
@@ -48,10 +52,24 @@ export interface NormalisedQuery {
 	q: string | null
 }
 
-const CursorSchema = z
+const DateCursor = z
 	.object({
 		m: z.number().finite(),
 		i: z.string().regex(RECORDING_INVENTORY_ID),
+	})
+	.strict()
+const CursorSchema = z.union([
+	DateCursor,
+	DateCursor.extend({
+		s: z.enum(["frequency", "duration"]),
+		v: z.number().finite().nonnegative().nullable(),
+	}),
+])
+const GroupCursorSchema = z
+	.object({
+		g: z.enum(["latest", "count", "frequency"]),
+		h: z.number().int().nonnegative().nullable(),
+		v: z.number().finite(),
 	})
 	.strict()
 
@@ -66,28 +84,69 @@ function cmp(am: number, ai: string, bm: number, bi: string): number {
 	return ai < bi ? -1 : 1
 }
 
-export function encodeCursor(c: CursorValue): string {
-	return Buffer.from(JSON.stringify({ m: c.m, i: c.i }), "utf8").toString(
-		"base64url",
-	)
+/** Unknown values last for both directions. The original date/id order breaks ties. */
+export function compareRows(a: CursorValue, b: CursorValue): number {
+	if ("s" in a && "s" in b && a.v !== b.v) {
+		if (a.v === null) return 1
+		if (b.v === null) return -1
+		return a.s === "frequency" ? a.v - b.v : b.v - a.v
+	}
+	return cmp(a.m, a.i, b.m, b.i)
 }
 
-export function decodeCursor(s: string): CursorValue | null {
+export function encodeCursor(c: CursorValue | GroupCursor): string {
+	return Buffer.from(JSON.stringify(c), "utf8").toString("base64url")
+}
+
+/** Alternate orders retain only the requested page. A discarded match means another page. */
+export function rankedPage<K extends CursorValue | GroupCursor, T>(
+	limit: number,
+	cursor: K | null,
+	compare: (a: K, b: K) => number,
+) {
+	const page: { key: K; value: T }[] = []
+	let more = false
+	return {
+		offer(key: K, value: T) {
+			if (cursor && compare(key, cursor) <= 0) return
+			if (page.length === limit) {
+				more = true
+				if (compare(key, page[limit - 1]!.key) >= 0) return
+				page.pop()
+			}
+			let lo = 0
+			let hi = page.length
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1
+				if (compare(key, page[mid]!.key) < 0) hi = mid
+				else lo = mid + 1
+			}
+			page.splice(lo, 0, { key, value })
+		},
+		values: () => page.map(row => row.value),
+		nextCursor: () => (more ? encodeCursor(page[limit - 1]!.key) : null),
+	}
+}
+
+function cursorJson(s: string): unknown {
 	try {
 		if (typeof s !== "string") return null
 		if (s.length === 0 || s.length > RECORDINGS_CURSOR_MAX_LENGTH) return null
 		if (!/^[A-Za-z0-9_-]+$/.test(s)) return null
-		const json: unknown = JSON.parse(
-			Buffer.from(s, "base64url").toString("utf8"),
-		)
-		const r = CursorSchema.safeParse(json)
-		return r.success ? { m: r.data.m, i: r.data.i } : null
+		return JSON.parse(Buffer.from(s, "base64url").toString("utf8"))
 	} catch {
 		return null
 	}
 }
 
+export function decodeCursor(s: string): CursorValue | null {
+	return CursorSchema.safeParse(cursorJson(s)).data ?? null
+}
+
 const QUERY_KEYS = new Set([
+	"groupBy",
+	"groupHz",
+	"sort",
 	"limit",
 	"cursor",
 	"kind",
@@ -137,6 +196,10 @@ export function defaultInventoryQuery(): NormalisedQuery {
 	return {
 		limit: RECORDINGS_PAGE_LIMIT_DEFAULT,
 		cursor: null,
+		sort: "date",
+		groupSort: null,
+		groupCursor: null,
+		groupHz: null,
 		kind: null,
 		decoderId: null,
 		kept: null,
@@ -179,12 +242,46 @@ export function parseInventoryQuery(raw: unknown): NormalisedQuery | null {
 			return null
 		q.limit = n
 	}
+	const groupBy = get("groupBy")
+	const sort = get("sort")
+	const groupHz = get("groupHz")
+	if (groupBy !== undefined) {
+		if (groupBy !== "frequency" || groupHz !== undefined) return null
+		if (
+			sort !== undefined &&
+			sort !== "latest" &&
+			sort !== "count" &&
+			sort !== "frequency"
+		)
+			return null
+		q.groupSort = sort ?? "latest"
+	} else {
+		if (
+			sort !== undefined &&
+			sort !== "date" &&
+			sort !== "frequency" &&
+			sort !== "duration"
+		)
+			return null
+		q.sort = sort ?? "date"
+		if (groupHz !== undefined) {
+			const hz = groupHz === "unknown" ? groupHz : parseHz(groupHz)
+			if (hz == null) return null
+			q.groupHz = hz
+		}
+	}
 	const cursor = get("cursor")
 	if (cursor !== undefined) {
 		if (typeof cursor !== "string") return null
-		const c = decodeCursor(cursor)
-		if (!c) return null
-		q.cursor = c
+		if (q.groupSort !== null) {
+			const c = GroupCursorSchema.safeParse(cursorJson(cursor)).data
+			if (!c || c.g !== q.groupSort) return null
+			q.groupCursor = c
+		} else {
+			const c = decodeCursor(cursor)
+			if (!c || ("s" in c ? c.s : "date") !== q.sort) return null
+			q.cursor = c
+		}
 	}
 	const kind = get("kind")
 	if (kind !== undefined) {

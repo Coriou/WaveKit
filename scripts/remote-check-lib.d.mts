@@ -42,6 +42,7 @@ export interface ShardVerdict {
 
 export const SUMMARY_LINES: number
 export const TAIL_LINES: number
+export function stepLines(name: string, output: string): string[]
 export function tailLines(
 	output: string,
 	lines?: number,
@@ -83,6 +84,7 @@ export function trimMessage(
 	max?: number,
 	lines?: number,
 ): string
+export function vitestLogDurations(output: string): Record<string, number>
 export function parseVitestReport(
 	report: unknown,
 	root: string,

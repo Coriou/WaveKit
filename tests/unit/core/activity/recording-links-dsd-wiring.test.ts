@@ -62,6 +62,8 @@ function callLines(source: number): string[] {
 		slot,
 		sync("TLC"),
 		slot,
+		// Close the trailer even on the last call. This line-fed decoder has no timer.
+		sync("IDLE"),
 	]
 }
 

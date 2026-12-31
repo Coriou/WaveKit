@@ -142,12 +142,12 @@ describe("csdr live demod goldens", () => {
 			    ],
 			    "headers": {
 			      "headers": {
-			        "access-control-allow-origin": "*",
 			        "access-control-expose-headers": "X-Audio-Format, X-Sample-Rate, X-Channels, Retry-After",
 			        "cache-control": "no-cache, no-store",
 			        "connection": "keep-alive",
 			        "content-type": "application/octet-stream",
 			        "transfer-encoding": "chunked",
+			        "vary": "Origin",
 			        "x-audio-format": "s16le",
 			        "x-channels": "1",
 			        "x-sample-rate": "20000",
@@ -185,12 +185,12 @@ describe("csdr live demod goldens", () => {
 			    ],
 			    "headers": {
 			      "headers": {
-			        "access-control-allow-origin": "*",
 			        "access-control-expose-headers": "X-Audio-Format, X-Sample-Rate, X-Channels, Retry-After",
 			        "cache-control": "no-cache, no-store",
 			        "connection": "keep-alive",
 			        "content-type": "application/octet-stream",
 			        "transfer-encoding": "chunked",
+			        "vary": "Origin",
 			        "x-audio-format": "s16le",
 			        "x-channels": "1",
 			        "x-sample-rate": "25000",
@@ -228,12 +228,12 @@ describe("csdr live demod goldens", () => {
 			    ],
 			    "headers": {
 			      "headers": {
-			        "access-control-allow-origin": "*",
 			        "access-control-expose-headers": "X-Audio-Format, X-Sample-Rate, X-Channels, Retry-After",
 			        "cache-control": "no-cache, no-store",
 			        "connection": "keep-alive",
 			        "content-type": "application/octet-stream",
 			        "transfer-encoding": "chunked",
+			        "vary": "Origin",
 			        "x-audio-format": "s16le",
 			        "x-channels": "1",
 			        "x-sample-rate": "25000",

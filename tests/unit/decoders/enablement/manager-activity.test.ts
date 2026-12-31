@@ -1,6 +1,10 @@
 import { EventEmitter } from "node:events"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as disk from "../../../../src/core/scanner/store/atomic-write.js"
 import { PassThrough } from "node:stream"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import pino from "pino"
 import { DecoderManager } from "../../../../src/decoders/manager.js"
 import { DecoderRegistry } from "../../../../src/decoders/registry.js"
@@ -27,6 +31,7 @@ import {
 	resolveActivityPolicy,
 } from "../../../../src/decoders/enablement/activity-plan.js"
 import { planPlacements } from "../../../../src/decoders/enablement/placement.js"
+import { DsdMemory } from "../../../../src/decoders/enablement/dsd-memory.js"
 import {
 	DsdChannelTiers,
 	dsdNoSyncCooldownAfter,
@@ -48,15 +53,17 @@ const EPOCH = { sourceId: "rtl", engineId: "engine", epoch: 1 }
 const FAR = 466_225_000
 
 let manager: DecoderManager | undefined
-afterEach(async () => {
+async function stop() {
 	await manager?.destroy()
 	manager = undefined
 	vi.useRealTimers()
-})
+}
+afterEach(stop)
 
-function setup(withActivity = true, type = "multimon-ng") {
+function setup(withActivity = true, type = "multimon-ng", slots = 1) {
 	vi.useFakeTimers()
 	let mono = 0
+	let epoch = EPOCH
 	const sources = new FakeSources()
 	sources.caps.set("rtl", { ...iqCaps(RATE), centerFreq: CENTRE })
 	const instances = new Map<string, RateDecoder>()
@@ -159,15 +166,21 @@ function setup(withActivity = true, type = "multimon-ng") {
 			vfo: () =>
 				type === "dsd-fme" ? { sourceId: "rtl", frequencyHz: CENTRE } : null,
 			bandplanChannels: () =>
-				type === "dsd-fme" ? [CENTRE + 25_000, FAR] : [],
+				type !== "dsd-fme"
+					? []
+					: slots === 1
+						? [CENTRE + 25_000, FAR]
+						: [CENTRE + 25_000, CENTRE + 50_000, CENTRE + 75_000, FAR],
 			maxBandplanChannels: 4,
 			...(withActivity
 				? {
 						activity: {
 							port,
-							epochOf: (id: string) => (id === "rtl" ? EPOCH : null),
+							epochOf: (id: string) => (id === "rtl" ? epoch : null),
 							policy: resolveActivityPolicy(
-								type === "dsd-fme" ? { slots: { "dsd-fme": 1 } } : undefined,
+								type === "dsd-fme"
+									? { slots: { "dsd-fme": slots } }
+									: undefined,
 								EFFICIENCY_BUDGET_X64,
 								"x64",
 								8,
@@ -221,8 +234,9 @@ function setup(withActivity = true, type = "multimon-ng") {
 		batches,
 		batchTimes,
 		inputs,
-		notify: () => {
-			for (const l of listeners) l({ epoch: EPOCH, revision: 2 })
+		notify: (reset = false) => {
+			if (reset) epoch = { ...epoch, epoch: epoch.epoch + 1 }
+			for (const l of listeners) l({ epoch, revision: 2 })
 		},
 		listeners,
 		placements,
@@ -583,6 +597,59 @@ it.each([true, false])(
 	},
 )
 
+it.each([false, true])(
+	"two activity moves share one stop interval (second channel new=%s)",
+	async fresh => {
+		const f = setup(true, "dsd-fme", 2)
+		await f.m.startAll()
+		await f.advance(1_000)
+		const before = f.runningHz()
+		expect(before).toHaveLength(3)
+		const sites = [
+			CENTRE + 25_000,
+			CENTRE + 50_000,
+			CENTRE + 75_000,
+			FAR,
+		].filter(hz => !before.includes(hz))
+		const tiers = (f.m as unknown as { dsdChannelTiers: DsdChannelTiers })
+			.dsdChannelTiers
+		if (fresh) {
+			// The second channel reaches its 10 s evidence span as the first returns.
+			await f.advance(25_000)
+			f.heat.set(sites[1]!, { state: "hot", score: 101, live: true })
+			f.notify()
+			await f.advance(100)
+			await f.advance(9_900)
+		}
+		for (const hz of sites) {
+			if (!fresh || hz === sites[0])
+				tiers.noteSync(dsdTierKey("pager", "rtl", hz)!, f.mono() - 1_860_000)
+			f.heat.set(hz, { state: "hot", score: 101, live: true })
+		}
+		const victims = f.inputs
+			.at(-1)!
+			.activity!.incumbents.filter(i => !i.primary)
+		expect(victims).toHaveLength(2)
+		for (const victim of victims) {
+			const decoder = f.m.getDecoder(victim.key)!
+			const stop = decoder.stop.bind(decoder)
+			vi.spyOn(decoder, "stop").mockImplementationOnce(async () => {
+				await new Promise<void>(resolve => setTimeout(resolve, 1_000))
+				await stop()
+			})
+		}
+		f.notify()
+		await f.advance(100)
+		await f.advance(999)
+		expect(f.runningHz()).toEqual(before)
+		await f.advance(1)
+		const after = f.runningHz()
+		await f.advance(1_000)
+		expect(f.runningHz()).toEqual(expect.arrayContaining(sites))
+		expect(after).toEqual(expect.arrayContaining(sites))
+	},
+)
+
 it("renewed clean evidence keeps a dsd incumbent past its original deadline", async () => {
 	const f = setup(true, "dsd-fme")
 	await f.m.startAll()
@@ -871,4 +938,227 @@ describe("dsd-fme no-sync failures follow the source link (m1/m2)", () => {
 		noteSync.mockRestore()
 		noteFailure.mockRestore()
 	})
+})
+
+describe("digital channels across core restarts", () => {
+	const restart = 1_800_000_000_000
+	const hz = 466_175_000 // observed only, absent from the band plan
+	const checked = { protocol: "dmr", at: 1, crcErr: false, verified: true }
+	const nearby = hz + 6250
+	const hot = { state: "hot", score: 100, live: true } as const
+	const checkedAt = restart - 30_000
+	const binding = { decoderId: "pager", sourceId: "rtl" }
+	const proof = (hz: number) => ({ ...binding, hz, checkedAt })
+	const folder = async (...saved: number[]) => {
+		const dir = await mkdtemp(join(tmpdir(), "dsd-"))
+		onTestFinished(() => rm(dir, { recursive: true }))
+		const file = join(dir, "decoder-digital-memory.json")
+		const channels = saved.map(proof)
+		if (saved.length)
+			await writeFile(file, JSON.stringify({ version: 1, channels }))
+		return { dir, file }
+	}
+	const start = async (dir: string, at?: number, to = hz, now = restart) => {
+		const f = setup(true, "dsd-fme")
+		vi.setSystemTime(now)
+		await f.m.loadDigitalMemory(dir)
+		if (at !== undefined) {
+			f.port.observedCentres = () => [{ actualHz: at, candidateHz: to }]
+			f.heat.set(to, hot)
+		}
+		await f.m.startAll()
+		await f.advance(1000)
+		return f
+	}
+	const link = (f: ReturnType<typeof setup>, hz: number, verified = true) => {
+		const slot = f.inputs.at(-1)!.activity!.incumbents.find(i => !i.primary)!
+		expect(slot.hz).toBe(hz)
+		f.m.getDecoder(slot.key)!.emit("link", { ...checked, verified })
+	}
+	const learn = async (dir: string, verified = true, delay = 0) => {
+		const f = await start(dir, hz)
+		vi.setSystemTime(checkedAt + delay)
+		link(f, hz, verified)
+		if (delay) await f.advance(delay)
+		await stop()
+	}
+
+	it("places the proof on pass one, then yields to a late frame through the next dwell", async () => {
+		const { dir } = await folder()
+		const cold = await start(dir)
+		expect(cold.batches[0]![0]!.candidatesHz).not.toContain(hz)
+		expect(cold.runningHz()).not.toContain(hz)
+		await stop()
+		await learn(dir)
+		const f = await start(dir)
+		expect(f.batches[0]![0]!.candidatesHz[0]).toBe(hz)
+		const first = f.inputs.find(i => i.activity)!
+		expect(planPlacements(first).wanted.map(p => p.channelHz)).toContain(hz)
+		expect(first.activity!.recalled).toEqual([proof(hz)])
+		expect(first.activity!.tiers).toEqual([])
+		expect(f.runningHz()).toContain(hz)
+		f.port.observedCentres = () => [
+			{ actualHz: hz + 6000, candidateHz: nearby },
+		]
+		f.heat.set(nearby, hot)
+		for (const ms of [100, ACTIVITY_DWELL_MS + 100]) {
+			f.notify()
+			await f.advance(ms)
+			expect(f.runningHz()).toContain(nearby)
+			expect(f.runningHz()).not.toContain(hz)
+		}
+	})
+
+	it.each([3100, 6000, 6250, 9000, 25_000, FAR - hz])(
+		"preserves every cold-start placement with a measurement offset by %i Hz",
+		async offset => {
+			const { dir } = await folder()
+			const candidate = hz + Math.round(offset / 6250) * 6250
+			const cold = (await start(dir, hz + offset, candidate)).runningHz()
+			expect(cold).toContain(candidate)
+			await stop()
+			await learn(dir)
+			const f = await start(dir, hz + offset, candidate)
+			expect(f.runningHz()).toEqual(cold)
+			if (candidate !== hz)
+				expect(f.batches[0]![0]!.candidatesHz).not.toContain(hz)
+			expect(f.inputs.at(-1)!.activity!.tiers).toEqual([])
+		},
+	)
+
+	it("never duplicates the VFO and keeps the hot channel", async () => {
+		const { dir } = await folder(CENTRE + 100)
+		const empty = await start(dir)
+		expect(empty.batches[0]![0]!.candidatesHz).not.toContain(CENTRE + 100)
+		await stop()
+		const f = await start(dir, FAR, FAR)
+		expect(f.batches[0]![0]!.candidatesHz).not.toContain(CENTRE + 100)
+		expect(f.runningHz()).toEqual(expect.arrayContaining([CENTRE, FAR]))
+	})
+
+	it("keeps the same checked site through silence, epoch reset and both sites returning", async () => {
+		const a = { actualHz: hz + 250, candidateHz: hz }
+		const b = { actualHz: nearby - 250, candidateHz: nearby }
+		for (const saved of [[], [a.actualHz], [hz, nearby]]) {
+			const { dir, file } = await folder(...saved)
+			const f = await start(dir, nearby, nearby)
+			link(f, nearby)
+			await f.advance(100)
+			const baseline = [CENTRE, nearby]
+			expect(f.runningHz()).toEqual(baseline)
+			f.heat.clear()
+			await f.advance(900_000)
+			for (const phase of ["silence", "reset", "return"]) {
+				const centres = phase === "return" ? [a, b] : []
+				f.port.observedCentres = () => centres
+				for (const c of centres) f.heat.set(c.candidateHz, hot)
+				f.notify(phase === "reset")
+				await f.advance(100)
+				expect(f.inputs.at(-1)!.activity!.recalled).toBeUndefined()
+				expect(f.runningHz()).toEqual(baseline)
+			}
+			await stop()
+			const diskProofs = await readFile(file, "utf8")
+			for (const channel of [...saved, nearby])
+				expect(diskProofs).toContain(`"hz":${channel}`)
+		}
+	})
+
+	it.each(["expired", "future", "corrupt", "schema", "newer", "unchecked"])(
+		"ignores %s evidence",
+		async kind => {
+			const { dir, file } = await folder()
+			await learn(dir, kind !== "unchecked")
+			const newer = '{"version":2}'
+			if (kind === "corrupt") await writeFile(file, "{")
+			if (kind === "newer") await writeFile(file, newer)
+			if (kind === "schema")
+				await writeFile(file, '{"version":1,"channels":[{}]}')
+			let wall = restart
+			if (kind === "expired") wall += 21_600_000 - 30_000
+			if (kind === "future") wall -= 60_000
+			const f = await start(dir, undefined, hz, wall)
+			expect(f.runningHz()).not.toContain(hz)
+			expect(f.inputs.at(-1)!.activity!.tiers).toEqual([])
+			if (kind === "newer") {
+				await stop()
+				await learn(dir)
+				expect(await readFile(file, "utf8")).toBe(newer)
+			}
+		},
+	)
+
+	const memoryWriter = () => {
+		vi.useFakeTimers()
+		vi.setSystemTime(restart)
+		const write = vi.spyOn(disk, "atomicWrite").mockResolvedValue(undefined)
+		onTestFinished(() => {
+			write.mockRestore()
+		})
+		const memory = new DsdMemory(
+			".",
+			pino({ level: "silent" }),
+			() => Date.now() - restart,
+		)
+		const note = (at = hz) => {
+			const key = dsdTierKey(binding.decoderId, binding.sourceId, at)!
+			memory.note(key, { ...proof(at), checkedAt: Date.now() })
+		}
+		return { memory, write, note }
+	}
+
+	it("checkpoints steady syncs every five minutes and saves the last sync on close", async () => {
+		const { memory, write, note } = memoryWriter()
+		note()
+		await vi.advanceTimersByTimeAsync(15_000)
+		expect(write).toHaveBeenCalledOnce()
+		for (let i = 0; i < 20; i++) {
+			note()
+			expect(write).toHaveBeenCalledOnce()
+			await vi.advanceTimersByTimeAsync(15_000)
+		}
+		expect(write).toHaveBeenCalledTimes(2)
+		expect(write.mock.calls[1]![1]).toContain(String(restart + 300_000))
+		note()
+		await memory.close()
+		expect(write).toHaveBeenCalledTimes(3)
+		expect(write.mock.calls[2]![1]).toContain(String(restart + 315_000))
+	})
+
+	it("saves a move within one tier and a removal ahead of pending renewals", async () => {
+		const { memory, write, note } = memoryWriter()
+		note()
+		await vi.advanceTimersByTimeAsync(15_000)
+		note()
+		note(hz + 1)
+		await vi.advanceTimersByTimeAsync(15_000)
+		expect(write).toHaveBeenCalledTimes(2)
+		expect(write.mock.calls[1]![1]).toContain(`"hz":${hz + 1}`)
+		note(hz + 1)
+		memory.dropSource(binding.sourceId)
+		await vi.advanceTimersByTimeAsync(15_000)
+		expect(write).toHaveBeenCalledTimes(3)
+		expect(write.mock.calls[2]![1]).toContain('"channels":[]')
+		await memory.close()
+		expect(write).toHaveBeenCalledTimes(3)
+	})
+
+	it.each([0, 15_000])(
+		"survives disk full after %i ms, retrying periodic failures on shutdown",
+		async delay => {
+			const { dir, file } = await folder()
+			await learn(dir)
+			const before = await readFile(file, "utf8")
+			const write = vi.spyOn(disk, "atomicWrite")
+			write.mockRejectedValueOnce({ code: "ENOSPC" })
+			onTestFinished(() => {
+				write.mockRestore()
+			})
+			await learn(dir, true, delay)
+			expect(write).toHaveBeenCalledTimes(delay ? 2 : 1)
+			const saved = await readFile(file, "utf8")
+			if (delay) expect(saved).toContain(String(checkedAt + delay))
+			else expect(saved).toBe(before)
+		},
+	)
 })

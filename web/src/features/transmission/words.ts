@@ -21,7 +21,7 @@ import { readTone } from "./contract.ts"
 /** Why the recorder kept a file (its finish reason code). */
 export const KEPT_BY_WORDS: Readonly<Record<string, string>> = {
 	"own-tone": "Speech heard over a tone",
-	final: "Classed as FM voice when it ended",
+	final: "Classed as analog FM when it ended",
 	"prior-none": "Kept at once: nothing was known about this channel yet",
 	"joined-decode": "A decode of this signal was heard with it",
 	content: "Its sound measured as speech",
@@ -426,8 +426,9 @@ function wordField(
 }
 
 /**
- * A kept recording's Activity record as the detail shows it: the channel on its raster, when its transmission
- * started, how long the file is and when it was kept. The record holds no start of the file itself: its
+ * A kept recording's Activity record as the detail shows it: the channel on its raster, when the signal began and
+ * how long it lasted, and when it was kept. A record without its signal's timing (an older core) says when its
+ * transmission started and how long the file is instead. It holds no start of the file itself: its
  * observationStartedAt is the transmission's (a second over or a later part of the same session shares it), so it
  * is labelled as such and never passed off as the file's. Ids, the measured Hz and the ISO times are expert data
  * (recordingChangeDetails).
@@ -441,26 +442,37 @@ export function recordingChangeFields(
 			"Channel",
 			channelText(p.channel?.frequencyHz ?? p.frequencyHz),
 		),
+		...(p.signal
+			? wordField("started", "Started", startText(p.signal.startedAt))
+			: wordField(
+					"transmissionStarted",
+					TRANSMISSION_STARTED,
+					startText(p.observationStartedAt),
+				)),
 		...wordField(
-			"transmissionStarted",
-			TRANSMISSION_STARTED,
-			startText(p.observationStartedAt),
+			"duration",
+			"Duration",
+			durationWords(p.signal?.durationMs ?? p.durationMs),
 		),
-		...wordField("duration", "Duration", durationWords(p.durationMs)),
 		...wordField("kept", "Kept at", startText(p.finalizedAt)),
 	]
 }
 
 /** The same from the list's row alone (before or without its stored record). */
 export function recordingRowFields(s: ActivitySummary): DecodeField[] {
-	const ms =
-		s.recording?.durationMs ?? s.fields.find(f => f.key === "durationMs")?.value
+	const field = (key: string) => s.fields.find(f => f.key === key)?.value
+	const signal = field("signalDurationMs")
+	const ms = signal ?? s.recording?.durationMs ?? field("durationMs")
 	return [
 		...wordField(
 			"channel",
 			"Channel",
 			channelText(s.channel?.frequencyHz ?? s.frequencyHz),
 		),
+		// with its signal's timing, the row's producedAt is when the signal began
+		...(typeof signal === "number"
+			? wordField("started", "Started", startText(s.producedAt))
+			: []),
 		...wordField(
 			"duration",
 			"Duration",
@@ -494,8 +506,8 @@ export function recordingChangeText(change: string | null | undefined): string {
 
 /**
  * The expert Details of a kept recording's record, in a fixed order, the important first: what happened, the
- * channel's exact frequency and the measured one in MHz, the times on the chosen clock with UTC under them and
- * the duration in words (as Transmission's Details), then every id, labelled, as code.
+ * channel's exact frequency and the measured one in MHz, the times on the chosen clock with UTC under them, how
+ * long the signal lasted (when the record says) and the file's own length in words (as Transmission's Details), then every id, labelled, as code.
  */
 export function recordingChangeDetails(
 	p: RecordingChangePayload,
@@ -528,9 +540,15 @@ export function recordingChangeDetails(
 			"Measured",
 			p.frequencyHz !== null ? measuredText(p.frequencyHz, channelHz) : null,
 		),
+		...(p.signal ? time("Started", p.signal.startedAt) : []),
 		...time(TRANSMISSION_STARTED, p.observationStartedAt),
 		...time("Kept", p.finalizedAt),
-		...word("Duration", durationWords(p.durationMs)),
+		...(p.signal
+			? [
+					...word("Duration", durationWords(p.signal.durationMs)),
+					...word("File length", durationWords(p.durationMs)),
+				]
+			: word("Duration", durationWords(p.durationMs))),
 		...code("Recording", p.recordingId),
 		...code("Receiver", p.sourceId),
 		...code("Discovery", p.discoveryId),

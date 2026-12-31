@@ -24,6 +24,7 @@
  * malformed discovery or trial is dropped while the rest loads. Nothing is logged with ids,
  * protocols or frequencies.
  */
+import { TRIAL_MEMORY_VERSION } from "../state-versions.js"
 import { readFile, stat } from "node:fs/promises"
 import { z } from "zod"
 import type { Logger } from "../../utils/logger.js"
@@ -115,7 +116,7 @@ const EntrySchema = z
 	)
 const FileSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(TRIAL_MEMORY_VERSION),
 		discoveries: z.record(z.string(), z.unknown()),
 	})
 	.strict()
@@ -178,6 +179,8 @@ export interface TrialMemoryDeps {
 	dir?: string
 	logger?: Logger
 	now: () => number
+	/** Checked before each write, including one delayed behind a slow disk. */
+	canWrite?: () => boolean
 	/** Debounce timer (tests inject). */
 	setTimer?: (fn: () => void, ms: number) => { unref?: () => void }
 	clearTimer?: (handle: unknown) => void
@@ -187,7 +190,8 @@ export class TrialMemory {
 	/** Insertion order = least recently updated first. */
 	private readonly byDiscovery = new Map<string, TrialMemoryEntry[]>()
 	private timer: unknown = null
-	private writing: Promise<void> = Promise.resolve()
+	private writing: Promise<void> | null = null
+	private dirty = false
 	private loaded = false
 
 	constructor(private readonly deps: TrialMemoryDeps) {}
@@ -331,7 +335,7 @@ export class TrialMemory {
 
 	serialize(): string {
 		return JSON.stringify({
-			version: 1,
+			version: TRIAL_MEMORY_VERSION,
 			discoveries: Object.fromEntries(this.byDiscovery),
 		})
 	}
@@ -343,8 +347,12 @@ export class TrialMemory {
 				this.timer,
 			)
 			this.timer = null
-			this.write()
+			this.dirty = true
 		}
+		this.write()
+		await this.writing
+		// Nothing runs after a shutdown flush, so one failed write gets one more try.
+		this.write()
 		await this.writing
 	}
 
@@ -354,6 +362,7 @@ export class TrialMemory {
 			this.deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms))
 		const handle = set(() => {
 			this.timer = null
+			this.dirty = true
 			this.write()
 		}, TRIAL_MEMORY_WRITE_DELAY_MS)
 		handle.unref?.()
@@ -363,13 +372,29 @@ export class TrialMemory {
 	private write(): void {
 		const dir = this.deps.dir
 		// Never overwrite the file before it was read (it would lose the remembered outcomes).
-		if (dir === undefined || !this.loaded) return
-		const body = this.serialize()
-		this.writing = this.writing
-			.then(() => atomicWrite(`${dir}/${TRIAL_MEMORY_FILE}`, body))
-			.catch(() => {
-				this.deps.logger?.warn("Writing the trial memory failed")
-			})
+		if (dir === undefined || !this.loaded || this.writing || !this.dirty) return
+		// Expired timers while blocked leave only a dirty bit. Serialize the
+		// latest state once the previous body has been released.
+		this.writing = Promise.resolve().then(async () => {
+			try {
+				while (this.dirty) {
+					if (this.deps.canWrite?.() === false) return
+					this.dirty = false
+					try {
+						await atomicWrite(`${dir}/${TRIAL_MEMORY_FILE}`, this.serialize())
+					} catch {
+						this.deps.logger?.warn("Writing the trial memory failed")
+						if (!this.dirty) {
+							// Retry on the next change or flush, never in a tight loop.
+							this.dirty = true
+							return
+						}
+					}
+				}
+			} finally {
+				this.writing = null
+			}
+		})
 	}
 }
 

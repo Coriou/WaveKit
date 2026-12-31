@@ -63,6 +63,32 @@ describe("the bins a pixel shows", () => {
 		)
 	})
 
+	it("reuses trace pairs across lines and drops clipped columns without leaving stale coordinates", () => {
+		const full = viewSpans(params().map, TEX, 4)
+		const points = tracePoints([0, 0, 0, 0], full, params(), 4)
+		const pairs = points.slice()
+		const row = [255, 0, 255, 0]
+		const changed = params({ tracePx: 80 })
+		expect(tracePoints(row, full, changed, 4, points)).toBe(points)
+		points.forEach((point, i) => expect(point).toBe(pairs[i]))
+		expect(points).toEqual([
+			[0.5, 0],
+			[1.5, 80],
+			[2.5, 0],
+			[3.5, 80],
+		])
+
+		const clipped = viewSpans({ offset: -0.25, scale: 1, limit: 0.5 }, TEX, 4)
+		tracePoints(row, clipped, changed, 4, points)
+		expect(points).toEqual([
+			[1.5, 0],
+			[2.5, 0],
+		])
+		expect(points[0]).toBe(pairs[0])
+		tracePoints(row, full, changed, 4, points)
+		expect(points).toEqual(tracePoints(row, full, changed, 4))
+	})
+
 	it("has no bin where the view runs past the row", () => {
 		const wide = viewSpans({ offset: -0.25, scale: 1, limit: 4 / TEX }, TEX, 4)
 		// two bins per pixel: the middle pixels cover bins 0-1 and 2-3, the outer ones none
@@ -264,6 +290,19 @@ describe("Canvas2dRenderer", () => {
 		).toBe(2)
 		expect(repaints(() => t.renderer.resize(4, 200), zoomed)).toBe(2)
 		expect(t.images()).toBe(1)
+	})
+
+	it("patches one waterfall offset without shifting the other rows", () => {
+		const t = ready()
+		const row = Uint8Array.from([10, 20, 30, 40])
+		t.renderer.uploadRow(0, row, 4)
+		t.renderer.uploadRow(1, row, 4)
+		t.renderer.uploadRowOffsets(new Float32Array([-1, -2, 0, 0]))
+		t.renderer.uploadRowOffsets(new Float32Array([0]), 1)
+		t.renderer.draw(params({ tracePx: 0, newest: 1, filled: 2 }))
+		expect(t.calls).toContain("row 0: 10,20,30,40")
+		// The shifted row's last pixel is transparent, so its red byte is immaterial.
+		expect(t.calls.some(c => c.startsWith("row 1: 20,30,40,"))).toBe(true)
 	})
 
 	it("draws nothing but the clear before the first row", () => {

@@ -179,11 +179,14 @@ export interface SpectrumPersistence {
 	 * false: unverified (the default; untracked and legacy state never qualifies).
 	 */
 	engineTrusted?(sourceId: string, state: EngineState): boolean
+	/** False means a write gate refused the save. The history still needs writing. */
 	writeOccupancy(
 		sourceId: string,
 		s: OccupancyState,
 		generation?: number,
-	): Promise<void>
+	): Promise<void | false>
+	/** Retry receiver exports and adoptions even when occupancy has not changed. */
+	retryPending?(sourceId: string): void
 	loadOccupancy(sourceId: string): Promise<OccupancyState | null>
 	/** The binding generation of a source's learned state (per-receiver persistence only). */
 	generation?(sourceId: string): number
@@ -209,8 +212,13 @@ export interface SpectrumServiceDeps {
 	hostCentre?: HostCentreReader
 	/** Test seam: production omits it. */
 	createHost?: SpectrumEngineDeps["createHost"]
-	/** Called for every new engine instance before it starts (the probe pool's stream watch, Task 34). */
-	engineCreated?: (sourceId: string, engine: SpectrumEngine) => void
+	/** Subscribe before start. The returned cleanup runs after stop, including a failed start. */
+	engineCreated?: (
+		sourceId: string,
+		engine: SpectrumEngine,
+	) => void | (() => void)
+	/** Last consumer or failed engine, after synthetic closes. Shutdown drains separately. */
+	engineRemoved?: (engine: SpectrumEngine) => void
 	/** Opt-in worker stage profile forwarded to each engine. Absent: no profile. */
 	profile?: { sampleEvery: number }
 	/**
@@ -403,6 +411,7 @@ interface ClientState {
 
 interface Entry {
 	failed?: boolean
+	detach?: () => void
 	engine: SpectrumEngine
 	jobs: Set<string>
 	displays: Set<string>
@@ -430,6 +439,12 @@ export class SpectrumService extends EventEmitter {
 	private readonly opening = new Map<string, Promise<SpectrumEngine>>()
 	private readonly closing = new Map<string, Promise<void>>()
 	private readonly histories = new Map<string, OccupancyHistory>()
+	// A replacement may be a held export that never reached disk. Only a load or
+	// successful write marks this particular history and binding as saved.
+	private readonly savedOccupancy = new WeakMap<
+		OccupancyHistory,
+		{ revision: number; generation: number | undefined }
+	>()
 	private readonly errors = new Map<string, string>()
 	private readonly clients = new Map<string, ClientState>()
 	/** M2: last default key seen by syncDefault(). */
@@ -470,6 +485,7 @@ export class SpectrumService extends EventEmitter {
 		this.stopping = false
 		for (const sourceId of this.eligibleSources()) {
 			const history = new OccupancyHistory()
+			const generation = this.deps.persistence.generation?.(sourceId)
 			const raw = await this.deps.persistence
 				.loadOccupancy(sourceId)
 				.catch(() => null)
@@ -483,12 +499,13 @@ export class SpectrumService extends EventEmitter {
 					"Occupancy history had another bucket size; starting fresh",
 				)
 			this.histories.set(sourceId, history)
+			this.savedOccupancy.set(history, { revision: history.revision, generation })
 		}
 		this.deps.sources.on("source-removed", this.onSourceRemoved)
 		this.deps.sources.on("connected", this.onSourceConnected)
 	}
 
-	async stop(): Promise<void> {
+	async stop(onDrained?: (engine: SpectrumEngine) => void): Promise<void> {
 		this.stopping = true
 		this.deps.sources.off("source-removed", this.onSourceRemoved)
 		this.deps.sources.off("connected", this.onSourceConnected)
@@ -503,15 +520,25 @@ export class SpectrumService extends EventEmitter {
 		await Promise.allSettled([...this.opening.values()])
 		await Promise.allSettled([...this.closing.values()])
 		for (const [sourceId, entry] of [...this.entries]) {
-			this.entries.delete(sourceId)
-			await this.stopEngine(sourceId, entry, {
-				reemitStop: entry.jobs.size > 0,
-			})
+			// Final worker reports and synthetic closes still need this engine's
+			// identity. New acquisitions are already sealed by stopping.
+			try {
+				await this.stopEngine(
+					sourceId,
+					entry,
+					{
+						reemitStop: entry.jobs.size > 0,
+					},
+					onDrained,
+				)
+			} finally {
+				this.entries.delete(sourceId)
+			}
 		}
 		await this.persistOccupancy()
 	}
 
-	/** Engine state of running engines and every occupancy history (maintenance, every 5 min). */
+	/** Engine state of running engines and changed occupancy histories (maintenance, every 5 min). */
 	async persist(): Promise<void> {
 		for (const [sourceId, entry] of this.entries) {
 			// Captured before the export: a receiver switch meanwhile drops the write.
@@ -895,7 +922,8 @@ export class SpectrumService extends EventEmitter {
 			)
 			this.emit("fatal", sourceId, err)
 		})
-		this.deps.engineCreated?.(sourceId, engine)
+		const detach = this.deps.engineCreated?.(sourceId, engine)
+		if (detach) entry.detach = detach
 		try {
 			await engine.start()
 		} catch (err) {
@@ -907,7 +935,10 @@ export class SpectrumService extends EventEmitter {
 				"Spectrum engine failed to start",
 			)
 			// Undo any partial setup (branch, listeners, host).
-			void engine.stop().catch(() => undefined)
+			void engine
+				.stop()
+				.finally(() => this.detachEngine(entry))
+				.catch(() => undefined)
 			throw err
 		}
 		// Always on, also without display clients: the scanner reads summary bins (PSD evidence,
@@ -919,6 +950,19 @@ export class SpectrumService extends EventEmitter {
 		if (!this.histories.has(sourceId))
 			this.histories.set(sourceId, new OccupancyHistory())
 		return engine
+	}
+
+	private detachEngine(entry: Entry): void {
+		const { detach } = entry
+		delete entry.detach
+		try {
+			detach?.()
+		} catch (err) {
+			this.log.warn(
+				{ err, sourceId: entry.engine.sourceId },
+				"Detaching spectrum engine listeners failed",
+			)
+		}
 	}
 
 	/** Stops a consumer-less entry through `closing`, so an acquire of the source waits for it. */
@@ -941,6 +985,7 @@ export class SpectrumService extends EventEmitter {
 		sourceId: string,
 		entry: Entry,
 		opts: { reemitStop: boolean },
+		onDrained?: (engine: SpectrumEngine) => void,
 	): Promise<void> {
 		let state: EngineState | null = null
 		const generation = this.deps.persistence.generation?.(sourceId)
@@ -949,9 +994,18 @@ export class SpectrumService extends EventEmitter {
 		} catch (err) {
 			this.log.warn({ err, sourceId }, "Stopping a spectrum engine failed")
 		} finally {
+			this.detachEngine(entry)
 			if (opts.reemitStop)
 				this.emit("stream", sourceId, entry.engine.accounting().stream, "stop")
+			if (this.entries.get(sourceId) !== entry)
+				try {
+					this.deps.engineRemoved?.(entry.engine)
+				} catch (err) {
+					this.log.warn({ err, sourceId }, "Engine removal hook failed")
+				}
 		}
+		if (onDrained && !entry.failed && entry.engine.reportsDrained())
+			onDrained(entry.engine)
 		if (state)
 			await this.deps.persistence
 				.writeEngine(sourceId, state, generation)
@@ -959,21 +1013,41 @@ export class SpectrumService extends EventEmitter {
 					this.log.warn({ err, sourceId }, "Engine state write failed"),
 				)
 		const history = this.histories.get(sourceId)
-		if (history)
-			await this.deps.persistence
-				.writeOccupancy(sourceId, history.exportState(), generation)
-				.catch((err: unknown) =>
-					this.log.warn({ err, sourceId }, "Occupancy write failed"),
-				)
+		if (history) await this.saveOccupancy(sourceId, history, generation)
 	}
 
 	private async persistOccupancy(): Promise<void> {
+		const persistence = this.deps.persistence
 		for (const [sourceId, history] of this.histories) {
-			await this.deps.persistence
-				.writeOccupancy(sourceId, history.exportState())
-				.catch((err: unknown) =>
-					this.log.warn({ err, sourceId }, "Occupancy write failed"),
-				)
+			const generation = persistence.generation?.(sourceId)
+			const saved = this.savedOccupancy.get(history)
+			if (
+				saved?.revision === history.revision &&
+				saved.generation === generation
+			) {
+				persistence.retryPending?.(sourceId)
+				continue
+			}
+			await this.saveOccupancy(sourceId, history, generation)
+		}
+	}
+
+	private async saveOccupancy(
+		sourceId: string,
+		history: OccupancyHistory,
+		generation: number | undefined,
+	): Promise<void> {
+		const revision = history.revision
+		try {
+			const written = await this.deps.persistence.writeOccupancy(
+				sourceId,
+				history.exportState(),
+				generation,
+			)
+			if (written !== false)
+				this.savedOccupancy.set(history, { revision, generation })
+		} catch (err) {
+			this.log.warn({ err, sourceId }, "Occupancy write failed")
 		}
 	}
 

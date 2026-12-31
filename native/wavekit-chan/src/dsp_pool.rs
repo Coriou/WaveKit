@@ -2,8 +2,8 @@
 //!
 //! Each job is one channel's engine plus its output buffers, moved to whichever thread runs it
 //! and moved back. A job runs every block in order and on one thread at a time, so its output is
-//! the same bytes as the serial loop's (same instructions, same order; nothing is shared between
-//! channels). The calling thread works through the queue too, so a helper that is slow to wake on
+//! the same bytes as the serial loop's. Channels sharing a coarse IQ prefix read one immutable
+//! result per block. The calling thread works through the queue too, so a helper slow to wake on
 //! a loaded host usually costs little; a helper descheduled while it holds a claimed job still
 //! delays the block until it runs again.
 //!

@@ -114,7 +114,7 @@ async function setup(protectedMode: boolean) {
 		storeFile,
 		app: server.getApp(),
 		authorized: { host, authorization: `Bearer ${token}` },
-		anonymous: { host },
+		anonymous: { host: protectedMode ? host : "receiver.local" },
 	}
 }
 
@@ -182,7 +182,7 @@ describe("band-plan routes mounted by ApiServer", () => {
 			const response = await env.app.inject({
 				method: write.method,
 				url: write.url,
-				headers: { ...env.anonymous, origin },
+				headers: { ...env.anonymous, origin: "http://receiver.local" },
 				payload: write.body,
 			})
 			expect(response.statusCode).toBe(404)

@@ -403,6 +403,18 @@ describe("channel requests (addendum §1, §2)", () => {
 		)
 	})
 
+	it("mixes a raw absolute channel to DC using the capture centre", () => {
+		const options = { channelHz: 162_100_000, offsetHz: -10_000 }
+		expect(pipelineOf(make("multimon-ng", options))).toBe(
+			pipelineOf(make("multimon-ng", { offsetHz: 100_000 })),
+		)
+		expect(() =>
+			pipelineOf(
+				make("multimon-ng", { ...options, inputCenterFreq: undefined }),
+			),
+		).toThrow(/capture centre/)
+	})
+
 	it("absorbs offsetHz into the channel centre (delta E7)", () => {
 		const options = { offsetHz: 6000 }
 		const raw = pipelineOf(make("dsd-fme", options))

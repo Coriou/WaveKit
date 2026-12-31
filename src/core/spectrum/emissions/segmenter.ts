@@ -53,13 +53,14 @@ export interface SegmentOptions {
 	channelEdges?: number[]
 	/**
 	 * Sidebands: a piece more than `db` below a neighbour whose peak is within
-	 * `reachBins` merges into it whatever the valley between them (modulation sidebands and
-	 * close splatter of one carrier stay with it; the raster cap does not apply). Absent: off.
+	 * `reachBins` merges into it (modulation sidebands and close splatter), except for
+	 * a distinct peak across a channel edge beside a narrow line (resolvedBesideLine).
+	 * Absent: off.
 	 */
 	sideband?: { db: number; reachBins: number }
 	/**
 	 * One-channel rule: two pieces whose peaks are closer than the channel limit are one
-	 * emitter whatever the valley between them, such as the two lobes of an FSK carrier cut by
+	 * emitter (same exception as sidebands), such as the two lobes of an FSK carrier cut by
 	 * a raster edge it does not follow. The limit is `perBin[peak]` (the smaller of the two
 	 * peaks' values; 0 = off there) when given, else `minPeakBins`. Absent: off.
 	 */
@@ -100,16 +101,6 @@ export function segment(
 ): Segment[] {
 	const edges = [...opts.rasterBinEdges].sort((a, b) => a - b)
 	const out: Segment[] = []
-	const rules: MergeRules | undefined =
-		opts.channelEdges !== undefined ||
-		opts.sideband !== undefined ||
-		opts.channel !== undefined
-			? {
-					edges: opts.channelEdges ?? [],
-					...(opts.sideband ? { sideband: opts.sideband } : {}),
-					...(opts.channel ? { channel: opts.channel } : {}),
-				}
-			: undefined
 	for (const [start, end] of findRuns(on, opts)) {
 		const cuts = opts.dipSplit
 			? mergeCuts(
@@ -118,7 +109,7 @@ export function segment(
 				)
 			: edges
 		const pieces = splitAtEdges(start, end, cuts, on, powerDb)
-		for (const piece of mergeSkirts(pieces, powerDb, opts.skirtDb, rules)) {
+		for (const piece of mergeSkirts(pieces, powerDb, opts)) {
 			out.push(finish(piece, powerDb, floorDb, opts))
 		}
 	}
@@ -350,27 +341,79 @@ function valleyBetween(a: number, b: number, powerDb: Float32Array): number {
 	return v
 }
 
-/** Split rules for `mergeSkirts` (all optional; absent = the pre-amendment 10 merge). */
-interface MergeRules {
-	edges: readonly number[]
-	sideband?: SegmentOptions["sideband"]
-	channel?: SegmentOptions["channel"]
-}
+export type MergeRules = Pick<
+	SegmentOptions,
+	"channelEdges" | "channel" | "sideband" | "skirtDb"
+>
 
 /** True when `p` cannot stand on its own next to the stronger neighbour `q`. */
 function isSkirtOf(
 	p: Piece,
 	q: Piece,
 	powerDb: Float32Array,
-	skirtDb: number,
-	rules?: MergeRules,
+	rules: MergeRules,
 ): boolean {
-	// One-channel rule: equal peaks join too (two FSK lobes are usually within 1 dB).
-	if (isSameChannel(p, q, rules?.channel)) return true
+	// A resolved neighbour must stay separate as its level crosses the sideband
+	// threshold. Apply the same geometry to the one-channel merge, even at parity.
+	if (
+		isSameChannel(p, q, rules.channel) ||
+		isSidebandOf(p, q, rules.sideband)
+	) {
+		return !resolvedBesideLine(
+			p.peakBin,
+			p.peakDb,
+			q.peakBin,
+			q.peakDb,
+			powerDb,
+			rules,
+		)
+	}
 	if (q.peakDb <= p.peakDb) return false
-	if (isSidebandOf(p, q, rules?.sideband)) return true
 	const prominence = p.peakDb - valleyBetween(p.peakBin, q.peakBin, powerDb)
-	return prominence < PROMINENCE_DB || q.peakDb - p.peakDb > skirtDb
+	return prominence < PROMINENCE_DB || q.peakDb - p.peakDb > rules.skirtDb
+}
+
+/**
+ * A narrow line at b can bridge the gap to a weaker station at a. The tracker
+ * applies the same test to measured power across a masked gap.
+ * Require peaks across a coarse edge at least 3/4 of the one-channel limit apart
+ * (0.6 channel), with twice the usual prominence. Three bins either side of a
+ * Hann line are well outside its main lobe. Keep broad shoulders and symmetric
+ * modulation sidebands together, allowing a bin of rounding at the reflection.
+ */
+export function resolvedBesideLine(
+	a: number,
+	peakDb: number,
+	b: number,
+	lineDb: number,
+	powerDb: Float32Array,
+	rules: MergeRules,
+): boolean {
+	const limits = rules.channel?.perBin
+	const edges = rules.channelEdges
+	if (
+		!limits ||
+		!edges?.length ||
+		!rules.sideband ||
+		Math.abs(a - b) > rules.sideband.reachBins ||
+		lineDb - peakDb > rules.skirtDb
+	)
+		return false
+	const limit = Math.min(limits[a] ?? 0, limits[b] ?? 0)
+	if (!limit || Math.abs(a - b) < Math.max(6, 0.75 * limit)) return false
+	if (!crossesEdge(Math.min(a, b), Math.max(a, b) + 1, edges)) return false
+	// An out-of-band comparison cannot establish an independent peak.
+	const mirror = 2 * b - a
+	if (mirror < 1 || mirror + 1 >= powerDb.length) return false
+	const drop = 2 * PROMINENCE_DB
+	if (
+		!(powerDb[b - 3]! <= lineDb - drop) ||
+		!(powerDb[b + 3]! <= lineDb - drop)
+	)
+		return false
+	for (let i = mirror - 1; i <= mirror + 1; i++)
+		if (!(powerDb[i]! <= peakDb - drop)) return false
+	return valleyBetween(a, b, powerDb) <= peakDb - drop
 }
 
 /** `p` peaks within one channel of the not weaker `q` (`SegmentOptions.channel`). */
@@ -405,18 +448,19 @@ function isSidebandOf(
  * (`p` within `skirtDb` of `q`, neither its sideband nor in its channel) whose merged span
  * would hold a coarse channel edge.
  */
-function capped(
-	p: Piece,
-	q: Piece,
-	skirtDb: number,
-	rules?: MergeRules,
+function capped(p: Piece, q: Piece, rules: MergeRules): boolean {
+	const edges = rules.channelEdges
+	if (!edges?.length || q.peakDb - p.peakDb > rules.skirtDb) return false
+	if (isSidebandOf(p, q, rules.sideband)) return false
+	if (isSameChannel(p, q, rules.channel)) return false
+	return crossesEdge(Math.min(p.start, q.start), Math.max(p.end, q.end), edges)
+}
+
+function crossesEdge(
+	lo: number,
+	hi: number,
+	edges: readonly number[],
 ): boolean {
-	const edges = rules?.edges ?? []
-	if (edges.length === 0 || q.peakDb - p.peakDb > skirtDb) return false
-	if (isSidebandOf(p, q, rules?.sideband)) return false
-	if (isSameChannel(p, q, rules?.channel)) return false
-	const lo = Math.min(p.start, q.start)
-	const hi = Math.max(p.end, q.end)
 	// First edge > lo (sorted): binary search.
 	let a = 0
 	let b = edges.length
@@ -431,8 +475,7 @@ function capped(
 function mergeSkirts(
 	pieces: Piece[],
 	powerDb: Float32Array,
-	skirtDb: number,
-	rules?: MergeRules,
+	rules: MergeRules,
 ): Piece[] {
 	const list = [...pieces]
 	for (;;) {
@@ -446,12 +489,12 @@ function mergeSkirts(
 			const right = list[i + 1]
 			const failsLeft =
 				left !== undefined &&
-				isSkirtOf(p, left, powerDb, skirtDb, rules) &&
-				!capped(p, left, skirtDb, rules)
+				isSkirtOf(p, left, powerDb, rules) &&
+				!capped(p, left, rules)
 			const failsRight =
 				right !== undefined &&
-				isSkirtOf(p, right, powerDb, skirtDb, rules) &&
-				!capped(p, right, skirtDb, rules)
+				isSkirtOf(p, right, powerDb, rules) &&
+				!capped(p, right, rules)
 			if (!failsLeft && !failsRight) continue
 			weakest = p.peakDb
 			mergeAt = i

@@ -165,10 +165,11 @@ export const DSD_MAX_TIERS = DSD_MAX_DEMOTIONS
 /**
  * A dsd-fme activity victim is sent SIGTERM and, when it has not exited,
  * SIGKILL after DSD_VICTIM_STOP_KILL_MS = 1,000 ms (the default stop waits
- * 5,000 ms). Its replacement starts after that exit, so a live reclaim
- * reaches its first checked sync within the 250 ms notice + 100 ms
- * coalesce + plan + <= 1,000 ms exit + <= 1,000 ms spawn + 360 ms superframe
- * <= ~2.7 s, inside a 3 s burst.
+ * 5,000 ms). Victims of one pass stop together before replacements start.
+ * The 2.71 s budget assumes 250 ms notice + 100 ms coalescing + 1 s to exit
+ * + 1 s to start listening + a 360 ms superframe. SIGKILL bounds the grace
+ * period only. Detection, scheduling, actual exits and a per-call file being
+ * closed (up to 500 ms before SIGTERM) can delay a sync.
  */
 export const DSD_VICTIM_STOP_KILL_MS = 1_000
 /** Slot groups with a gate time, per gate: the same 256 bound, oldest insertion dropped first. */

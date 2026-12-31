@@ -7,9 +7,15 @@ import type {
 	TunerState,
 } from "@wavekit/api-types"
 import { isReadOnly } from "../../src/app/context.ts"
-import { connectionNotice } from "../../src/features/connection/notice.ts"
+import {
+	connectionNotice,
+	pairError,
+	pairPrompt,
+	pastedCode,
+} from "../../src/features/connection/notice.ts"
 import {
 	gainText,
+	noSourceText,
 	receiverSummary,
 	sourceTitle,
 } from "../../src/features/receiver/summary.ts"
@@ -49,6 +55,16 @@ describe("receiver summary", () => {
 			"Offline · 2.4 MS/s · 29.7 dB",
 		)
 		expect(receiverSummary(undefined, undefined)).toBe("No receiver")
+		// not listed yet, or the core is out of reach: nobody knows whether there is one
+		expect(receiverSummary(undefined, undefined, false)).toBe("—")
+		expect(noSourceText({ loaded: true, error: null }, true)).toBe(
+			"No source connected",
+		)
+		expect(noSourceText({ loaded: false, error: "HTTP 500" }, true)).toBe(
+			"Couldn’t load the receiver",
+		)
+		expect(noSourceText({ loaded: false, error: "Network" }, false)).toBeNull()
+		expect(noSourceText({ loaded: false, error: null }, true)).toBeNull()
 		expect(sourceTitle(source, undefined)).toBe("Pi receiver")
 	})
 })
@@ -171,26 +187,26 @@ describe("connection and access", () => {
 	})
 
 	it("stays quiet while connected and says why otherwise", () => {
-		expect(connectionNotice("open", legacy, false)).toBeNull()
-		expect(connectionNotice("idle", legacy, false)).toBeNull()
-		expect(connectionNotice("closed", legacy, false)?.title).toBe(
-			"Reconnecting…",
-		)
-		expect(connectionNotice("connecting", legacy, false)?.title).toBe(
-			"Connecting…",
-		)
+		expect(connectionNotice("open", legacy)).toBeNull()
+		expect(connectionNotice("idle", legacy)).toBeNull()
+		expect(connectionNotice("closed", legacy)?.title).toBe("Reconnecting…")
+		expect(connectionNotice("connecting", legacy)?.title).toBe("Connecting…")
 		expect(
-			connectionNotice(
-				"closed",
-				{ access: null, error: "Network error", session: null },
-				false,
-			)?.title,
+			connectionNotice("closed", {
+				access: null,
+				error: "Network error",
+				session: null,
+			})?.title,
 		).toBe("Can’t reach the receiver")
-		expect(connectionNotice("open", protectedNoSession, true)).toMatchObject({
+		// not paired is no connection fault: the pairing page says it, alone
+		expect(connectionNotice("open", protectedNoSession)).toBeNull()
+		expect(pairPrompt(protectedNoSession)).toMatchObject({
 			title: "Pair this browser",
-			tone: "amber",
 			pair: true,
 		})
+		expect(
+			pairPrompt({ ...protectedNoSession, sessionExpired: true }),
+		).toMatchObject({ title: "Pair this browser again", pair: true })
 		const noPairing = {
 			...protectedNoSession,
 			access: {
@@ -204,8 +220,14 @@ describe("connection and access", () => {
 				},
 			} as unknown as AccessState,
 		}
-		expect(connectionNotice("open", noPairing, true)).toMatchObject({
-			pair: false,
-		})
+		expect(pairPrompt(noPairing).pair).toBe(false)
+	})
+
+	it("takes a pasted code with the spaces around it, and says a refused one in one line", () => {
+		expect(pastedCode("  ABCDE-FGHIJ\n")).toBe("ABCDE-FGHIJ")
+		expect(pastedCode("abcde fghij")).toBe("abcdefghij")
+		expect(pairError("PAIRING_INVALID", true)).toBe(
+			"That code is wrong, used or expired. Get a new one.",
+		)
 	})
 })

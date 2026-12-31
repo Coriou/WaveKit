@@ -120,9 +120,9 @@ describe("dsd-fme recording admission (DMR recordings on)", () => {
 		expect(linked(await call(true, false))).toEqual([])
 	})
 
-	it("a DMR-only decoder asks dsd-fme for per-call files", () => {
+	it("enabling links does not enable native DMR recording", () => {
 		const args = (decoder() as unknown as Internals).getDecoderArgs()
-		const at = args.indexOf("-7")
-		expect(args.slice(at, at + 3)).toEqual(["-7", root, "-P"])
+		expect(args).not.toContain("-7")
+		expect(args).not.toContain("-P")
 	})
 })

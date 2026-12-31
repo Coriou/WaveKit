@@ -174,6 +174,57 @@ Two limits remain:
   processes and moves 19.2 MB/s of complex float between them at 2.4 Msps; the Rust
   engine needs 0.18 core.
 
+## Digital voice pipe reads
+
+The Docker build patches the pinned dsd-fme decoder for WaveKit's
+non-interactive `/dev/stdin` pipe. At 48 kHz it used to make 48,000 reads
+per second. When the input buffer runs out, the decoder asks Linux how many
+bytes are queued (`FIONREAD`) and takes up to 128 complete samples. WaveKit
+is the only reader. With fewer than two bytes or an unavailable count it
+requests one sample as before. The SoX stream, including its header, still
+goes through libsndfile. Other input devices and regular files are unchanged.
+
+On a loaded Mac running Linux amd64 in Docker (two CPUs, libsndfile 1.2.0),
+five decoders each consumed 5,760,044 bytes in every 60 s run. One received
+a repeating synthetic DMR call, four received seeded noise. All used
+`-i /dev/stdin -fs -o null`. Runs alternated order in each successive pair.
+The table reports the five processes' combined user and system CPU seconds
+from `wait4` divided by 60, excluding the feeder and SoX.
+
+| Pair | First run | Original (cores) | Patched (cores) | Saved (cores) |
+| ---- | --------- | ---------------- | --------------- | ------------- |
+| 1    | Original  | 0.387            | 0.217           | 0.170         |
+| 2    | Patched   | 0.430            | 0.223           | 0.207         |
+| 3    | Original  | 0.464            | 0.202           | 0.262         |
+| 4    | Patched   | 0.452            | 0.243           | 0.209         |
+| 5    | Original  | 0.466            | 0.249           | 0.217         |
+| 6    | Patched   | 0.337            | 0.215           | 0.123         |
+
+The median paired saving was 0.208 core. Each decoder made 23,906–23,908
+reads per minute instead of 2,880,022, measured with `/proc/<pid>/io`.
+The CPU measurement includes availability checks. These numbers apply to
+the isolated decoders on this host. Load and pipe write sizes affect the gain.
+
+On identical paced inputs the decoder text (except clock stamps) and UDP
+audio packets matched for both DMR slots, privacy-marked DMR, P25, YSF,
+D-STAR, NXDN48, NXDN96, noise and silence. The privacy-marked call sent only
+zero samples. The test also splits samples across writes, pauses for 150 ms,
+ends mid-sample and sends SIGTERM followed by pipe closure. Both binaries
+emitted nonzero DMR audio at input sample 27,971 with the pipe still open,
+whether the last write contained one sample or 63. This checks for an extra
+input wait independently of scheduler jitter.
+
+To reproduce, use the same Linux runtime and libraries for both binaries.
+Build the `dsd-fme-build` target with and without the patch at the same
+`DSDFME_REF`. In an isolated container with Python 3, Node, SoX and the
+repository's `scripts/fixtures` and `scripts/bench` directories, run
+
+```sh
+python3 scripts/bench/dsd-fme-reads.py /path/to/original /path/to/patched --pairs 6
+```
+
+Omit `--pairs 6` for the output and timing checks alone.
+
 ## Live demod input reads (2026-10-30)
 
 The Rust live engine is one `wavekit-chan` process with a demod channel. It read
@@ -235,8 +286,8 @@ shared by all channels, took 3 ns per sample.
 A SIMD FIR does not pay much for this narrow channel (it pays for a wide one; see
 [Wide channels](#wide-channels-2026-11-06)). The long filter is already cheap. The short
 half-band stages are dominated by per-output overhead rather than multiplies,
-and the NCO is a serial phasor recursion that cannot be split without changing
-its bits. The channels themselves are independent, so the channelizer now runs
+and the NCO is a serial phasor recursion between absolute resyncs.
+The channels themselves are independent, so the channelizer now runs
 them in parallel:
 
 - `wavekit-chan` keeps a pool of `min(available_parallelism / 2, 3)` helper
@@ -290,6 +341,70 @@ host was far busier this time. The pool costs 3 to 10 % more CPU per Msample
 15 s at a load average of about 280: the serial build entered drop-mode 62 times
 and lost 12.2 MB to absorber overflow, the pooled build entered it 0 times and
 lost nothing.
+
+### Decimation by two (2026-12-28)
+
+For L = 1 and M = 2 the FIR now advances two samples at a time with a single
+coefficient slice. An odd block leaves the next window one sample into the
+following block. The dot products and the 128-tap AVX pairing threshold are
+unchanged. Use `examples/chan_bench.rs` with `1024000 48000 12500 6250` to
+inspect the four stages for a voice channel.
+
+On a Xeon 6975P-C, six channels sharing 1.024 Msps of synthetic CU8 (five voice
+with AFC and one paging, all 48 kHz CF32) took 125.9 → 112.4 ms of thread CPU
+per IQ second with AVX and 113.5 → 87.5 ms with the portable kernel. These are
+medians of eight alternating release comparisons on one thread, including input
+conversion and output encoding. Both paths won all eight pairs with identical
+output bytes. The relative cost of AVX on short filters may differ by host.
+
+The IQ channel now mixes shared input directly into its first FIR history.
+It advances two complete 4,096-sample spans together when possible. Each starts
+at its own absolute phasor resync and keeps its serial order. Partial spans stay
+serial. These timings used the portable dot for divide-by-two filters below
+128 taps on x86-64.
+
+On a Xeon 8573C with the same six-channel workload, this combination reduced
+the median from 139.4 to 120.9 CPU ms per IQ second (13.3%, eight wins in
+eight alternating release comparisons). All encoded bytes matched. The
+portable change alone took 136.4 ms and paired mixing alone took 138.0 ms.
+These results include neither the decoder processes nor socket I/O.
+
+On x86-64 with AVX2, the 11-, 13- and 15-tap divide-by-two filters
+compute eight outputs together in groups of 64. Each lane follows the same
+multiplication and addition order as the portable dot. Incomplete groups,
+other lengths below 128 taps and hosts without AVX2 use the portable dot
+for these short halvings. Longer filters and other ratios still use AVX
+where available.
+
+### Sharing the first two IQ filters
+
+At 1.024 and 2.4 Msps an IQ receiver installed alone starts on the direct
+path. If other receivers close, the last receiver can stay on a split path.
+Later opens can share a mixer and two halvings at fixed centres spaced
+0.15 times the input rate. Each channel's full bandwidth and transition
+must fit inside a radius of 0.0875 times that rate. The output rate must
+be at most one eighth of the input rate. Other channels keep the direct
+chain. The fine mixer, remaining filters, AFC and queues stay private.
+
+Each receiver starts with empty filters. A late open can synchronise its
+oscillator with a peer at the same centre and divide-by-four phase. After
+381 input samples both filter histories have filled from the new stream.
+At the next block boundary the receivers can share work only if their
+oscillators, filter phases and histories match bit for bit. A retune
+preserves the receiver's own history. A reset clears it. Both start
+another private interval before the next comparison.
+
+The output count stays at the floor of input count times the rate ratio.
+The filter change can shift the signal by at most two output samples.
+The actual fractional delay is in `opened.groupDelaySamples`. No block
+waits for future input. IQ bytes can differ from the direct chain.
+
+A six-channel prototype on an AMD 9V74 at 1.024 Msps took 122.9 → 84.9
+CPU ms per IQ second with spread channels and 140.4 → 73.5 with nearby
+channels (eight alternating pairs each). It chose groups from the complete
+list before processing. An earlier live implementation measured 113.3 → 90.2
+and 110.0 → 70.3 respectively. Those figures predate the private startup
+interval. Savings depend on opening order, alignment and time between resets.
 
 ## Channelizer input reads and restarts (2026-11-06)
 
@@ -514,6 +629,31 @@ so its front filter only has to keep images out. At 1.024 Msps a transition of 1
 sum of stage minima. Signals between 150 and 256 kHz would reach dumpvdl2's input at unity gain; no
 target sits there, and no real signal has been tried through it.
 
+## IQ capture input (2026-12-28)
+
+The stdin reader reuses 64 KiB buffers and passes only the bytes read to the
+engine. The queue still holds 32 messages in arrival order, including control
+lines. There is no wait to fill a short read. The ring still retains up to two
+seconds of CU8, and a trailing odd byte waits for the next read.
+
+In `native/wavekit-chan`, `cargo run --release --example iqcap_bench -- idle`
+models the two threads with an in-memory source and the real ring. At 1.024 Msps
+in 40,960-byte chunks, median CPU time fell from 0.758 to 0.296 ms per IQ
+second across eight alternating pairs on macOS. This excludes pipe I/O and
+capture DSP.
+
+For each active capture, `wavekit-iqcap` converts and mixes CU8 directly into
+the first filter's history. Each span ends at or before the next absolute
+oscillator resync. At 1.024 Msps with a nonzero offset this removes 16.384 MB
+of scratch writes per IQ second and the same amount of reads.
+
+On x86-64, a synthetic 48 kHz capture with a 47,424 Hz passband and a
+−102,214 Hz offset took 21.65 → 17.83 CPU ms per IQ second at 1.024 Msps
+in 40,960-byte chunks. These are medians of eight alternating pairs for
+capture DSP alone. All eight improved and every CF32 output bit matched.
+At zero offset the medians were 16.65 and 16.59 ms. Idle ring upkeep,
+file I/O and analysis are outside this measurement.
+
 ## Spectrum frame path (2026-11-01)
 
 The spectrum worker runs about 1,172 frames/s at 2.4 Msps with FFT 2048 (19.8 blocks/s).
@@ -582,9 +722,20 @@ the FFT, the shifted power, the blanker's raw sum and rise test (or holds the fr
 block sum, the 5 ms short path with its bracketed threshold compare, and the per-track power sums of
 `Tracker.frame`. Block stages, `ImpulseBlanker.endBlock`, the threshold brackets and the envelope
 buckets stay JS and read the kernel's arrays through typed-array views of its memory. Framing, seams,
-counter runs and hold-back stay in `FrameSource` (raw mode copies each frame's bytes; the counter
-scan remains a per-byte JS loop). Kernel execution makes no JS object per frame; `FrameSource` still
-hands the pipeline one small frame record per frame, as on the JS path.
+counter runs and hold-back stay in `FrameSource`, which copies each frame's bytes in raw mode.
+Kernel execution makes no JS object per frame. `FrameSource` still hands the pipeline one small
+frame record per frame, as on the JS path.
+
+For CU8, the earliest possible 256-byte counter run starts at the held streak. `FrameSource`
+checks backwards from that run's end (or the available tail). A broken increment rules out
+every start before the break. The exact suffix survives the next push, and a confirmed run
+still checks every following byte. No FFT, block summary or short-window decision is skipped.
+
+Synthetic 1.024 Msps CU8 on a Mac i5, raw framing and staging only, median thread CPU ms
+per second of IQ over seven alternating pairs of 12 s each. With 40,960-byte pushes the
+cost went from 16.80 to 1.95. With 131,072-byte pushes it fell from 16.07 to 1.21. Both paths emitted
+11,999 frames per run and held the last frame for the next byte. See
+`scripts/bench/spectrum-framing.ts` for the workload.
 
 **Equivalence is bit for bit.** The kernel takes every table JS computes (window, twiddles, bit
 reversal, U8 lookup, rise factor, track floor) from JS, keeps the JS operand order in f64, stores
@@ -695,7 +846,7 @@ native/wavekit-frame/build.sh && pnpm run build
 WAVEKIT_REQUIRE_FRAME_WASM=1 pnpm exec vitest run --maxWorkers=1 tests/unit/core/spectrum
 ```
 
-## Wideband recorder NFM chain in wasm (2026-11-07)
+## Wideband recorder NFM chain in wasm (2026-12-28)
 
 The wideband analog recorder demodulates each recording on the main thread
 (`WidebandAnalogRecorder.readSlice`, `WidebandNfmChain.process` per slice). `createWidebandNfmChain`
@@ -711,52 +862,51 @@ the 300 Hz high- and low-pass biquads. JS copies the CU8 piece into the kernel's
 pcm out (a new array per call, as the JS chain returns); `toneAudio()` is a view of the kernel's
 memory, which the recorder copies as before.
 
-**Equivalence is stated, not bit for bit: pcm and tone within ±1 LSB, the same verdicts.** JS hands
-the kernel every table and constant (U8 lookup, NCO rotation, all taps, biquad coefficients,
-discriminator scale and de-emphasis factor). Stage 1 runs in f64x2 lanes with the JS operand order
-per lane (a subtraction is the addition of an exactly negated product), values JS stores in a
-Float32Array are rounded to f32 at the same points, `Math.hypot` (the NCO renormalisation) is V8's
-algorithm, `Math.round` is half-up, and `atan2` is the fdlibm algorithm V8 also uses. The one
-deliberate difference: the stage-2, channel and discriminator FIRs sum with four partial
-accumulators, which moves a few f64 ULP before the next f32 rounding. Measured over every scene of
-`tests/unit/core/scanner/channel/wideband-nfm-wasm-equivalence.test.ts` (an NFM QSO with CTCSS in two
-overs, a speech-like voice ID, an unmodulated carrier, noise, a 4FSK burst, a retune to new chains at
-a new offset, high-pass off, at 1.024 and 2.4 Msps and at 64 kHz, 250 kHz and 3.2 Msps, chunks of 1
-sample to `MAX_SLICE_SAMPLES`): 0 LSB difference on every pcm and tone sample. The test bounds it at
-1 LSB and requires identical verdicts from the recorder's judges on both outputs: `VoiceActivityGate`
-(latch frame and conclusion), `VoiceOnAirMeter`, the `CtcssBank` result and per-block winners, and
-`ToneClassEvidence` (result, speech counts, gap rule). A fast-check property (100 runs) holds the
-wasm chain's output identical under random chunk splits.
+**SIMD decimation.** At 1.024 and 2.4 Msps the first two factors are 7 × 3 and 10 × 5.
+The mixer processes two complex samples per f32x4 vector. A small table holds rotations
+relative to the start of each group of 7 or 10 IQ pairs. The mixer forms both triangular
+sums in that frame, rotates them together and runs the first FIR in f32x4. Other factors use
+the general f64x2 arithmetic. Constant input groups keep f64 precision through the first FIR
+because cancellation in the stopband can otherwise look like FM. The channel FIR, resampler,
+discriminator and biquads keep their original precision.
 
-**Faults.** A trap or a kernel error code never reaches the recorder, and the stream continues as if
-JS had run it all along. At the start of every `process` call the kernel copies its whole stream
-state aside: the 576-byte control block (stage phases, NCO, triangle accumulators, resampler,
-discriminator and biquad state) and the delay-line span from the stage-2 line to the discriminator
-history (with the channel and discriminator taps between them): 6 512 bytes below 96 kHz input
-(k · m = 1), 7 152 at 1.024 Msps, 7 792 at 2.4 Msps, about 100 to 130 ns per call, 0.02 to 0.06 % of
-a 25 ms slice (the opt-in bench reports it). On a fault the chain drops its kernel, writes that copy into the JS
-chain it inherits (`WidebandNfmChain.adoptHandoverState`: every field of the NCO, the sum-and-dump,
-both FIR delay lines and heads, the resampler, `FmAudioDemod` and the four biquads) and runs the
-faulted slice again in JS, then every later one. Nothing is lost or duplicated and there is no
-settling transient: `tests/unit/core/scanner/channel/wideband-nfm-wasm-handover.test.ts` compares the
-output with a JS chain that ran the whole stream, at 48 kHz (the exact resampler path), 64 kHz
-(k · m = 1), 1.024 and 2.4 Msps, with traps on the first slice, mid-stream and right after slices
-ending with carries (59 999 samples then 1 at 2.4 Msps keeps its frame), plus a fast-check property
-(100 runs) over random fault points and chunk splits: within the stated ±1 LSB, 0 measured (512 000
-samples of syllabic voice after a fault at 512 001: 0 samples differ). The handed-over state matches
-a JS chain's field by field: integers and stage 1 exactly, the FIR lines, discriminator and biquad
-state within 1e-12 relative (the four-accumulator summation above), and a JS chain that adopts it
-holds it exactly. A copied state out of range (a phase or head past its bound, a non-finite value) is
-refused before anything is written: the chain then continues from the initial JS state, with the
-transient of a new chain (a few ms of filter settling, the 300 Hz high-pass the longest). One warn
-line per fault (fields `cause`, `error`, `k`, `m`, `handover` = `state` or `reset`, `faults`,
-`maxFaults`; no IQ, audio or frequency). After `NFM_WASM_MAX_FAULTS` (3) faults in a process every new
-chain is JS, logged once.
+**Two hours of phase.** The oscillator advances an f64 anchor by an f64 group rotation.
+The f32 values never feed back into phase. The counter wraps every 4,096 input pairs.
+SIMD groups normalise the anchor at the end of the group crossing that boundary, at most
+nine pairs later. This keeps the triangular sums and their carry in the same precision
+across the boundary, preserving cancellation of a Nyquist interferer at zero offset.
+Normalising leaves the angle intact.
+For a near-unit complex product each component incurs two rounded multiplies
+and one rounded addition. Allowing 16 × 2⁻⁵³ radians per input pair for building the group
+rotation, applying it and periodic normalisation gives a conservative roundoff estimate below
+0.00004 rad over 17.28 billion pairs (two hours at 2.4 Msps), relative to the supplied rotation.
+Group, filter and normalisation counters wrap at their small integer periods.
+
+**Splits and recovery.** An unfinished group has produced no FIR input yet. Its snapshot holds
+the starting anchor and triangle carry, plus at most 18 CU8 bytes. The next call replays that
+prefix with the new bytes, so each completed group follows the same arithmetic for any cut.
+The control block also holds the sample-by-sample state up to the exact cut for JS recovery.
+Before each call the host saves the control block and the delay lines. On a trap or error it
+adopts that state in JS and reruns the failed piece once. Invalid state instead starts a fresh
+JS chain with its normal filter settling time. After three faults new chains use JS.
+
+**Equivalence tests.** The tests in `tests/unit/core/scanner/channel` require identical PCM
+and tone for different splits of the wasm stream, including rollback at each partial group
+around normalisation. They compare the JS fallback and a test-only model of the previous
+f64 kernel with wasm on synthetic IQ. The limits are one LSB per PCM and tone sample and PCM
+error power at least 80 dB below the audio. The tests compare voice latch frames, quieting,
+onset trim, CTCSS blocks, DCS, speech and noise decisions. Recorder replays check sample
+positions, gaps, retunes, late starts and a privacy veto overlapping the file by one sample.
+These are fixture limits. The FM phase is ill-conditioned near zero signal magnitude.
+
+The recorder checks short files for loud static at finish using existing frame statistics.
+On a partial window, adding the level spread to the 10th percentile gives the 90th percentile.
+The check and the pitch and burst checks on joined files add no sample pass.
 
 **Memory is fixed per chain.** Each chain imports its own `WebAssembly.Memory` with
 `initial = maximum`, sized by `nfmKernelLayout` from its factors and `MAX_SLICE_SAMPLES`; it cannot
 grow and nothing is allocated per slice beyond the returned pcm. Bytes: 128 KiB reserved for the
-64 KiB stack and static data (`__heap_base` 66 368), a 576-byte control block, the 2 KiB U8 table,
+64 KiB stack and static data, a 624-byte control block (ABI 2), the 2 KiB U8 table,
 taps (8 bytes each), doubled delay lines (32 bytes per complex tap, 16 per discriminator tap), the
 256 KiB CU8 piece (2 · `MAX_SLICE_SAMPLES`) and pcm and tone of
 `floor((5 + ceil(MAX_SLICE_SAMPLES / (k · m)) + 2) / 6) + 1` frames each. Alongside it the chain keeps
@@ -767,9 +917,9 @@ holds none until it falls back. Per chain:
 
 | Input rate (k, m)          | Wasm memory      | Slice-start copy | After a fallback: JS slice buffers |
 | -------------------------- | ---------------- | ---------------- | ---------------------------------- |
-| 48 to < 96 kHz (k · m = 1) | 8 pages, 512 KiB | 6 512 B          | 1 048 592 + up to 43 694 B         |
-| 1.024 Msps (7, 3)          | 7 pages, 448 KiB | 7 152 B          | 49 952 + up to 2 084 B             |
-| 2.4 Msps (10, 5)           | 7 pages, 448 KiB | 7 792 B          | 20 992 + up to 878 B               |
+| 48 to < 96 kHz (k · m = 1) | 8 pages, 512 KiB | 6 560 B          | 1 048 592 + up to 43 694 B         |
+| 1.024 Msps (7, 3)          | 7 pages, 448 KiB | 7 200 B          | 49 952 + up to 2 084 B             |
+| 2.4 Msps (10, 5)           | 7 pages, 448 KiB | 7 840 B          | 20 992 + up to 878 B               |
 
 Two live sessions on the wasm path: about 1.07 MB at k · m = 1 and 0.94 MB at 1.024 or 2.4 Msps. A
 chain that fell back holds its JS buffers instead (1.09 MB at k · m = 1), and its dropped kernel's
@@ -791,11 +941,13 @@ retained after a GC.
 **Selection** (no config key): `WAVEKIT_RECORDER_DSP=js` forces JS, `=wasm` logs a warning when the
 kernel is unavailable, unset means auto; `WAVEKIT_RECORDER_DSP_WASM` names another artefact.
 
-**Build.** One artefact for amd64 and arm64 (12.5 KB, `no_std`, no crates.io dependency). Locally,
+**Build.** One artefact for amd64 and arm64 (`no_std`, no crates.io dependency). Locally,
 with Rust 1.98.1 and the `wasm32-unknown-unknown` target: `native/wavekit-nfm/build.sh` writes
 `dist/wideband-nfm.wasm` next to `dist/index.js`. Without it, `pnpm run build` and `make dev-local`
 run the JS chain and log why. The Dockerfile's `frame-wasm` stage builds it with the frame kernel and
-copies it into `/app/dist`. Stale artefacts and the path line's reasons are as for the frame kernel.
+copies it into `/app/dist`. The source digest covers all Rust sources including `mixer.rs`.
+The native CI job checks the built wasm against the bundle's digest and checks the NFM export
+list. A stale digest or a mismatched ABI selects JS.
 
 **Tests on the artefact.** `tests/unit/core/scanner/channel` loads `dist/wideband-nfm.wasm` itself.
 The recorder tests (`tests/unit/core/scanner`) take their chains from the process runtime, whose
@@ -810,21 +962,25 @@ WAVEKIT_RECORDER_DSP_WASM=$PWD/dist/wideband-nfm.wasm WAVEKIT_REQUIRE_NFM_WASM=1
   pnpm exec vitest run --maxWorkers=1 tests/unit/core/scanner
 ```
 
-The recorder's per-slice block (25 ms slices, `process` then the tone copy) on synthetic NFM voice with
-CTCSS, 10 s of IQ per run after 0.5 s of warm-up, thread CPU (`process.threadCpuUsage`) per second of
-IQ, JS and wasm alternated over 3 rounds, Mac i5, load average 11.2 to 11.9:
+**Measured design trial.** On an x86 GitHub runner, alternating the previous wasm kernel
+and the SIMD prototype on the same synthetic source gave these median thread CPU times
+in ms per IQ second. Sessions used different offsets. Each 12.5 ms piece included the
+snapshot and IQ, PCM and tone copies.
 
-| Chain, CPU ms per IQ second | 1.024 Msps, 1 session | 1.024 Msps, 2 sessions | 2.4 Msps, 1 session | 2.4 Msps, 2 sessions |
-| --------------------------- | --------------------- | ---------------------- | ------------------- | -------------------- |
-| JS                          | 35.3 - 40.4           | 66.3 - 74.7            | 51.6 - 56.9         | 104.3 - 108.1        |
-| wasm                        | 15.0 - 18.0           | 28.6 - 30.9            | 25.3 - 28.5         | 46.1 - 50.1          |
+| Input rate | Sessions | Previous wasm | SIMD prototype |
+| ---------- | -------: | ------------: | -------------: |
+| 1.024 Msps |        1 |           9.0 |            6.0 |
+| 1.024 Msps |        2 |          19.0 |           13.0 |
+| 1.024 Msps |        6 |          58.0 |           39.5 |
+| 2.4 Msps   |        1 |          14.0 |            8.0 |
+| 2.4 Msps   |        2 |          29.5 |           16.0 |
+| 2.4 Msps   |        6 |          91.0 |           50.0 |
 
-That is 2.2 to 2.5 times less main-thread CPU at 1.024 Msps and 2.0 to 2.3 times at 2.4 Msps. A
-catch-up turn (1 s of IQ back to back, one session) took 34 to 39 ms in JS and 14 to 17 ms in wasm at
-1.024 Msps, 49 to 61 ms and 19 to 40 ms at 2.4 Msps. The p99 slice was 1.4 to 3.9 ms in JS and 0.7 to
-1.5 ms in wasm at 1.024 Msps; the worst single slices (1.5 to 15 ms) are wall time on a loaded host
-and follow preemption, not the path. `WIDEBAND_CPU_FIXED_MS` and `WIDEBAND_CPU_MS_PER_MSPS` (the
-recorder's CPU reservation) are still the JS chain's figures.
+The measured PCM differences were 108 dB below voice, 105 dB below weak voice (5 dB CNR)
+and 113 dB below noise. These figures predate the partial-group replay and constant-input
+guard. The live recorder also spends CPU on ring reads, judgement and writing. Its CPU
+reservation is unchanged. The opt-in bench below measures the built kernel and JS with
+25 ms pieces at one, two and six sessions.
 
 ```bash
 native/wavekit-nfm/build.sh                       # dist/wideband-nfm.wasm

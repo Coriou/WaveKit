@@ -675,8 +675,10 @@ describe("IdentifyRunner window moves, cut-short runs and endings", () => {
 	it("ends with the results so far on source-down", async () => {
 		const h = identifyHarness()
 		await dmrTrial(h)
+		expect(h.runner.hasActiveTrials()).toBe(true)
 		await h.runner.dispatch({ type: "source-down" })
 		await flushAsync()
+		expect(h.runner.hasActiveTrials()).toBe(false)
 		expect(h.record.state).toBe("completed")
 		expect(h.decoders.created.size).toBe(0)
 		expect(h.last()).toMatchObject({

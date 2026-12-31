@@ -266,9 +266,9 @@ export const agentLiveAudioSchema = z
 export const agentScannerSchema = z
 	.object({
 		enabled: z.boolean(),
-		activeJobs: z.number().int().nonnegative(),
+		activeJobs: z.number().int().nonnegative().nullable(),
 		/** Sweeps paused with reason `resumed-without-retune`: each waits for a job resume. */
-		heldJobs: z.number().int().nonnegative(),
+		heldJobs: z.number().int().nonnegative().nullable(),
 		/** Records in the discovery store, read from its size; null when this core cannot say. */
 		discoveries: z
 			.number()
@@ -460,8 +460,8 @@ export const agentStatusResponseSchema = strictObject({
 	scanner: {
 		...strictObject({
 			enabled: bool,
-			activeJobs: { type: "integer" },
-			heldJobs: { type: "integer" },
+			activeJobs: nullable("integer"),
+			heldJobs: nullable("integer"),
 			discoveries: nullable("integer"),
 			job: {
 				...strictObject({

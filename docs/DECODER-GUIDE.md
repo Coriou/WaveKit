@@ -30,10 +30,33 @@ details.
 For dsd-fme, multimon-ng and direwolf with `useChannelizer: true` (or as catalogue decoders), a
 `channelsHz` list (absolute channel centres in Hz, at most 16) places one channel per entry; it can
 be set in YAML or changed by `PATCH /api/decoders/:id`. Without `useChannelizer: true` a YAML
-`channelsHz` list does not create placements: the decoder reads the raw capture at its centre, and a
-PATCH that sets a non-empty list on such a decoder is refused with a hint naming the supported ways
-(`useChannelizer: true` with `channelsHz` in the YAML config, or the activity slots). `channelHz`
-and `offsetHz` set one channel on the raw input and are config-file keys only.
+`channelsHz` list does not create placements. PATCH refuses a non-empty list on such a decoder
+and suggests `useChannelizer: true` with `channelsHz` in YAML or the activity slots.
+Check `channelsHz` in `GET /api/decoders/:id/settings` before editing the list. It reports
+`patchable: false` when this decoder reads the raw capture without channel placements.
+
+If the core cannot move an invalid `decoder-settings.json` aside, edits return
+`503 DECODER_SETTINGS_STORE_UNAVAILABLE`. The current file and previous recovery copy
+stay in place. Check free space and permissions, then restart to reload the settings.
+
+`channelHz` and `offsetHz` set one channel on the raw input and are config-file keys only.
+For these audio decoders and acarsdec, `channelHz` takes precedence and stays fixed when the capture centre
+moves. If the centre is unknown, the decoder waits for the first tune that puts the
+channel in reach. A centre or sample rate change cuts the raw input immediately. Buffered
+messages and sync evidence are ignored until the replacement mixer starts. An `offsetHz`
+alone follows the centre. On an IQ recording or SDR++ feed without tuner state,
+the target stays at the declared centre plus that offset and carries
+`unverified` tuning trust.
+
+For dsd-fme, Activity takes the channel from the first line of the call,
+even when later frames confirm the start. A channelizer placement uses its
+own channel. Raw IQ uses the fixed channel or the source centre plus the
+decoder offset. On RTL-TCP the tuning ledger must confirm that centre.
+If it cannot, the call frequency stays unknown even if tuning settles later.
+A D-STAR radio header starts a new transmission even after a lone voice sync.
+The snapshot dates the first parsed line. dsd-fme does not identify its input
+sample, so a first line buffered across an in-place retune can report the new
+channel for audio from the old one.
 
 The three walkthroughs below show the older, simpler patterns (pure consumer, network producer,
 external SDR). New decoders that share the receiver should normally use `AudioDemodDecoder` or
@@ -601,8 +624,9 @@ describe("HfdlDecoder", () => {
    band is in view but its channel does not fit the capture, `no-channel-selected` that no VFO or
    band-plan channel is chosen yet, `source-paused` that the receiver feed is paused (resume it
    with `POST /api/sources/<id>/resume`) ([API](API.md) lists every reason).
-5. multimon-ng with only paging modes (POCSAG512, POCSAG1200, POCSAG2400, FLEX; the default
-   when `modes` is unset) runs only where a paging band of your region is in the capture (the
+5. With `modes` unset or empty, multimon-ng runs POCSAG512, POCSAG1200, POCSAG2400 and FLEX.
+   A non-empty list of supported modes replaces that selection.
+   With only paging modes it runs only where a paging band of your region is in the capture (the
    band catalogue's VHF paging plan, plus 466.025–466.230 MHz in the EU for French paging and
    929.0–932.0 MHz in the US and Canada for 900 MHz paging), so it is `frequency-out-of-band`
    at 1090 MHz or 433 MHz. With EAS, AFSK1200, FSK9600 or DTMF among its modes its band is
@@ -670,18 +694,29 @@ describe("HfdlDecoder", () => {
    centre: besides the first channel (the VFO when it is eligible), they run the channels
    with live or recent energy first (placement origin `activity`), up to 4 extra multimon-ng
    and 2 extra dsd-fme channels per source on x86-64 (1 and 0 on a 4-core arm64 host), fewer
-   when the CPU budget is short. A channel that becomes active replaces the least active one
-   after that one has run 20 s, at most 6 times a minute per source, and never one that is
-   receiving. A dsd-fme channel must also have been heard for at least 10 s before it may
-   replace a running one: two energy observations at least 10 s apart (one transmission of
-   10 s or more, or two transmissions 10 s apart) within the last 120 s, or a burst pair: a
-   burst of 1 to 60 s, then at least a minute of silence, then a new burst 2 to 15 minutes
-   after the first one began (it counts for 120 s). A steady carrier never makes a burst
-   pair. A single short burst never moves a slot, but a site heard in 3 s bursts every few
-   minutes still gets in; free slots still fill at once.
+   when the CPU budget is short. A newly active multimon-ng channel can replace the
+   least active one after it has run 20 s, at most 6 times a minute per source. It never
+   replaces a channel that is receiving. A new dsd-fme channel can qualify with two
+   energy observations at least 10 s apart within the last 120 s, during one transmission
+   or across two. A burst pair also qualifies for 120 s. The first burst must last 1 to
+   60 s, with at least a minute of silence before the next burst starts 2 to 15 minutes
+   after the first began. A steady carrier never makes a burst pair. A single short burst
+   on a new channel never moves a slot, but a site heard in 3 s bursts every few minutes
+   can get in. Free slots still fill at once.
    dsd-fme ranks its extra channels by evidence. A channel is remembered after a checked
    (CRC/FEC-clean) dsd-fme sync on it, for 6 hours whatever runs or retunes in between;
-   only those 6 hours ever forget the sync. For 30 minutes after its last sync a remembered
+   time offline counts too. The core saves up to 256 checked, undecayed tunings in
+   `<stateDir>/decoder-digital-memory.json`. New, changed and removed tunings are
+   saved after 15 seconds. When only sync times change, the core saves every
+   five minutes during steady traffic. A crash can lose up to five minutes of
+   renewals. A clean shutdown saves the latest times. On restart the core can
+   try those frequencies for the same decoder and source
+   before the scanner sees a signal. It skips frequencies covered by the VFO. Since
+   sources share the slot budget, the first measured centre on any source ends recall
+   until the next core restart. Only a fresh checked sync earns protection. Missing,
+   invalid or newer files start empty. Delete this file with the core stopped to
+   forget the saved tunings. Older cores ignore it.
+   For 30 minutes after its last sync in the current core process a remembered
    channel is held: it ranks first and keeps its slot between bursts, even while its
    dsd-fme process is not running (a restart, for example). A remembered channel decays
    once dsd-fme listened to it for 60 minutes without a sync, or for 10 minutes while it
@@ -689,8 +724,8 @@ describe("HfdlDecoder", () => {
    2 s after the start). Quiet runs alone do not count against it, so a site that bursts
    every half hour stays remembered; a decayed channel still remembers its sync, ranks
    ahead of unknown channels, and any new sync restores it. A remembered channel that comes
-   back live takes a slot at once, without the 10 s rule, so a 2 to 5 s DMR burst is
-   caught: it replaces an unknown, analog or no-sync channel at once, a quiet remembered
+   back live can take a slot without the 10 s rule to catch a short DMR burst. It
+   replaces an unknown, analog or no-sync channel at once, a quiet remembered
    one past its 20 s, and even a held one that is not receiving and has had no sync for a
    minute. A channel that is held or remembered (not decayed) also replaces a decayed
    one that is receiving once that one's run passed 20 s without a sync (a channel that
@@ -732,19 +767,17 @@ describe("HfdlDecoder", () => {
    a free slot only when no other channel waits, and an analog channel never replaces
    another analog one, except one try per source and decoder every 32 minutes (at most
    1.875 an hour): the scanner-analog channel tried least recently, so a DMR channel that
-   also carries analog FM is still found. A dsd-fme channel that is replaced is stopped at
-   once (SIGKILL after 1 s if it does not exit; one already stopping is killed 1 s after
-   its stop began, and so is one whose stop is still pending), and its replacement starts
-   after it exited. That 1 s is the latency budget of a live return into a 3 s burst: the
-   replaced channel's SIGTERM to exit is at most 1 s, its last output drained (at most
-   500 ms) inside it; the replaced channels of one planning pass stop one after another,
-   and a live return replaces one; then the replacement's spawn to first sample (at most
-   1 s) and one 360 ms DMR superframe. With the 250 ms change notice and the 100 ms
-   coalescing: 0.25 + 0.1 + 1 + 1 + 0.36 = 2.71 s, inside the 3 s burst; a longer kill
-   delay, or two victims stopped in series before it, would miss it. The replaced channel is
-   never one receiving, but a SIGKILL while dsd-fme still had a per-call WAV recording
-   open can leave that file with stale header sizes, so its listed duration may be short
-   or zero. For one move the gates are tried in the order live return, ranked entry (the
+   also carries analog FM is still found. When several dsd-fme channels give up their
+   slots in one activity pass, their stops run together. Replacements wait for all those
+   stops to finish. Each process gets SIGTERM and then SIGKILL if still running 1 s
+   after its stop began, including a stop already in progress. For a live return the
+   timing budget is 250 ms for notice, 100 ms for coalescing, 1 s for the stops, 1 s to
+   start listening and 360 ms for a DMR superframe. That totals 2.71 s. Detection,
+   scheduling, process exit and startup can take longer, and a recording being closed can hold
+   the SIGTERM back by up to 500 ms, so even a 3 s burst can be missed.
+   Some moves replace a receiving channel as described above. If SIGKILL interrupts
+   dsd-fme with a per-call WAV recording open, the file can have stale header sizes
+   and a listed duration that is short or zero. For one move the gates are tried in the order live return, ranked entry (the
    trial token), burst trial, then the held-slot entry of a busy unknown. Each placement's `activity.reasons` then also says `digital-memory`,
    `analog-voice` or `no-sync`. dsd-fme also considers
    scanner-observed energy centres when no explicit decoder channels are configured,
@@ -965,6 +998,13 @@ and `AGWPORT <agwPort>` from the decoder options (defaults 8001 and 8000). direw
 still opens its default KISS port 8001 beside a configured one; `KISSPORT 0` turns that
 off, so only the configured ports open. WaveKit connects to the same `kissPort`. Two direwolf instances need different `kissPort` and `agwPort`
 values, or the second cannot bind its ports.
+
+A configured decoder waits 2 s before its first KISS connection. A scanner trial
+tries immediately after spawn and retries every 50 ms while the port is closed.
+It feeds IQ only after connecting, so the first packet has a KISS listener.
+The wait counts toward the trial's existing time limit. When the trial process
+exits, WaveKit stops retrying. An open KISS connection can still deliver a final
+frame during the 250 ms replay grace period.
 
 ### High CPU usage
 
@@ -1305,6 +1345,21 @@ that has no IDs yet holds its `call_end` up to 105 ms (one 60 ms burst plus the
 call only if the burst closes clean (no error line before the next sync), a
 terminator printed again in that window changes nothing, and the call still ends
 at the terminator.
+
+For an already clear DMR call the live voice state ends immediately at
+`TLC`. The adapter holds the final `call_end` and defers any recording lookup
+through the same 105 ms trailer window or until the next burst on that lane.
+Another slot may interleave. A repeated TLC before the link control renews
+the window. An errored trailer allows the next copy up to 700 ms to arrive.
+After a checked link control, another TLC belongs to the next burst.
+A delayed DMR privacy line for the same slot and caller can still revoke
+clearance after 105 ms if the adapter is still holding the end. A new burst
+or a different caller cannot change that verdict. An interrupted check
+leaves the recording unavailable.
+P25 phase 1 `TDU` and `TDULC` and NXDN `TX_REL` and `DISC` use the same check.
+YSF and D-STAR have no corresponding privacy field in these decoder prints.
+dPMR has no positive clear proof here.
+
 A DMR call that starts before its link control said whether it is encrypted
 carries `encryptionKnown: false` on its `call_start` and `voice-call` state: it is
 not clear. The first checked link control (DMR TG/SRC with or without `Encrypted`)
@@ -1342,6 +1397,11 @@ P25 phase 2, dPMR or ProVoice call exactly as for a clear one. Privacy and
 evidence set only `encrypted`, `encryptionKnown`, live playback and the
 recording.
 
+When a retune disconnects a fixed-frequency raw IQ mixer, each announced
+call still gets a `call_end` on its original channel. The end keeps the
+announced identity and call times. Buffered output cannot establish that
+the call was clear or attach audio to that end.
+
 What this means in use:
 
 - **Live audio.** dPMR, P25 phase 2 and ProVoice calls are never known clear, so
@@ -1351,34 +1411,32 @@ What this means in use:
   never decodes.
 - **Scanner.** A scanner probe records such a call as encrypted in its evidence
   (no clear recording), so these calls read as encrypted in scanner evidence.
+- **Native WAV output.** Only explicit non-DMR modes write per-call files.
+  In `auto`, one WAV can contain DMR audio even when named for another protocol.
+  Both `auto` and `dmr` therefore skip file output on configured decoders and
+  [scanner probes](engineering/scanner-rules.md#digital-voice-recordings).
 - **Recordings.** dsd-fme's own per-call files (`-7 <dir> -P`) of P25, NXDN,
   dPMR, ProVoice (named `EDACS_`) and M17 are never listed in Recordings, served,
   downloaded or linked to their Activity row, in a dsd-fme directory or a scanner
   `dv` folder: the file name does not carry the call's clear print. The files stay
-  on disk under the usual retention. Their known clear calls are kept by the
-  digital-voice call recorder instead ([DIGITAL-VOICE.md](DIGITAL-VOICE.md)).
-  D-STAR and YSF dsd-fme files are listed and served as before; M17 files are
-  not (its LSF carries an encryption type, and dsd-fme prints no clear proof).
-- **Finding the file.** dsd-fme names a call's file when it closes it, so WaveKit
-  looks the file up after the call ends, off the event loop: a first look at once,
-  then up to 5 more 200 ms apart, every look of every call one at a time, at most
-  20 000 directory entries each. The call's `call_end` never carries the file; a
-  second `call_end` with `flags.wavFileUpdate: true` and `wavFile` follows when it
-  is found (since 2026-11-23; before, a file already there rode on the first
-  `call_end`).
+  on disk under the usual retention. The [app recorder](DIGITAL-VOICE.md#call-recordings)
+  saves each clear call from the decoder's own voice socket. Additional
+  activity placements use independent sockets, including for live audio.
+  When the channelizer retunes in place, the decoder keeps running and the
+  recorder drops any unfinished call on that channel. Existing
+  playable D-STAR and YSF native links remain available. WaveKit no longer
+  searches for a native file to assign to a new call by radio and time.
 - **Activity.** A call file is linked only when the row's own `call_end` proves
   it clear and not encrypted: `encryptionKnown: true` with `clearEvidence: true`
   (the call's own clear print) for P25 phase 1 and NXDN, `encryptionKnown: true`
   for DMR, never for P25 phase 2, dPMR, ProVoice, EDACS or M17, and the same check runs again when a row is read (REST and
   WebSocket): a link stored before this rule, for a call that was not known
   clear (or `encryptionKnown: true` without `clearEvidence`), loses its play
-  control; the row stays. DMR per-call
-  recordings are off for now (`DMR_RECORDING_LINK_ENABLED` in
-  `src/decoders/builtin/dmr-recording-gate.ts`): until DMR clearance is trusted, no
-  DMR call file is written by the call recorder, listed, served or linked, clear or
-  not. The recordable protocols are an allow-list (P25, NXDN, YSF, D-STAR, dPMR,
-  ProVoice, EDACS, M17); a dsd-fme file name without a known protocol is refused
-  too and stays on disk. Noise that prints
+  control. The row stays visible. The protocol in a native WAV name must
+  match the decoded protocol on that call. A YSF or D-STAR name cannot
+  enable a recording for a DMR call. Native DMR files remain blocked.
+  Only the app recorder can save a clear DMR call with its own binding.
+  Noise that prints
   three clean DMR syncs of one colour code over two superframes starts such a call;
   it never learns its encryption, so it stays muted and unrecorded. YSF and D-STAR
   calls carry no `encryptionKnown` field (no privacy field to read).
@@ -1394,7 +1452,7 @@ What this means in use:
   (default 20 seconds); at/past expiry, normal no-sync demotion and the shared move
   budget apply. Recent checked voice decodes override non-voice exclusion; exclusion
   associates only within one quarter of the channel width (3,125 Hz at 12,500 Hz),
-  so adjacent paging does not remove confirmed DMR. See [Digital voice identity checks](SCANNER.md#digital-voice-identity-checks).
+  so adjacent paging does not remove confirmed DMR. See [Digital voice identity checks](engineering/scanner-rules.md#digital-voice-identity-checks).
 
 ### dsd-fme receive filter
 
@@ -1581,7 +1639,7 @@ CRC was corrected or the address was independently confirmed. We could not verif
 offline the CRC-correction/address-confirmation policy for the pinned build
 `b499ecbd18dc4a2ec6098c31de31508017fa6190` in `Dockerfile`. The adapter mapping
 and two-message guard do not establish those upstream guarantees.
-See [scanner ambient identification](SCANNER.md#identification-from-running-decoders) for tuning
+See [scanner ambient identification](engineering/scanner-rules.md#identification-from-running-decoders) for tuning
 trust: readsb's protocol declaration supplies 1090 MHz when raw placements have
 no explicit target, but only observed tuning that covers it establishes trust.
 
@@ -1595,4 +1653,4 @@ For caller-supplied replay input, DecoderManager preserves `inputSampleRate`
 it with the live source rate. Configured instances reading the live source still
 receive that source’s sample rate.
 Automatic scanner trials also need probe-pool decoder admission and confirmation;
-see [scanner replay](SCANNER.md#iq-capture-on-detection).
+see [scanner replay](engineering/scanner-rules.md#iq-capture-on-detection).

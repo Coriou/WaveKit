@@ -48,6 +48,7 @@ export interface PagedFeedState<T, Q, M> {
 	items: readonly T[]
 	nextCursor: string | null
 	loadingMore: boolean
+	pageError: string | null
 	/** The head read has run past FEED_BUSY_MS. */
 	busy: boolean
 	error: string | null
@@ -133,10 +134,13 @@ export function countNew<T>(
 ): number {
 	const top = list[0]
 	if (top === undefined) return head.length
-	const ids = new Set(list.map(idOf))
+	// A revision can change a flag or an unrelated search result without adding a row.
+	// Only index the held pages if a candidate sorts ahead of their first row.
+	let ids: Set<string> | undefined
 	let n = 0
 	for (const item of head) {
 		if (compare(item, top) >= 0) break
+		ids ??= new Set(list.map(idOf))
 		if (!ids.has(idOf(item))) n += 1
 	}
 	return n
@@ -175,6 +179,7 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			items: [],
 			nextCursor: null,
 			loadingMore: false,
+			pageError: null,
 			busy: false,
 			error: null,
 			errorCode: null,
@@ -230,6 +235,7 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			items: [],
 			nextCursor: null,
 			loadingMore: false,
+			pageError: null,
 			busy: false,
 			error: null,
 			errorCode: null,
@@ -303,6 +309,10 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			const page = await this.fetchPage(s.query, s.nextCursor, abort.signal)
 			if (generation !== this.generation) return
 			this.update(v => {
+				// A released head can replace the whole window while this page
+				// loads. Its new cursor must fill the gap before any older rows.
+				if (v.capped || v.nextCursor !== s.nextCursor)
+					return { ...v, loadingMore: false }
 				const ids = new Set(v.items.map(i => this.idOf(i)))
 				const added = page.items.filter(i => !ids.has(this.idOf(i)))
 				const items = [...v.items, ...added]
@@ -312,6 +322,7 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 				return {
 					...v,
 					loadingMore: false,
+					pageError: null,
 					items: cut ? items.slice(0, this.maxItems) : items,
 					nextCursor,
 					capped: items.length >= this.maxItems && (cut || nextCursor !== null),
@@ -322,9 +333,11 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			this.update(v => ({
 				...v,
 				loadingMore: false,
-				error: errorMessage(error),
-				errorCode: (error as Partial<ApiError>).code ?? null,
-				errorStatus: (error as Partial<ApiError>).status ?? null,
+				// A head read may have filled the window or moved the cursor meanwhile.
+				pageError:
+					v.capped || v.nextCursor !== s.nextCursor
+						? null
+						: errorMessage(error),
 			}))
 		} finally {
 			if (this.moreAbort === abort) this.moreAbort = null
@@ -504,6 +517,8 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			const pagedPast = merged.length > page.items.length
 			const cut = merged.length > this.maxItems
 			const nextCursor = cut ? null : pagedPast ? s.nextCursor : page.nextCursor
+			const capped =
+				merged.length >= this.maxItems && (cut || nextCursor !== null)
 			return {
 				...s,
 				status: "ready",
@@ -511,7 +526,9 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 				retrying: false,
 				items: cut ? merged.slice(0, this.maxItems) : merged,
 				nextCursor,
-				capped: merged.length >= this.maxItems && (cut || nextCursor !== null),
+				// A full window reads no older page, so a failed one is no longer owed.
+				pageError: !capped && nextCursor === s.nextCursor ? s.pageError : null,
+				capped,
 				error: null,
 				errorCode: null,
 				errorStatus: null,

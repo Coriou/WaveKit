@@ -1,19 +1,30 @@
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { resolveActivityPolicy } from "../../../../src/decoders/enablement/activity-plan.js"
+import { DsdMemory } from "../../../../src/decoders/enablement/dsd-memory.js"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, expect, it, onTestFinished, vi } from "vitest"
 import fc from "fast-check"
 import pino from "pino"
+import { createDecoderProvenanceIndex } from "../../../../src/decoders/provenance-bindings.js"
 import { DecoderManager } from "../../../../src/decoders/manager.js"
 import { DecoderRegistry } from "../../../../src/decoders/registry.js"
 import { FanoutManager } from "../../../../src/core/fanout-manager.js"
+import { TunerController } from "../../../../src/core/tuner-controller.js"
+import { toDsdFmeScannerEvent } from "../../../../src/core/scanner/probes/confirm/dsd-fme.js"
 import type { SourceManager } from "../../../../src/core/source-manager.js"
 import type { ChannelProvider } from "../../../../src/core/channelizer/types.js"
-import type { Decoder } from "../../../../src/decoders/types.js"
+import type { Decoder, DecoderOutput } from "../../../../src/decoders/types.js"
 import type {
 	EfficiencyGate,
 	PlannerVfo,
 } from "../../../../src/decoders/enablement/contract.js"
-import { VFO_SETTLE_MS } from "../../../../src/decoders/enablement/contract.js"
+import {
+	VFO_SETTLE_MS,
+	placementKey,
+} from "../../../../src/decoders/enablement/contract.js"
 import {
 	planPlacements,
 	VFO_CHANNEL_TYPES,
@@ -35,6 +46,8 @@ function setup({
 	vfo = 446_056_000,
 	options = {},
 	useChannelizer = false,
+	unbound = false,
+	activity = false,
 	bandRegion,
 }: {
 	type?: string
@@ -42,6 +55,8 @@ function setup({
 	vfo?: number | null
 	options?: Record<string, unknown>
 	useChannelizer?: boolean
+	unbound?: boolean
+	activity?: boolean
 	bandRegion?: BandRegion
 } = {}) {
 	vi.useFakeTimers()
@@ -50,7 +65,7 @@ function setup({
 	sources.caps.set("rtl", { ...iqCaps(2_400_000), centerFreq: 446_100_000 })
 	const registry = new DecoderRegistry()
 	let decoder!: RateDecoder & Pick<Decoder, "getChannelRequest">
-	let applied: Record<string, unknown> = {}
+	let optionsOfLastDecoder!: () => Record<string, unknown>
 	const startedOffsets: unknown[] = []
 	const startedFormats: unknown[] = []
 	registry.register(
@@ -61,7 +76,9 @@ function setup({
 				output: "text",
 				integrationPattern: "pure_consumer",
 			})
-			applied = { ...config.options }
+			Object.assign(decoder, { type, config })
+			let applied = { ...config.options }
+			optionsOfLastDecoder = () => applied
 			const start = decoder.start.bind(decoder)
 			decoder.start = async () => {
 				startedOffsets.push(applied["offsetHz"])
@@ -104,6 +121,15 @@ function setup({
 			: {}),
 		enablement: {
 			planner: planPlacements,
+			...(activity
+				? {
+						activity: {
+							port: { subscribe: () => () => {}, snapshot: () => [] },
+							epochOf: () => null,
+							policy: resolveActivityPolicy(undefined, 1.5, "x64", 8),
+						},
+					}
+				: {}),
 			gate,
 			resolveMode: () => ({ mode: "auto", source: "default" }),
 			isCatalogue: () => false,
@@ -133,7 +159,7 @@ function setup({
 		id: "configured",
 		type,
 		enabled: true,
-		sourceId: "rtl",
+		...(unbound ? {} : { sourceId: "rtl" }),
 		useChannelizer,
 		options,
 	})
@@ -142,7 +168,7 @@ function setup({
 		provider,
 		gate,
 		sources,
-		options: () => applied,
+		options: () => optionsOfLastDecoder(),
 		decoder: () => decoder,
 		startedOffsets,
 		startedFormats,
@@ -189,6 +215,382 @@ it.each([true, false])(
 		])
 	},
 )
+
+const pinnedPager = (unbound: boolean) =>
+	setup({
+		type: "multimon-ng",
+		channelizer: false,
+		options: { channelHz: 150_100_000 },
+		unbound,
+	})
+const good = { ...iqCaps(2_400_000), centerFreq: 150_000_000 }
+const bad = [
+	{ ...good, centerFreq: 150_100_000, format: "S16_IQ" },
+	{ ...good, centerFreq: 150_100_000, kind: "audio_pcm", format: "S16LE" },
+] as const
+
+it.each(bad)(
+	"skips a closer $format source at startup and when it joins",
+	async caps => {
+		const f = pinnedPager(true)
+		f.sources.caps.set("rtl", good)
+		f.sources.caps.set("other", caps)
+		await f.manager.startAll()
+		expect(f.manager.getStatus("configured")).toMatchObject({
+			running: true,
+			sourceId: "rtl",
+			placements: [{ sourceId: "rtl" }],
+		})
+		f.sources.caps.set("new", caps)
+		f.sources.emit("connected", "new")
+		await vi.advanceTimersByTimeAsync(350)
+		expect(f.decoder().starts).toBe(1)
+		expect(f.sources.assignments.get("configured")).toBe("rtl")
+	},
+)
+
+it.each([true, false])(
+	"explains incompatible receiver, unbound=%s",
+	async unbound => {
+		const f = pinnedPager(unbound)
+		f.sources.caps.set("rtl", bad[0])
+		if (!unbound) f.sources.caps.set("other", good)
+		await f.manager.startAll()
+		expect(f.manager.getStatus("configured")).toMatchObject({
+			running: false,
+			placements: [],
+			suspension: { reasonCode: "unsupported-input-format" },
+			lastError: { message: expect.stringContaining("U8_IQ") },
+		})
+		expect(f.sources.assignments.size).toBe(0)
+		f.sources.caps.set("rtl", good)
+		f.sources.emit("caps-changed", "rtl", good)
+		await vi.advanceTimersByTimeAsync(350)
+		expect(f.manager.getStatus("configured")?.running).toBe(true)
+		expect(f.manager.getStatus("configured")?.lastError).toBeUndefined()
+	},
+)
+
+it("explains a wrong source kind before reserving it", async () => {
+	const f = pinnedPager(false)
+	f.sources.caps.set("rtl", bad[1])
+	await f.manager.startAll()
+	expect(f.manager.getStatus("configured")).toMatchObject({
+		running: false,
+		suspension: { reasonCode: "unsupported-input-kind" },
+		lastError: { message: expect.stringContaining("IQ") },
+	})
+	expect(f.sources.assignments.size).toBe(0)
+})
+
+it("waits for the first tune and forgets a lost capture centre", async () => {
+	const f = pinnedPager(false)
+	f.sources.caps.set("rtl", iqCaps(2_400_000))
+	await f.manager.startAll()
+	const waiting = {
+		running: false,
+		desiredRunning: true,
+		suspended: true,
+		placements: [],
+		suspension: { reasonCode: "source-rate-unknown" },
+	}
+	expect(f.manager.getStatus("configured")).toMatchObject(waiting)
+	expect(f.decoder().starts).toBe(0)
+	f.sources.setCenter("rtl", 150_000_000)
+	await vi.advanceTimersByTimeAsync(350)
+	expect(f.startedOffsets).toEqual([100_000])
+	expect(f.options()["inputCenterFreq"]).toBe(150_000_000)
+
+	f.sources.setCenter("rtl", undefined)
+	await vi.advanceTimersByTimeAsync(350)
+	expect(f.manager.getStatus("configured")).toMatchObject(waiting)
+	expect(f.options()["inputCenterFreq"]).toBeUndefined()
+	expect(f.decoder().input).toBeNull()
+
+	f.sources.setCenter("rtl", 150_125_000)
+	await vi.advanceTimersByTimeAsync(350)
+	expect(f.startedOffsets).toEqual([100_000, -25_000])
+	expect(f.manager.getStatus("configured")?.running).toBe(true)
+})
+
+it("closes only announced raw calls on retune, without buffered evidence or audio", async () => {
+	const channelHz = 446_125_000
+	const f = setup({ options: { channelHz }, channelizer: false })
+	const outputs: DecoderOutput[] = []
+	const activity: DecoderOutput[] = []
+	f.manager.on("decoder:output", (_id, out) => outputs.push(out))
+	f.manager.setActivityPublisher((_id, _type, out) => activity.push(out))
+	await f.manager.startAll()
+	const decoder = f.decoder()
+	const send = (type: "call_start" | "call_end", data: object) =>
+		decoder.emit("output", {
+			decoder: decoder.id,
+			type,
+			timestamp: new Date(),
+			data,
+		})
+	const start = {
+		callId: "open",
+		protocol: "p25p1",
+		startedAt: new Date().toISOString(),
+		talkgroup: 12,
+		source: 34,
+	}
+	send("call_start", { ...start, callId: "done" })
+	send("call_end", { ...start, callId: "done" })
+	send("call_start", start)
+	const stop = decoder.stop.bind(decoder)
+	decoder.stop = async () => {
+		const end = {
+			...start,
+			endedAt: new Date().toISOString(),
+			duration: 300,
+			talkgroup: 99,
+			frequencyHz: 446_150_000,
+			clearEvidence: true,
+			encryptionKnown: true,
+			wavFile: "old.wav",
+			flags: { timeout: true },
+		}
+		send("call_start", { ...start, callId: "buffered" })
+		send("call_end", { ...end, callId: "buffered" })
+		send("call_end", { ...end, callId: "done" })
+		send("call_end", { ...end, flags: { wavFileUpdate: true } })
+		send("call_end", end)
+		send("call_end", end)
+		await stop()
+	}
+	f.sources.setCenter("rtl", 446_150_000)
+	await vi.advanceTimersByTimeAsync(350)
+	decoder.stop = stop
+	expect(decoder.starts).toBe(2)
+	expect(outputs).toHaveLength(4)
+	const closed = outputs[3]!
+	expect(closed.type).toBe("call_end")
+	expect(closed.data).toEqual({
+		...start,
+		endedAt: expect.any(String),
+		duration: 300,
+		encryptionKnown: false,
+		flags: { retuned: true, encrypted: false, timeout: true },
+	})
+	expect(toDsdFmeScannerEvent(outputs[1]!)).not.toBeNull()
+	expect(toDsdFmeScannerEvent(closed)).toBeNull()
+	expect(closed.provenanceBinding).toEqual({ sourceId: "rtl", channelHz })
+	expect(JSON.stringify(closed)).not.toContain("provenanceBinding")
+	expect(activity).toEqual(outputs)
+	send("call_start", { ...start, callId: "fresh" })
+	expect(outputs).toHaveLength(5)
+})
+
+it.each(["centre", "rate", "return"])(
+	"cuts stale raw IQ and drops buffered evidence on %s changes",
+	async change => {
+		const f = setup({
+			options: { channelHz: 446_125_000 },
+			channelizer: false,
+			activity: true,
+		})
+		const dir = await mkdtemp(join(tmpdir(), "raw-pin-"))
+		const note = vi.spyOn(DsdMemory.prototype, "note")
+		onTestFinished(async () => {
+			note.mockRestore()
+			await rm(dir, { recursive: true })
+		})
+		await f.manager.loadDigitalMemory(dir)
+		const output = vi.fn()
+		f.manager.on("decoder:output", output)
+		await f.manager.startAll()
+		const send = () => {
+			f.decoder().emit("link", {
+				protocol: "dmr",
+				at: 1,
+				crcErr: false,
+				verified: true,
+			})
+			f.decoder().emit("output", {
+				decoder: "configured",
+				timestamp: new Date(),
+				type: "message",
+				data: {},
+			})
+		}
+		expect(f.decoder().input).not.toBeNull()
+		if (change === "rate") f.sources.setRate("rtl", 2_048_000)
+		else f.sources.setCenter("rtl", 446_150_000)
+		if (change === "return") f.sources.setCenter("rtl", 446_100_000)
+		send()
+		expect(f.decoder().input).toBeNull()
+		expect(f.manager.probeEligibility("configured")?.running).toBe(false)
+		expect(output).not.toHaveBeenCalled()
+		expect(note).not.toHaveBeenCalled()
+
+		await vi.advanceTimersByTimeAsync(350)
+		expect(f.decoder().starts).toBe(2)
+		expect(f.decoder().input).not.toBeNull()
+		expect(f.startedOffsets[1]).toBe(change === "centre" ? -25_000 : 25_000)
+		send()
+		expect(output).toHaveBeenCalledTimes(1)
+		expect(note).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ hz: 446_125_000 }),
+		)
+	},
+)
+
+it.each([false, true])(
+	"keeps the second raw pin publishing when the first restart fails (persistent=%s)",
+	async persistent => {
+		const f = pinnedPager(false)
+		f.sources.caps.set("rtl", good)
+		const first = f.decoder()
+		f.manager.createDecoder({
+			id: "second",
+			type: "multimon-ng",
+			enabled: true,
+			sourceId: "rtl",
+			useChannelizer: false,
+			options: { channelHz: 150_125_000 },
+		})
+		const second = f.decoder()
+		const output = vi.fn()
+		f.manager.on("decoder:output", output)
+		await f.manager.startAll()
+		expect([first.starts, second.starts]).toEqual([1, 1])
+
+		first.failStart = true
+		f.sources.setCenter("rtl", 150_025_000)
+		await vi.advanceTimersByTimeAsync(300)
+		expect(first.starts).toBe(2)
+		expect(f.manager.getStatus(first.id)?.health).toBe("restarting")
+		const publish = () => {
+			expect(second.input).not.toBeNull()
+			second.emit("output", {
+				decoder: second.id,
+				timestamp: new Date(),
+				type: "message",
+				data: {},
+			})
+			expect(output).toHaveBeenCalledWith(second.id, expect.anything())
+			output.mockClear()
+		}
+		publish()
+
+		first.failStart = persistent
+		// A second move during backoff cannot force an early retry.
+		f.sources.setCenter("rtl", 150_050_000)
+		await vi.advanceTimersByTimeAsync(1999)
+		expect(first.starts).toBe(2)
+		expect(second.starts).toBe(3)
+		publish()
+		await vi.advanceTimersByTimeAsync(1)
+		expect(first.starts).toBe(3)
+		expect(first.running).toBe(!persistent)
+		if (persistent) {
+			await vi.advanceTimersByTimeAsync(3999)
+			expect(first.starts).toBe(3)
+			await vi.advanceTimersByTimeAsync(1)
+			expect(first.starts).toBe(4)
+		}
+		publish()
+	},
+)
+
+function provenance(f: ReturnType<typeof setup>) {
+	const getState = () => ({
+		frequency: f.sources.getCaps("rtl")!.centerFreq!,
+		sampleRate: 2_400_000,
+		controlMode: "internal" as const,
+		directSampling: "off" as const,
+	})
+	const tuner = Object.assign(new EventEmitter(), { getState })
+	const index = createDecoderProvenanceIndex(f.manager, () => "rtl", tuner)
+	onTestFinished(() => index.dispose())
+	return { index, tuner }
+}
+
+it("tracks a placed raw offset without reading status again on retune", async () => {
+	const f = setup({
+		type: "multimon-ng",
+		channelizer: false,
+		options: { offsetHz: 25_000 },
+	})
+	f.sources.caps.set("rtl", good)
+	const { index, tuner } = provenance(f)
+	await f.manager.startAll()
+	expect(f.manager.getStatus("configured")?.placements).toMatchObject([
+		{ reach: "raw", primary: true },
+	])
+	const status = vi.spyOn(f.manager, "getStatus")
+	f.sources.setCenter("rtl", 150_050_000)
+	tuner.emit("state-changed", "rtl", tuner.getState())
+	expect(
+		index.lookup("configured", { sourceId: "rtl", channelHz: null })
+			?.targetFrequenciesHz,
+	).toEqual([150_075_000])
+	expect(status).not.toHaveBeenCalled()
+})
+
+it.each(["recording", "sdrpp-network"] as const)(
+	"keeps the declared raw IQ offset without tuner proof for %s",
+	async sourceType => {
+		const f = setup({
+			type: "multimon-ng",
+			channelizer: false,
+			options: { offsetHz: 25_000 },
+		})
+		f.sources.caps.set("rtl", good)
+		const tuner = new TunerController(
+			pino({ level: "silent" }),
+			f.sources as unknown as SourceManager,
+		)
+		tuner.initializeSource("rtl", good, sourceType)
+		expect(tuner.getState("rtl")).toBeUndefined()
+		const index = createDecoderProvenanceIndex(f.manager, () => "rtl", tuner)
+		onTestFinished(() => index.dispose())
+		await f.manager.startAll()
+		expect(f.manager.getStatus("configured")).toMatchObject({
+			running: true,
+			placements: [{ reach: "raw", primary: true }],
+			targetFrequenciesHz: [150_025_000],
+		})
+		expect(
+			index.lookup("configured", { sourceId: "rtl", channelHz: null }),
+		).toMatchObject({
+			targetFrequenciesHz: [150_025_000],
+			tuningTrust: "unverified",
+		})
+	},
+)
+
+it("discards a retired channel worker binding", async () => {
+	const f = setup({
+		useChannelizer: true,
+		options: { channelsHz: [446_100_000, 446_125_000] },
+	})
+	const { index } = provenance(f)
+	await f.manager.startAll()
+	const worker = placementKey("configured", "rtl", "channel", 446_125_000)
+	expect(index.lookup(worker)).not.toBeNull()
+	await f.manager.removeDecoder(worker)
+	expect(index.lookup(worker)).toBeNull()
+})
+
+it("keeps a raw channelHz fixed across capture moves, overriding offsetHz", async () => {
+	const f = setup({
+		channelizer: false,
+		options: { channelHz: 446_125_000, offsetHz: 6_000 },
+	})
+	await f.manager.startAll()
+	expect(f.startedOffsets).toEqual([25_000])
+	f.sources.setCenter("rtl", 446_150_000)
+	await vi.advanceTimersByTimeAsync(350)
+	expect(f.startedOffsets).toEqual([25_000, -25_000])
+	expect(f.manager.getStatus("configured")).toMatchObject({
+		targetFrequenciesHz: [446_125_000],
+		placements: [{ reach: "raw", channelHz: 446_125_000 }],
+	})
+})
 
 it("raw fallback shifts exactly to the VFO and resets when VFO disappears", async () => {
 	const f = setup({ channelizer: false })

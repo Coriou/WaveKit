@@ -32,6 +32,39 @@ host's loopback interface. Port 4713 carries RTL-TCP IQ when enabled. The app re
 the selected config from `/app/config`; the repository's `config/` directory
 is mounted read-only, and `decoded_calls/` is writable for recordings.
 
+## When WaveKit says a newer version saved the state
+
+`state-too-new` means the installed core found a newer format in
+`scanner.storage.dir/state-format.json` (by default `<stateDir>/scanner/state-format.json`)
+or a newer scanner state file. Even with scanning switched off, WaveKit leaves the data
+in place and opens it read-only. Nothing was deleted. The API, spectrum and live listening
+still work. Scans, recordings, saved changes and automatic cleanup are paused.
+
+Install the newer version again and restart with the same state directory. Leave the marker
+and original files alone. If you must run an older version, stop the core and
+[restore a compatible backup to a separate directory](engineering/scanner-rules.md#upgrade-and-rollback).
+Older builds without this check can damage newer state.
+
+Protection relies on the format marker saved by WaveKit. Keep the state root and its
+scanner directory together, including a custom `scanner.storage.dir`. A file changed
+or restored by hand on its own can bypass the check.
+
+`state-marker-unavailable` means WaveKit could not read or safely publish the format marker.
+Saving and scanning stay paused until restart even if access returns. Check free space, permissions
+and filesystem sync support for `scanner.storage.dir` (by default `<stateDir>/scanner`).
+If that folder is empty or contains only the marker or its temporary file, WaveKit
+must also be able to list, open and sync every parent folder. Permission to traverse
+a parent alone is insufficient. Grant the service account read and search access on
+the affected parent folder, then restart with the same version.
+
+Check `stateBackup` in [scanner status](API.md#get-apiscanner) first. If it says
+`pending`, let the copy finish before restarting. For `skipped`, check the reason
+and [backup recovery steps](engineering/scanner-rules.md#upgrade-and-rollback).
+Keep the originals and the entire `.backups` directory together. After a restart
+WaveKit retries from the originals or finishes publishing a verified copy.
+It leaves older partials in place. Spectrum and live listening remain available
+while saving is paused.
+
 ## Connect to the Pi
 
 After the Pi's SDR-host container starts, create a private local config:
@@ -139,19 +172,44 @@ These were seen together on a Mac on 2026-11-01; check them in this order.
 
 ## Use a directly connected USB dongle
 
-Keep WaveKit and its decoders in Docker. USB access depends on the Linux host
-or VM used by your container runtime:
+### Mac with OrbStack
 
-- On a Linux host, the SDR-host container can access `/dev/bus/usb` directly.
-- [OrbStack supports USB passthrough to machines and containers](https://docs.orbstack.dev/features/usb)
-  and lists RTL-SDR Blog v3 among its tested devices. Use the container flow
-  below for a dongle plugged into this Mac.
-- [Docker Desktop does not provide direct USB passthrough](https://docs.docker.com/desktop/troubleshoot-and-support/faqs/general/).
-  A reachable `rtl_tcp` bridge is another source option.
+Leave the dongle attached to macOS. The host runs `rtl_tcp`, its supervisor
+and the web development server. The core and decoders run in Docker.
+Install Node.js 24+, pnpm 10 and [Homebrew librtlsdr](https://formulae.brew.sh/formula/librtlsdr)
+(`brew install librtlsdr`). From the repository root, prepare the web app once.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter @wavekit/api-types build
+```
+
+With OrbStack running and the [core image](#start-without-hardware) available,
+run `make usb`. Open the printed address (normally <http://127.0.0.1:5174/>).
+Plug in one RTL-SDR now or later. Ctrl-C stops this session.
+
+This mode needs no pairing. The **Recordings** page, saved frequencies,
+operator preferences and changes to decoder settings require a protected core
+and are unavailable here.
+
+The launcher uses the `wavekit-app` image in a fresh container named
+`wavekit-usb-app`. It never builds or pulls an image. If `wavekit:local-core`
+is missing, run `docker build --target final-core -t wavekit:local-core .` once.
+Select another local core image with `WAVEKIT_APP_IMAGE`.
+
+The launcher checks the [required ports](LOCAL-SETUP.md#use-a-usb-rtl-sdr-dongle-on-macos-or-linux)
+first. By default it chooses a random receiver port to avoid connecting to
+another SDR app that starts on port 1234 while the dongle is unplugged.
+USB state and decoded calls live under `data/usb/` even when
+`WAVEKIT_STATE_DIR` is set for a Pi. The bridge profile
+(`config/docker-usb-bridge.yaml`) connects to the host's loopback receiver
+and status endpoint through `host.docker.internal`. On runtimes that cannot
+reach host loopback, use USB passthrough where available.
 
 ### OrbStack or Linux: fully containerized USB source
 
-On OrbStack, use its Devices tab to identify and attach **only the RTL-SDR
+For a fully containerized alternative, [OrbStack supports USB passthrough](https://docs.orbstack.dev/features/usb).
+Use its Devices tab to identify and attach **only the RTL-SDR
 dongle** to Linux. Keep the SD-card reader on the Mac. The CLI offers the same
 selection:
 

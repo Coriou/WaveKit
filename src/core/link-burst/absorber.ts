@@ -44,6 +44,9 @@ export function createBurstAbsorber(
 	let head = 0
 	let length = 0
 	let absorbed = 0
+	// Positions count accepted ring bytes only. A partial release can leave
+	// several distinct losses in the ring as more input arrives behind them.
+	const gaps: { at: number; bytes: number }[] = []
 	let overflow = 0
 	let overflowChunks = 0
 	let flushed = 0
@@ -198,9 +201,10 @@ export function createBurstAbsorber(
 			) {
 				releaseStarted = true
 				blocks++
-				const size =
-					Math.floor(Math.min(length, ABSORBER_RELEASE_BYTES) / frameBytes) *
-					frameBytes
+				const gap = gaps[0]
+				const beforeGap = gap ? gap.at - (absorbed - length) : length
+				const available = Math.min(length, ABSORBER_RELEASE_BYTES, beforeGap)
+				const size = Math.floor(available / frameBytes) * frameBytes
 				const chunk = Buffer.allocUnsafe(size)
 				const first = Math.min(size, ring.length - head)
 				ring.copy(chunk, 0, head, head + first)
@@ -211,7 +215,10 @@ export function createBurstAbsorber(
 					endHolding(now)
 					endOverflow(now)
 				}
-				fanout.distribute(chunk)
+				if (gap && size === beforeGap) {
+					gaps.shift()
+					fanout.distribute(chunk, gap.bytes)
+				} else fanout.distribute(chunk)
 			}
 			if (length >= frameBytes && !gated(now) && continuation === null) {
 				continuation = setImmediate(() => {
@@ -286,6 +293,7 @@ export function createBurstAbsorber(
 		flushed += length
 		flushes[index()] = flushes[index()]! + length
 		length = head = 0
+		gaps.length = 0
 		endHolding(now)
 		endOverflow(now)
 		since.clear()
@@ -340,6 +348,12 @@ export function createBurstAbsorber(
 			}
 			const lost = chunk.length - accepted
 			if (lost > 0) {
+				// SourceManager aligns IQ before ingest. Round a split frame
+				// up to the next whole sample, as the channelizer does.
+				const at = absorbed + ((frameBytes - (length % frameBytes)) % frameBytes)
+				const last = gaps.at(-1)
+				if (last?.at === at) last.bytes += lost
+				else gaps.push({ at, bytes: lost })
 				// Overflow path only: refresh the hold and charge the branches
 				// holding it (congested, active and not excluded), else the
 				// laggards this hold excluded, which this refresh may just have.

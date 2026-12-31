@@ -2,10 +2,8 @@
  * Longevity: the scanner's pre-migration state backup at startup against the number of
  * recordings (measure only, not CI). Builds a scanner state directory in a temporary folder with
  * an older format marker, a few state files and --recordings recording files (default 10 000)
- * in --folders discovery folders (default 250), then times `ensurePreMigrationBackup` (what
- * `ScannerPersistence.load` awaits before "Scanner started"), split into its phases by the
- * test seams (link, fsync), and, when the build defers the recording links
- * (`completeDeferredLinks`), the time until they are done. The directory is deleted at the end.
+ * in --folders discovery folders (default 250). Times the startup wait and any work that
+ * continues read-only after the deadline, including link and flush costs. Removes the fixture.
  *
  *   pnpm exec esbuild scripts/longevity/state-backup-start.ts --bundle --platform=node \
  *     --format=esm --packages=external --outfile=output/longevity/state-backup-start.mjs
@@ -39,7 +37,7 @@ const dir = await mkdtemp(join(os.tmpdir(), "wavekit-state-backup-"))
 try {
 	await writeFile(
 		join(dir, backup.STATE_FORMAT_FILE),
-		`${JSON.stringify({ fileVersion: 0, heldJournalFormat: 0 })}\n`,
+		`${JSON.stringify({ fileVersion: 0, heldJournalFormat: 0, revision: 0 })}\n`,
 	)
 	await writeFile(join(dir, "discoveries.json"), "x".repeat(200_000))
 	await writeFile(join(dir, "journal.ndjson"), "y".repeat(100_000))
@@ -69,13 +67,11 @@ try {
 			links++
 			linkMs += performance.now() - t
 		},
-		fsync: async (path: string, kind: "file" | "dir") => {
+		fsync: async (path: string) => {
 			const t = performance.now()
 			const handle = await open(path, "r")
 			try {
 				await handle.sync()
-			} catch (err) {
-				if (kind === "file") throw err
 			} finally {
 				await handle.close()
 			}
@@ -87,24 +83,19 @@ try {
 		`links ${links} (sum ${ms(linkMs)} ms), fsyncs ${syncs} (sum ${ms(syncMs)} ms)`
 	console.log(`state: ${RECORDINGS} recordings; load ${load()}`)
 	const t0 = performance.now()
-	const out = await backup.ensurePreMigrationBackup(seams)
+	const out = await backup.prepareStateForStartup(seams)
 	console.log(
 		`before "started": ${ms(performance.now() - t0)} ms (${out.kind}); ${counts()}; load ${load()}`,
 	)
-	// Feature-detected, so the same script measures a build without the deferred half.
-	const deferred = (
-		backup as {
-			completeDeferredLinks?: (o: typeof seams) => Promise<{ kind: string }[]>
-		}
-	).completeDeferredLinks
-	if (deferred) {
-		links = linkMs = syncs = syncMs = 0
-		const t1 = performance.now()
-		const done = await deferred(seams)
+	if (out.kind === "pending" && out.completion) {
+		const done = await out.completion
 		console.log(
-			`after "started", in the background: ${ms(performance.now() - t1)} ms (${done.map(d => d.kind).join(",")}); ${counts()}; load ${load()}`,
+			`total: ${ms(performance.now() - t0)} ms (${done.kind}); ${counts()}; load ${load()}`,
 		)
 	}
+	const start = performance.now()
+	const same = await backup.prepareStateForStartup(seams)
+	console.log(`restart: ${ms(performance.now() - start)} ms (${same.kind})`)
 } finally {
 	await rm(dir, { recursive: true, force: true })
 }

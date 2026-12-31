@@ -400,11 +400,13 @@ export class ListenController extends Store<ListenState> {
 	}
 
 	/** Ends a recording that stopped by itself (or with Listen) and hands its file to `onEnd`. */
-	private endRecording(): void {
+	endRecording(): boolean {
 		const rec = this.recorder
 		const onEnd = this.recordEnd
 		const wav = this.stopRecording()
-		if (rec && wav && onEnd) onEnd(wav, rec.startedAt)
+		if (!rec || !wav || !onEnd) return false
+		onEnd(wav, rec.startedAt)
+		return true
 	}
 
 	/** Stops recording; the WAV, or null when nothing was recording. */

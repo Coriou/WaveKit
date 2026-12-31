@@ -1,7 +1,7 @@
 /**
  * Opt-in bench (WAVEKIT_NFM_BENCH=1), report only: no time decides a pass. The recorder's per-slice
  * block (readSlice: `process` per MAX_SLICE_SAMPLES piece of a 25 ms slice, then the tone twin
- * copied) on the JS and the wasm chain, alternated, at 1.024 and 2.4 Msps with 1 and 2 sessions.
+ * copied) on the JS and the wasm chain, alternated, at 1.024 and 2.4 Msps with 1, 2 and 6 sessions.
  * Thread CPU per second of IQ (process.threadCpuUsage), the worst and p99 slice, and a catch-up
  * turn (1 s of IQ back to back). The scene is an NFM QSO with CTCSS, generated before timing.
  *
@@ -65,7 +65,7 @@ function measure(
 	scene: Uint8Array,
 ): Run {
 	const { runtime } = testRuntime(path === "js" ? "js" : "auto")
-	const offsets = [93_750, -187_500]
+	const offsets = [93_750, -187_500, 300_000, -62_500, 12_500, -412_500]
 	const chains = offsets
 		.slice(0, sessions)
 		.map(offsetHz =>
@@ -127,7 +127,7 @@ describe.skipIf(!BENCH || !nfmWasmAvailable)("wideband NFM chain bench", () => {
 				offsetHz: 93_750,
 				syllables: true,
 			}).next(2 * fs, true)
-			for (const sessions of [1, 2])
+			for (const sessions of [1, 2, 6])
 				for (let r = 0; r < ROUNDS; r++)
 					for (const path of r % 2 === 0
 						? (["js", "wasm"] as const)

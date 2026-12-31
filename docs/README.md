@@ -15,7 +15,8 @@ the top.
 | [SDR host setup](SDR-HOST-SETUP.md) and [fresh-card Pi](../packages/sdr-host/README.md) | Prepare a Raspberry Pi as the receiver                           |
 | [Native development](LOCAL-SETUP.md)                                                    | Run the core without Docker                                      |
 | [CLI dashboard](CLI.md)                                                                 | The terminal dashboard                                           |
-| [ADS-B](ADSB.md), [digital voice](DIGITAL-VOICE.md), [scanner](SCANNER.md)              | Feature guides                                                   |
+| [Scanner](SCANNER.md)                                                                   | Watch a frequency range, scan a band and read the results        |
+| [ADS-B](ADSB.md), [digital voice](DIGITAL-VOICE.md)                                     | Feature guides                                                   |
 | [Aircraft data link](AIRCRAFT-DATALINK.md)                                              | ACARS and VDL2: who sent a message, labels, linking aircraft     |
 | [Security](SECURITY.md)                                                                 | Access, pairing, version pinning                                 |
 
@@ -23,7 +24,7 @@ the top.
 
 | Page                                | What it covers                                                                  |
 | ----------------------------------- | ------------------------------------------------------------------------------- |
-| [API](API.md)                       | REST and WebSocket contract                                                     |
+| [API](API.md)                       | [Find a route by task](API.md#find-an-api-by-task), WebSocket messages and audio |
 | [Agent recipes](AGENTS-API.md)      | Machine token, status, tuning, gain, decoders, activity and IQ capture by curl  |
 | [Core reference](CORE-REFERENCE.md) | Tuner control, RTL-TCP relay, live audio, configuration, RTL-SDR, Docker images |
 | [Docker setup](DOCKER-SETUP.md)     | Compose profiles and image builds                                               |
@@ -35,6 +36,7 @@ the top.
 | [Contributing](../CONTRIBUTING.md)   | Setup, checks, and keeping docs in step with the code |
 | [Architecture](ARCHITECTURE.md)      | How the core is put together                          |
 | [Adding a decoder](DECODER-GUIDE.md) | Decoder adapters                                      |
+| [Scanner rules and measurements](engineering/scanner-rules.md) | Sweep timing, evidence, recordings and benchmarks |
 | [Performance rules](PERFORMANCE.md)  | Hot-path rules for IQ, DSP and audio                  |
 | [Web app design](web/DESIGN.md)      | The web app's design system and decisions             |
 | [Roadmap](ROADMAP.md)                | Reliability and portable receiver roadmap             |

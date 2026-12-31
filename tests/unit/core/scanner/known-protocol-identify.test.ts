@@ -9,7 +9,7 @@ import type {
 } from "../../../../src/core/scanner/types.js"
 import { DecoderSpawnError } from "../../../../src/utils/errors.js"
 import { trackOf } from "../../../mocks/scanner/identify-fakes.js"
-import { flushAsync } from "../../../mocks/scanner/probe-fakes.js"
+import { flushAsync, gateDirewolf } from "../../../mocks/scanner/probe-fakes.js"
 import { FakeMemory, harness } from "./identify-heard-fakes.js"
 
 const dmrTrack = () => trackOf({ acf30: -0.94, acf60: 0.99 })
@@ -129,6 +129,25 @@ describe("known protocol first (WG11 1.7)", () => {
 		})
 		expect(trying.trials.map(t => t.protocol)).toEqual(["dmr", "nxdn96"])
 		expect(mem.calls).toEqual([])
+	})
+
+	it("an unopened KISS connection is cancelled without a known APRS miss", async () => {
+		const mem = new FakeMemory(
+			new Map([["d_1", { protocol: "aprs", confidence: "decoded" }]]),
+		)
+		const h = harness({
+			port: null,
+			discovery: discovery("decoded", "aprs"),
+			request: { protocols: ["aprs"] },
+			knownProtocols: mem,
+		})
+		const gate = gateDirewolf(h.decoders)
+		await h.start()
+		expect(gate.ready).toBeDefined()
+		await h.settle()
+		expect(h.trials()).toMatchObject({ aprs: "cancelled" })
+		expect(mem.calls).toEqual([])
+		expect(h.decoders.removed).toHaveLength(1)
 	})
 
 	it("a decode resets the count", async () => {

@@ -396,7 +396,7 @@ const scanner = z.object({
 	enabled: z.boolean(),
 	channelizerAvailable: z.boolean(),
 	disk: z.enum(["ok", "disk-low"]),
-	jobs: z.object({ active: count, total: count }),
+	jobs: z.object({ active: count.nullable(), total: count.nullable() }),
 	budgets: z.object({
 		cpuBudgetCores: hz,
 		cpuCoresInUse: hz,

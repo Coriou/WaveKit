@@ -319,7 +319,9 @@ describe("review regressions (scanner side)", () => {
 				// an undecoded burst just refreshed the discovery's activity time
 				lastSeenAt: new Date(clock + 7 * 3_600_000).toISOString(),
 			}
-			vi.spyOn(internals.store, "near" as never).mockReturnValue([d] as never)
+			vi.spyOn(internals.store, "activityNear" as never).mockReturnValue(
+				[d] as never,
+			)
 			vi.spyOn(internals.store, "get" as never).mockReturnValue(d as never)
 			const w = { lowHz: CENTRE - 512_000, highHz: CENTRE + 512_000 }
 			// never decoded in this process: no decode time, no decode history
@@ -429,7 +431,7 @@ describe("review regressions (scanner side)", () => {
 				proof: { kind, at: proofAt },
 			})
 			const w = { lowHz: CENTRE - 512_000, highHz: CENTRE + 512_000 }
-			vi.spyOn(internals.store, "near" as never).mockReturnValue([
+			vi.spyOn(internals.store, "activityNear" as never).mockReturnValue([
 				analog("a", RF, at(60_000)),
 				analog("b", RF + 12_500, at(0), "analog-tone"),
 				// Mixed: a decoded discovery is never analog evidence.
@@ -454,7 +456,7 @@ describe("review regressions (scanner side)", () => {
 				Array.from({ length: n }, (_, i) =>
 					analog(`x${i}`, RF + i * 12_500, at(i)),
 				)
-			vi.spyOn(internals.store, "near" as never).mockReturnValue(
+			vi.spyOn(internals.store, "activityNear" as never).mockReturnValue(
 				proofs(512) as never,
 			)
 			const atBound = svc.activityHistory("rtl", w).analog
@@ -470,7 +472,7 @@ describe("review regressions (scanner side)", () => {
 				decodeTimes: Map<string, number>
 			}
 			svcTimes.decodeTimes.set("dec", clock - 1_000)
-			vi.spyOn(internals.store, "near" as never).mockReturnValue([
+			vi.spyOn(internals.store, "activityNear" as never).mockReturnValue([
 				...proofs(513),
 				decoded,
 			] as never)
@@ -493,7 +495,7 @@ describe("review regressions (scanner side)", () => {
 					return "detected"
 				},
 			}
-			vi.spyOn(internals.store, "near" as never).mockReturnValue([
+			vi.spyOn(internals.store, "activityNear" as never).mockReturnValue([
 				...proofs(512),
 				...Array.from({ length: 512 }, (_, i) => ({
 					...decoded,

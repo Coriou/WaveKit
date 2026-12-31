@@ -86,7 +86,10 @@ export function BandPlansPage({
 
 	if (!state.view)
 		return (
-			<div className="wkf-set-nothing">
+			<div
+				className="wkf-set-nothing"
+				data-wk-load-failed={state.error ? "" : undefined}
+			>
 				{state.error
 					? `Band plans did not load: ${state.error}`
 					: "Loading band plans…"}

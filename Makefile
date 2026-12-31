@@ -6,7 +6,7 @@
 
 .PHONY: help \
 	app-up app-down app-logs app-status \
-	dev dev-local dev-protected dev-rtl rtl-serve doctor dev-dashboard dev-dashboard-build dev-configs \
+	dev dev-local dev-protected dev-rtl usb rtl-serve doctor dev-dashboard dev-dashboard-build dev-configs \
 	dev-stack dev-stack-down dev-stack-logs dev-shell dev-status \
 	docker-init docker-build docker-push docker-clean docker-prune \
 	demod-test \
@@ -76,6 +76,9 @@ dev-protected: ## Run protected mode on loopback with throwaway access state (no
 
 dev-rtl: ## Run natively with IQ from local rtl_tcp (start rtl-serve first)
 	@pnpm dev:rtl
+
+usb: ## Start the local USB receiver, core and web app together
+	@node ./scripts/usb.mjs
 
 rtl-serve: ## Serve a plugged-in USB RTL-SDR with native rtl_tcp on localhost:1234
 	@pnpm rtl:serve

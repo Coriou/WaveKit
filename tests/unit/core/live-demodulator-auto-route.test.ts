@@ -437,7 +437,7 @@ describe("auto listen route: transport", () => {
 })
 
 describe("auto listen route: access parity with /stream (1.2)", () => {
-	it("legacy: same wildcard CORS and OPTIONS preflight", async () => {
+	it("legacy: same origin checks and OPTIONS preflight", async () => {
 		const h = await harness()
 		const port = h.port()
 		for (const method of ["GET", "OPTIONS"]) {

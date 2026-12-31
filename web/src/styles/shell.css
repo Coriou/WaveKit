@@ -42,7 +42,6 @@
 	}
 	.wk-shell-island[data-island="receiver"] {
 		width: 300px;
-		transition: right var(--wk-dur-4) var(--wk-ease-inout);
 	}
 	.wk-shell-island[data-island="listen"] {
 		width: 340px;
@@ -363,6 +362,10 @@
 		font-weight: 700;
 		color: var(--wk-text-3);
 	}
+	/* the active view's button is as wide for Map as for Spectrum: the dock, and every drawer beside it, stand still */
+	.wk-dock .wk-icon-btn[data-labelled] {
+		min-width: 114px;
+	}
 	.wk-dock .wk-icon-btn:hover {
 		color: var(--wk-text);
 	}
@@ -412,7 +415,6 @@
 		position: absolute;
 		z-index: 4;
 		display: flex;
-		transition: width var(--wk-dur-4) var(--wk-ease-inout);
 	}
 	.wk-shell-drawer:focus {
 		outline: none;
@@ -434,52 +436,11 @@
 	.wk-shell-drawer > * {
 		backdrop-filter: none;
 	}
-	/* the drawer's resize grip (Immersive board): faint accent bar, full accent and taller on hover, focus and drag */
-	.wk-shell-grip {
-		position: absolute;
-		z-index: 5;
-		width: 20px;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		border-radius: 6px;
-		cursor: col-resize;
-		touch-action: none;
+	.wk-shell-drawer[data-joined~="top"] > .wk-drawer {
+		border-top-left-radius: 0;
 	}
-	.wk-shell-grip:focus-visible {
-		outline-offset: -2px;
-	}
-	.wk-shell-grip-bar {
-		width: 4px;
-		height: 40px;
-		border-radius: 2px;
-		background: rgba(var(--wk-accent-rgb), 0.45);
-		opacity: 0.4;
-		transition:
-			opacity var(--wk-dur-2),
-			background var(--wk-dur-2),
-			height var(--wk-dur-2);
-	}
-	.wk-shell-grip:hover .wk-shell-grip-bar,
-	.wk-shell-grip:focus-visible .wk-shell-grip-bar,
-	.wk-shell-grip[data-on] .wk-shell-grip-bar {
-		opacity: 1;
-		background: var(--wk-accent);
-		height: 56px;
-	}
-	.wk-shell-grip-layer {
-		position: absolute;
-		inset: 0;
-		z-index: 9;
-		cursor: col-resize;
-	}
-	/* while resizing, the drawer, its pane, the Receiver, the dock and the card follow the pointer without easing */
-	.wk-shell[data-resizing] .wk-shell-drawer,
-	.wk-shell[data-resizing] .wk-shell-paneslot,
-	.wk-shell[data-resizing] .wk-shell-island,
-	.wk-shell[data-resizing] .wk-dock,
-	.wk-shell[data-resizing] .wk-shell-cardslot {
-		transition: none;
+	.wk-shell-drawer[data-joined~="bottom"] > .wk-drawer {
+		border-bottom-left-radius: 0;
 	}
 	.wk-shell-paneslot {
 		position: absolute;
@@ -503,6 +464,27 @@
 		display: grid;
 		border-radius: var(--wk-r-5) 0 0 var(--wk-r-5);
 		overflow: hidden;
+	}
+	/* the inner corner where a drawer runs on past its pane: the outline turns there with a curve, like its others */
+	.wk-shell-pane-fillet {
+		position: absolute;
+		right: 0;
+		width: 16px;
+		height: 16px;
+		background: radial-gradient(
+			circle at 0 100%,
+			transparent 15px,
+			var(--wk-line-14) 15.5px,
+			var(--wk-line-14) 16px,
+			var(--wk-surface) 16.5px
+		);
+	}
+	.wk-shell-pane-fillet[data-at="bottom"] {
+		top: calc(100% - 1px);
+	}
+	.wk-shell-pane-fillet[data-at="top"] {
+		bottom: calc(100% - 1px);
+		transform: scaleY(-1);
 	}
 	.wk-shell-pane-wait {
 		align-self: start;

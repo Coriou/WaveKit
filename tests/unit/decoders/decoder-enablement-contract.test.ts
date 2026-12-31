@@ -102,13 +102,14 @@ const baseConfig = {
 		maxBufferMs: 1000,
 		recordCalls: {
 			enabled: true,
-			minVoiceMs: 1000,
+			minVoiceMs: 200,
 			maxCallMs: 300_000,
 			retentionBytes: 2 * 1024 * 1024 * 1024,
 			retentionDays: 7,
 		},
 	},
 	api: {
+		cors: { origins: [] },
 		host: "0.0.0.0",
 		port: 9000,
 	},

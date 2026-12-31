@@ -1,6 +1,18 @@
 import path from "node:path"
 import process from "node:process"
 import { CtcssBank } from "../../../../../src/core/audio-tones/ctcss.js"
+import { DcsDecoder } from "../../../../../src/core/audio-tones/dcs.js"
+import {
+	onsetSearchSamples,
+	onsetTrim,
+} from "../../../../../src/core/scanner/channel/onset-trim.js"
+import {
+	ADMISSION_PARTIAL,
+	SpeechContentMeter,
+	admissionBranch,
+	admissionNoise,
+	speechHeard,
+} from "../../../../../src/core/scanner/channel/speech-content.js"
 import { ToneClassEvidence } from "../../../../../src/core/scanner/channel/tone-class.js"
 import {
 	VoiceActivityGate,
@@ -168,6 +180,14 @@ export function lsbDiff(
 
 export interface Verdicts {
 	frames: number
+	noise: boolean | null
+	partialNoise: boolean | null
+	noiseBranch: ReturnType<typeof admissionBranch>
+	partialBranch: ReturnType<typeof admissionBranch>
+	speechHeard: boolean
+	quieted: boolean | null
+	onset: ReturnType<typeof onsetTrim>
+	dcs: ReturnType<DcsDecoder["result"]>
 	/** VoiceActivityGate: latched, at which frame, and its conclusion over all the audio. */
 	gateVoiced: boolean
 	gateLatchFrame: number | null
@@ -189,9 +209,15 @@ export interface Verdicts {
  * class evidence; speechRun on the same runs), in 100 ms chunks, all frames in track.
  */
 export function verdicts(out: ChainOutput): Verdicts {
+	const meterSpeech = new SpeechContentMeter({ quieting: true })
+	meterSpeech.push(out.pcm)
+	const content = meterSpeech.result()
+	const quieting = meterSpeech.quieting()
+	const share = quieting?.quietedPeriodicShare ?? null
 	const gate = new VoiceActivityGate()
 	const meter = new VoiceOnAirMeter()
 	const bank = new CtcssBank()
+	const dcs = new DcsDecoder()
 	const evidence = new ToneClassEvidence()
 	let latch: number | null = null
 	const onAir: number[] = []
@@ -203,6 +229,7 @@ export function verdicts(out: ChainOutput): Verdicts {
 			const t = out.tone[i]!
 			const before = bank.blockCount()
 			bank.pushSample(t / 32_768)
+			dcs.pushSample(t / 32_768)
 			evidence.tone(bank, t)
 			if (bank.blockCount() !== before) blocks.push(bank.lastBlockToneIndex())
 		}
@@ -216,6 +243,14 @@ export function verdicts(out: ChainOutput): Verdicts {
 	}
 	return {
 		frames: out.pcm.length,
+		noise: admissionNoise(content, undefined, share),
+		partialNoise: admissionNoise(content, ADMISSION_PARTIAL, share),
+		noiseBranch: admissionBranch(content, undefined, share),
+		partialBranch: admissionBranch(content, ADMISSION_PARTIAL, share),
+		speechHeard: speechHeard(content),
+		quieted: quieting?.quietedRun ?? null,
+		onset: onsetTrim(out.pcm, onsetSearchSamples(300)),
+		dcs: dcs.result(),
 		gateVoiced: gate.voiced,
 		gateLatchFrame: latch,
 		gateConcluded: gate.conclude(),

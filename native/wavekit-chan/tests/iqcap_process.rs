@@ -171,6 +171,7 @@ impl Proc {
                     (Some("captured"), Some(probe.as_str())),
                     "{e}"
                 );
+                std::fs::remove_file(self.dir.out().join(format!("{probe}.cf32"))).unwrap();
                 return;
             }
             assert!(
@@ -287,6 +288,41 @@ fn capture_writes_a_private_file_and_reports_it() {
 }
 
 #[test]
+fn short_reads_preserve_wrapped_history_and_live_bytes() {
+    use wavekit_chan::iqcap::dsp::{CaptureDsp, ChainDesign};
+
+    let mut p = Proc::spawn(1000);
+    let bytes: Vec<u8> = (0..288_000).map(|k| (k * 37 % 251) as u8).collect();
+    // Force short reads, including an unpaired byte at the trigger. The ring
+    // holds 120,000 samples and the first 8,000 have just fallen out.
+    let mut start = 0;
+    for end in [250_000, 255_998, 256_001, 256_014, bytes.len()] {
+        p.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&bytes[start..end])
+            .unwrap();
+        p.consumed(end as u64 / 2);
+        if end == 256_001 {
+            p.capture(ID1, 8_000, 1000);
+            p.sync();
+        }
+        start = end;
+    }
+    p.send(&format!(r#"{{"type":"end","id":"{ID1}"}}"#));
+    let event = p.next();
+    assert_eq!(event["type"], "captured");
+    assert_eq!(event["gapSamples"], 0);
+    let mut out = Vec::new();
+    let design = ChainDesign::new(FS, 25_000.0).unwrap();
+    CaptureDsp::new(&design, 10_000.0).push_cu8(&bytes[16_000..], &mut out);
+    assert_eq!(event["samples"], out.len() / 2);
+    let expected: Vec<u8> = out.into_iter().flat_map(f32::to_le_bytes).collect();
+    let actual = std::fs::read(p.dir.out().join(format!("{ID1}.cf32"))).unwrap();
+    assert!(actual == expected, "capture differs from continuous input");
+}
+
+#[test]
 fn max_ms_finishes_the_capture_by_itself() {
     let mut p = Proc::spawn(500);
     p.capture(ID1, 0, 100);
@@ -399,6 +435,8 @@ fn flush_aborts_and_removes_tmp() {
     let mut p = Proc::spawn(1000);
     p.feed(5000);
     p.capture(ID1, 0, 1000);
+    // Flush must not overtake stdin and leave sample 1 in range after the reset.
+    p.consumed(5000);
     p.capture(ID2, 0, 1000);
     p.sync();
     assert_eq!(p.files().len(), 2);

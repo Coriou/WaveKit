@@ -12,7 +12,7 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		padding: 0 10px 4px;
+		padding: 3px 10px 4px;
 	}
 	.wkt-gap {
 		flex: 1;
@@ -23,69 +23,142 @@
 		overflow-y: auto;
 		display: flex;
 		flex-direction: column;
-		gap: 14px;
-		padding: 4px 18px 18px;
+		gap: 18px;
+		padding: 6px 18px 20px;
 	}
-	.wkt-head {
-		display: flex;
-		gap: 12px;
-		align-items: flex-start;
-	}
-	.wkt-head-main {
-		flex: 1;
-		min-width: 0;
+	.wkt-hero {
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
 	}
-	.wkt-head-line {
+	.wkt-eyebrow {
+		margin: 0;
 		display: flex;
-		align-items: baseline;
-		gap: 8px;
-		min-width: 0;
+		justify-content: space-between;
+		gap: 12px;
+		font-size: var(--wk-fs-sm);
+		color: var(--wk-text-2);
+		font-variant-numeric: tabular-nums;
+	}
+	.wkt-eyebrow > span {
+		color: var(--wk-accent);
 	}
 	.wkt-title {
 		margin: 0;
-		font-size: var(--wk-fs-xl);
+		font-family: var(--wk-font-head);
+		font-size: 30px;
+		line-height: 1.15;
 		font-weight: 700;
 		overflow-wrap: anywhere;
+		text-wrap: balance;
 	}
-	.wkt-time,
-	.wkt-sub {
+	.wkt-title[data-freq] {
+		font-size: 40px;
+		line-height: 1.05;
 		font-variant-numeric: tabular-nums;
-		color: var(--wk-text-2);
+	}
+	.wkt-title small {
+		margin-left: 6px;
+		font-size: 18px;
+		font-weight: 400;
+		color: var(--wk-text-3);
+	}
+	.wkt-sub {
+		margin: 0;
 		font-size: var(--wk-fs-md);
+		color: var(--wk-text-2);
+		font-variant-numeric: tabular-nums;
 	}
 	.wkt-listen-row {
 		display: flex;
 		align-items: flex-start;
-		gap: 6px;
+		gap: 12px;
 	}
 	.wkt-wave {
 		flex: 1;
 		min-width: 0;
 	}
-	.wkt-known {
-		margin: 4px 0 0;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
+	/* the one player of the view: a big disc beside a tall waveform (its times are under the wave) */
+	.wkt-listen .wkp-disc {
+		width: 52px;
+		padding: 10px 0;
 	}
-	.wkt-known-row {
+	.wkt-listen .wkp-disc-face {
+		width: 52px;
+		height: 52px;
+		background: var(--wk-accent);
+		border-color: var(--wk-accent);
+		color: var(--wk-on-accent);
+	}
+	.wkt-listen .wkp-disc-face > svg {
+		width: 20px;
+		height: 20px;
+	}
+	.wkt-listen .wkp-disc-dur {
+		display: none;
+	}
+	.wkt-listen .wkp-wave {
+		height: 72px;
+	}
+	.wkt-actions {
 		display: grid;
-		grid-template-columns: 72px minmax(0, 1fr);
-		gap: 10px;
+		grid-auto-flow: column;
+		grid-auto-columns: minmax(0, 1fr);
+		gap: 8px;
 	}
-	.wkt-known-row dt {
-		font-size: var(--wk-fs-sm);
+	.wkt-actions > .wk-btn {
+		height: var(--wk-h-lg);
+		text-decoration: none;
+	}
+	.wkt-tiles {
+		margin: 0;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+	}
+	.wkt-tile {
+		padding: 12px 14px;
+		border-radius: var(--wk-r-4);
+		background: var(--wk-well-glass);
+	}
+	/* an odd last tile takes the row */
+	.wkt-tile:last-child:nth-child(odd) {
+		grid-column: 1 / -1;
+	}
+	.wkt-tile dt {
+		font-size: var(--wk-fs-xs);
 		color: var(--wk-text-3);
 	}
-	.wkt-known-row dd {
-		margin: 0;
-		font-size: var(--wk-fs-md);
+	.wkt-tile dd {
+		margin: 2px 0 0;
 		display: flex;
 		flex-direction: column;
-		gap: 1px;
+	}
+	.wkt-tile strong {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		font-family: var(--wk-font-head);
+		font-size: 22px;
+		line-height: 1.25;
+		overflow-wrap: anywhere;
+	}
+	.wkt-tile[data-quiet] strong {
+		color: var(--wk-text-3);
+		font-weight: 400;
+	}
+	.wkt-tile dd > span {
+		font-size: var(--wk-fs-xs);
+		color: var(--wk-text-2);
+	}
+	.wkt-bars {
+		width: 20px;
+		height: 16px;
+		flex: none;
+		fill: var(--wk-line-18);
+	}
+	.wkt-bars [data-on] {
+		fill: var(--wk-accent);
 	}
 	.wkt-hint {
 		margin: 0;
@@ -108,9 +181,40 @@
 		align-items: center;
 		gap: 8px;
 	}
-	/* the channel's doors: one row, or a tidy wrap of whole buttons (never a broken label) */
-	.wkt-door-row > .wk-btn {
-		white-space: nowrap;
+	.wkt-door-list {
+		padding: 4px;
+		border-radius: var(--wk-r-4);
+		background: var(--wk-well-glass);
+	}
+	.wkt-door {
+		width: 100%;
+		text-align: left;
+	}
+	.wkt-door > svg {
+		width: 18px;
+		height: 18px;
+		flex: none;
+		color: var(--wk-accent);
+	}
+	.wkt-door > span {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+	}
+	.wkt-door b {
+		font-size: var(--wk-fs-md);
+		font-weight: 600;
+	}
+	.wkt-door small {
+		font-size: var(--wk-fs-xs);
+		color: var(--wk-text-2);
+	}
+	.wkt-door > .wkt-door-go {
+		width: 14px;
+		height: 14px;
+		color: var(--wk-text-3);
+		transform: rotate(-90deg);
 	}
 	.wkt-conv-list {
 		margin: 4px 0 0;
@@ -128,10 +232,20 @@
 	.wkt-conv-row[aria-current] {
 		font-weight: 600;
 	}
-	.wkt-this {
-		margin-left: auto;
-		color: var(--wk-text-3);
-		font-size: var(--wk-fs-xs);
+	.wkt-conv-bar {
+		flex: 1;
+		height: 4px;
+		border-radius: 2px;
+		overflow: hidden;
+	}
+	.wkt-conv-bar > i {
+		display: block;
+		height: 100%;
+		border-radius: 2px;
+		background: rgba(var(--wk-accent-rgb), 0.35);
+	}
+	.wkt-conv-row[aria-current] i {
+		background: var(--wk-accent);
 	}
 	.wkt-doors {
 		display: flex;
@@ -159,6 +273,21 @@
 		font: inherit;
 		font-size: var(--wk-fs-sm);
 		cursor: pointer;
+	}
+	.wkt-details > summary {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 10px 0 0;
+		border-top: 1px solid var(--wk-line-08);
+		list-style: none;
+	}
+	.wkt-details > summary > svg {
+		width: 14px;
+		height: 14px;
+	}
+	.wkt-details[open] > summary > svg {
+		transform: rotate(180deg);
 	}
 	.wkt-details summary {
 		cursor: pointer;

@@ -84,6 +84,9 @@ export function direwolfConfigPath(decoderId: string, root = tmpdir()): string {
 	return join(root, `wavekit-direwolf-${process.pid}`, `${name}.conf`)
 }
 
+// Allow ample room for an escaped AX.25 packet, even if the peer loses framing.
+const MAX_KISS_FRAME_BYTES = 8192
+
 /** KISS frame special bytes */
 const KISS_FEND = 0xc0 // Frame End
 const KISS_FESC = 0xdb // Frame Escape
@@ -93,6 +96,7 @@ const KISS_TFESC = 0xdd // Transposed Frame Escape
 const BASE_RECONNECT_DELAY = 2000
 const MAX_RECONNECT_DELAY = 30000
 const FIRST_CONNECT_DELAY = 2000
+const PROBE_RETRY_MS = 50
 
 /**
  * Configuration options for the Direwolf decoder.
@@ -200,8 +204,9 @@ export interface APRSData {
 export class DirewolfDecoder extends AudioDemodDecoder {
 	private options: DirewolfOptions
 	private readonly warnOption: NumericOptionWarn
-	private kissBuffer: Buffer = Buffer.alloc(0)
-	/** KISS frames that did not parse to an AX.25 UI frame with valid addresses. */
+	// null until FEND. An empty buffer still means the next byte starts a frame.
+	private kissBuffer: Buffer | null = null
+	/** Malformed, oversized or interrupted KISS frames. */
 	private droppedFrames = 0
 
 	// Network Consumer State (from NetworkProducerDecoder)
@@ -214,6 +219,7 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 	protected isStopping: boolean = false
 	/** The first connect after start, once direwolf had time to bind its KISS port. */
 	private connectTimer: ReturnType<typeof setTimeout> | null = null
+	private onProbeReady: (() => void) | null = null
 	/** Backoff of the KISS reconnects: base × 2^(attempt − 1), at most `reconnectMaxMs`. */
 	protected reconnectBaseMs = BASE_RECONNECT_DELAY
 	protected reconnectMaxMs = MAX_RECONNECT_DELAY
@@ -419,6 +425,20 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 		}, this.firstConnectDelayMs)
 	}
 
+	/**
+	 * A scanner trial can finish before the normal first attempt. Its input
+	 * stays with the pool until this socket connects, within the mode hold.
+	 * Fence late callbacks synchronously when the pool cancels the trial.
+	 */
+	connectProbeOutput(ready: () => void): () => void {
+		this.clearConnectTimers()
+		this.onProbeReady = ready
+		// Drain only the established connection. A new listener may reuse the port.
+		this.once("exit", () => this.stopOutput(true))
+		void this.connectToOutput()
+		return () => this.stopOutput()
+	}
+
 	private clearConnectTimers(): void {
 		if (this.connectTimer) {
 			clearTimeout(this.connectTimer)
@@ -431,16 +451,19 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 		this.isReconnecting = false
 	}
 
+	private stopOutput(drainConnected = false): void {
+		this.isStopping = true
+		this.clearConnectTimers()
+		if (!drainConnected || this.onProbeReady || this.tcpClient?.connecting)
+			this.disconnectFromOutput()
+		this.onProbeReady = null
+	}
+
 	/**
 	 * Stops the decoder process.
 	 */
 	override async stop(): Promise<void> {
-		this.isStopping = true
-		// Cancel the pending first connect and reconnects
-		this.clearConnectTimers()
-		// Disconnect network
-		this.disconnectFromOutput()
-		// Stop process
+		this.stopOutput()
 		await super.stop()
 		await this.removeInstanceConfig()
 	}
@@ -502,14 +525,18 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 
 		return new Promise<void>(resolve => {
 			const socket = createConnection({ host, port }, () => {
+				resolve()
+				if (this.tcpClient !== socket || this.isStopping) return
 				this.logger.info({ port }, "Connected to Direwolf KISS")
 				this.reconnectAttempts = 0
-				resolve()
+				const ready = this.onProbeReady
+				this.onProbeReady = null
+				ready?.()
 			})
 			this.tcpClient = socket
 
 			socket.on("data", (data: Buffer) => {
-				this.handleNetworkData(data)
+				if (this.tcpClient === socket) this.handleNetworkData(data)
 			})
 
 			socket.on("error", (err: Error) => {
@@ -528,12 +555,19 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 				resolve()
 				if (this.tcpClient !== socket) return
 				this.tcpClient = null
+				this.resetKissFrame()
 				if (!this.isStopping) this.scheduleReconnect()
 			})
 		})
 	}
 
+	private resetKissFrame(): void {
+		if (this.kissBuffer?.length) this.droppedFrames++
+		this.kissBuffer = null
+	}
+
 	protected disconnectFromOutput(): void {
+		this.resetKissFrame()
 		if (this.tcpClient) {
 			const socket = this.tcpClient
 			this.tcpClient = null
@@ -547,10 +581,12 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 		this.isReconnecting = true
 		this.reconnectAttempts++
 		const exponent = Math.min(this.reconnectAttempts - 1, 30)
-		const delay = Math.min(
-			this.reconnectBaseMs * Math.pow(2, exponent),
-			this.reconnectMaxMs,
-		)
+		const delay = this.onProbeReady
+			? PROBE_RETRY_MS
+			: Math.min(
+					this.reconnectBaseMs * Math.pow(2, exponent),
+					this.reconnectMaxMs,
+				)
 
 		this.logger.debug(
 			{ attempt: this.reconnectAttempts, delay },
@@ -568,7 +604,7 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 		await this.connectToOutput()
 	}
 
-	/** KISS frames dropped so far (malformed, or an address that is not a callsign). */
+	/** KISS frames dropped across all connections. */
 	getDroppedFrames(): number {
 		return this.droppedFrames
 	}
@@ -576,15 +612,23 @@ export class DirewolfDecoder extends AudioDemodDecoder {
 	private handleNetworkData(data: Buffer): void {
 		this.stats.bytesIn += data.length
 
-		// Append new data to buffer
-		this.kissBuffer = Buffer.concat([this.kissBuffer, data])
+		// A closing FEND can also open the next frame, even across reads.
+		const pending = this.kissBuffer
+		if (!pending && !data.includes(KISS_FEND)) return
+		const { frames, remaining } = extractKissFrames(
+			pending?.length ? Buffer.concat([pending, data]) : data,
+			pending !== null,
+		)
+		if (remaining.length > MAX_KISS_FRAME_BYTES) {
+			this.droppedFrames++
+			this.kissBuffer = null
+		} else {
+			this.kissBuffer = Buffer.from(remaining)
+		}
 
-		// Extract complete KISS frames
-		const frames = extractKissFrames(this.kissBuffer)
-		this.kissBuffer = frames.remaining
-
-		for (const frame of frames.frames) {
-			const aprs = parseKissFrame(frame)
+		for (const frame of frames) {
+			const aprs =
+				frame.length <= MAX_KISS_FRAME_BYTES ? parseKissFrame(frame) : null
 			// Malformed or non-callsign frames are counted, never logged (untrusted bytes).
 			if (!aprs) this.droppedFrames++
 			if (aprs) {
@@ -662,11 +706,15 @@ interface KissFrameResult {
  * KISS frames are delimited by FEND (0xC0) bytes.
  *
  * @param buffer - Buffer containing KISS data
+ * @param inFrame - A previous read supplied the opening FEND
  * @returns Object with extracted frames and remaining data
  */
-export function extractKissFrames(buffer: Buffer): KissFrameResult {
+export function extractKissFrames(
+	buffer: Buffer,
+	inFrame = false,
+): KissFrameResult {
 	const frames: Buffer[] = []
-	let start = -1
+	let start = inFrame ? 0 : -1
 
 	for (let i = 0; i < buffer.length; i++) {
 		if (buffer[i] === KISS_FEND) {
@@ -802,7 +850,8 @@ export function parseAx25Frame(frame: Buffer): APRSData | null {
 		return null
 	}
 
-	const info = frame.subarray(offset).toString("ascii")
+	// Preserve all eight bits, including literal FEND and FESC after unescaping.
+	const info = frame.subarray(offset).toString("latin1")
 
 	// Parse APRS data from information field
 	return parseAprsInfo(source, destination, path, info)
@@ -1025,8 +1074,9 @@ function clearObjectFields(result: APRSData): void {
  * Format: !DDMM.hhN/DDDMM.hhW$... or compressed format
  */
 function parsePositionReport(data: string, result: APRSData): void {
-	// Check for compressed format (starts with symbol table ID)
-	if (data.length >= 13 && /^[\/\\A-Z]/.test(data)) {
+	// Compressed positions start with a table ID, a letter overlay or a
+	// numeric overlay encoded as a–j to distinguish it from latitude digits.
+	if (data.length >= 13 && /^[\/\\A-Za-j]/.test(data)) {
 		parseCompressedPosition(data, result)
 		return
 	}
@@ -1063,7 +1113,16 @@ function parsePositionWithTimestamp(data: string, result: APRSData): void {
 function parseCompressedPosition(data: string, result: APRSData): void {
 	if (data.length < 13) return
 
-	const symTable = data.charAt(0)
+	// Eight base-91 digits (ASCII 33–123) must be followed by a printable
+	// non-space symbol (33–126). Plain text can otherwise look like a fix.
+	if (!/^[!-{]{8}[!-~]$/.test(data.slice(1, 10))) {
+		result.comment = result.raw
+		return
+	}
+
+	const table = data.charAt(0)
+	const numericOverlay = "abcdefghij".indexOf(table)
+	const symTable = numericOverlay < 0 ? table : String(numericOverlay)
 	const latChars = data.substring(1, 5)
 	const lonChars = data.substring(5, 9)
 	const symCode = data.charAt(9)

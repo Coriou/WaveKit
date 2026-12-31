@@ -18,6 +18,8 @@
  */
 
 import type { EfficiencyBudgetService } from "./enablement/budget-settings.js"
+import { decoderInputMismatch } from "../core/decoder-input.js"
+import { readChannelHz } from "./iq-decimate-decoder.js"
 import { EventEmitter } from "node:events"
 import { types } from "node:util"
 import { z } from "zod"
@@ -76,6 +78,7 @@ import type {
 	DecoderSettingValue,
 } from "@wavekit/api-types"
 import type { Readable } from "node:stream"
+import type { DigitalVoiceService } from "../core/digital-voice.js"
 import type {
 	Decoder,
 	DecoderBandAssessment,
@@ -104,6 +107,7 @@ import {
 	parseLoraMeshtasticOptions,
 } from "./builtin/lora-meshtastic.js"
 import { multimonHasPaging } from "./builtin/multimon-ng.js"
+import { DsdFmeDecoder } from "./builtin/dsd-fme.js"
 import type { LoraMeshtasticOptions } from "./builtin/lora-meshtastic.js"
 import { normalizeBandOverride, type ResolvedBand } from "./band-defaults.js"
 import { BandOverrideStore } from "./band-override-store.js"
@@ -144,6 +148,7 @@ import {
 	dsdTierKey,
 	isDsdActivitySync,
 } from "./enablement/dsd-activity.js"
+import { DsdMemory } from "./enablement/dsd-memory.js"
 import { ACTIVITY_MAX_OBSERVED } from "./enablement/activity-contract.js"
 import type {
 	ActivitySnapshot,
@@ -166,6 +171,7 @@ import { isChannelAdmissionReason } from "../core/channelizer/types.js"
 import { channelisedRatePlan } from "../core/channelizer/rate-plan.js"
 import { isValidRtlSampleRate } from "../core/tuner-controller.js"
 import type { FanoutManager } from "../core/fanout-manager.js"
+import type { ActivityProvenanceLookup } from "../core/activity/types.js"
 import type { SourceManager, SourceCaps } from "../core/source-manager.js"
 import { iqFrameBytes } from "../core/source-manager.js"
 import {
@@ -322,6 +328,8 @@ interface DecoderState {
 	intentionallyStopped: boolean
 	stopRevision: number
 	inputCaps?: SourceCaps
+	/** A detached raw mixer may still emit buffered output until its replacement starts. */
+	rawMixerStale?: boolean
 	branchId: string | null
 	branchFanout: FanoutManager | null
 	assignedSourceId: string | null
@@ -331,8 +339,6 @@ interface DecoderState {
 	lastPublishedHealth?: DecoderHealth
 	/** Timestamp of last output received */
 	lastOutputAt: Date | null
-	/** Version validation result (Requirements 27.1, 27.2, 27.3) */
-	versionValidation?: VersionValidationResult | undefined
 	/** Most recent failure; retained across auto-restarts, cleared by startDecoder */
 	lastError: DecoderLastError | null
 	/** When the current run started; scopes lastError to a run */
@@ -504,6 +510,8 @@ interface DecoderSuspension {
 }
 
 interface OpenChannelRef {
+	/** Granted input centre. A placement retuned in place carries its new centre. */
+	centerHz: number
 	/** The provider that opened it; releases go back to it after a swap. */
 	provider: ChannelProvider
 	channelId: string
@@ -651,7 +659,25 @@ export interface RatePreviewItem {
 	assessment: DecoderRateAssessment
 }
 
-/** A queued source evaluation; adapt=false never restarts running pipelines. */
+function inputChanged(
+	previous: SourceCaps | undefined,
+	caps: SourceCaps,
+): boolean {
+	return (
+		!previous ||
+		previous.sampleRate !== caps.sampleRate ||
+		previous.format !== caps.format ||
+		previous.kind !== caps.kind ||
+		previous.channels !== caps.channels
+	)
+}
+
+interface PendingTimer {
+	sourceId: string
+	timer: ReturnType<typeof setTimeout>
+}
+
+/** A queued source evaluation. A caps event forces adaptation even at identical settings. */
 interface PendingSourceEvaluation {
 	caps: SourceCaps | null
 	adapt: boolean
@@ -702,6 +728,8 @@ export interface DecoderManagerEvents {
 	"decoder:created": (decoderId: string) => void
 	/** Emitted after a decoder is removed from management */
 	"decoder:removed": (decoderId: string) => void
+	/** An internal worker id retired on removal or in-place retargeting. */
+	"decoder:placement-removed": (id: string) => void
 	/** Emitted when decoder version validation fails (Requirement 27.2) */
 	"decoder:version-mismatch": (
 		decoderId: string,
@@ -800,6 +828,31 @@ function loraCentreReach(
 		passbandHz: Math.min(loraCentrePassbandHz(parsed, frequency), usable),
 	}
 }
+
+// Only the identity already published at call_start can survive a raw retune.
+const RawCallStart = z.object({
+	callId: z.string().min(1),
+	txId: z.string().optional(),
+	startedAt: z.string().optional(),
+	protocol: z.string().nullish(),
+	talkgroup: z.number().nullish(),
+	source: z.number().nullish(),
+	slot: z.number().nullish(),
+	encrypted: z.boolean().optional(),
+})
+const RawCallEnd = z.object({
+	callId: RawCallStart.shape.callId,
+	encrypted: RawCallStart.shape.encrypted,
+	endedAt: z.string().optional(),
+	duration: z.number().optional(),
+	flags: z
+		.object({
+			encrypted: z.boolean().optional(),
+			timeout: z.boolean().optional(),
+			wavFileUpdate: z.boolean().optional(),
+		})
+		.optional(),
+})
 
 const ObservedChannelsSchema = z
 	.array(z.number().finite().int().positive())
@@ -1201,6 +1254,15 @@ export class DecoderManager extends EventEmitter {
 	private static readonly ACTIVITY_PASS_COALESCE_MS = 100
 	/** dsd-fme evidence tiers per RF channel (digital memory, escalating no-sync). */
 	private readonly dsdChannelTiers = new DsdChannelTiers()
+	private digitalMemory?: DsdMemory
+	private recalling = true
+
+	async loadDigitalMemory(dir: string, lostOwnership?: () => boolean) {
+		if (!this.config.enablement?.activity) return
+		const now = () => this.activityMonoNow()
+		this.digitalMemory = new DsdMemory(dir, this.log, now, lostOwnership)
+		await this.digitalMemory.load()
+	}
 	/**
 	 * The last "connected" event per source (activity clock), one per
 	 * configured source; deleted on "source-removed". A no-sync failure needs
@@ -1242,7 +1304,6 @@ export class DecoderManager extends EventEmitter {
 	private capsChangedHandler:
 		| ((sourceId: string, caps: SourceCaps) => void)
 		| null = null
-	private capsChangeDebounceTimer: ReturnType<typeof setTimeout> | null = null
 	/** Tail of the serial caps worker; each drain runs after the previous one. */
 	private capsWork: Promise<void> = Promise.resolve()
 	private efficiencyTimer: ReturnType<typeof setTimeout> | null = null
@@ -1252,7 +1313,7 @@ export class DecoderManager extends EventEmitter {
 	private destroying = false
 	private readonly pendingCapsChanges = new Map<
 		string,
-		PendingSourceEvaluation
+		PendingSourceEvaluation & { timer: ReturnType<typeof setTimeout> }
 	>()
 	private readonly bandOverrides: BandOverrideStore
 	/**
@@ -1265,6 +1326,16 @@ export class DecoderManager extends EventEmitter {
 	private channelizer: ChannelProvider | null = null
 	/** Optional activity publication; null leaves output handling unchanged. */
 	private activityPublisher: ActivityPublisher | null = null
+	/** Trust for a call's exact channel, read when the decoder first hears it. */
+	callProvenance?: ActivityProvenanceLookup
+	private placementVoice?: Pick<
+		DigitalVoiceService,
+		"preparePlacement" | "attachDecoder" | "removeChannel" | "resetCapture"
+	>
+
+	setPlacementVoice(voice: DigitalVoiceService): void {
+		this.placementVoice = voice
+	}
 	/** Review Focus 4: one error line per outage, not one per decoder. */
 	private channelizerUnavailableLogged = false
 	/** Per source: one pending re-evaluation for decoders held for channelizer-unavailable. */
@@ -2389,6 +2460,10 @@ export class DecoderManager extends EventEmitter {
 			...(placement.channelHz !== null ? ["channelHz", "offsetHz"] : []),
 		]
 		const restored: Record<string, unknown> = {}
+		if (state.unplaced === "source-rate-unknown") {
+			delete state.inputCaps
+			restored["inputCenterFreq"] = undefined
+		}
 		for (const key of keys) restored[key] = original.options[key]
 		const options = { ...state.config.options }
 		for (const key of keys)
@@ -2466,6 +2541,7 @@ export class DecoderManager extends EventEmitter {
 						mode: this.modeFor(state).mode,
 						startMode: state.startMode,
 						configuredSourceId: config.sourceId ?? null,
+						input: state.decoder.caps.input,
 						band: this.resolveBand(state).requirements,
 						bandRegion: this.resolveBand(state).region.code,
 						...bandWindow(this.assessBand(state)),
@@ -2482,6 +2558,9 @@ export class DecoderManager extends EventEmitter {
 								"frequencies",
 							].some(key => Object.hasOwn(config.options, key)) &&
 							config.frequencies === undefined,
+						rawChannelHz: VFO_CHANNEL_TYPES.includes(config.type)
+							? readChannelHz(config.options)
+							: undefined,
 						configuredChannelsHz: this.configuredChannels(
 							config,
 							caps?.centerFreq,
@@ -2538,6 +2617,7 @@ export class DecoderManager extends EventEmitter {
 						.find(assignment => assignment.wantsExclusiveSource)
 					return {
 						id: source.id,
+						caps,
 						centreHz: caps?.centerFreq ?? null,
 						sampleRateHz: caps?.sampleRate ?? null,
 						usableFraction: USABLE_WINDOW_FRACTION,
@@ -2861,6 +2941,7 @@ export class DecoderManager extends EventEmitter {
 					)
 				this.scheduleActivityDeadline(plan.activity.nextEvaluationMonoMs)
 			}
+			let victims: DecoderState[] | undefined
 			for (const worker of [...this.decoders.values()]) {
 				if (
 					worker.owner !== "placement" ||
@@ -2907,8 +2988,10 @@ export class DecoderManager extends EventEmitter {
 						}
 						if (this.decoders.get(worker.config.id) !== worker) continue
 						if (verdict === "retuned") {
-							this.decoders.delete(worker.config.id)
+							const previousId = worker.config.id
+							this.decoders.delete(previousId)
 							this.decoderSetVersion++
+							this.emit("decoder:placement-removed", worker.config.id)
 							this.sourceManager?.unassignDecoder(worker.config.id)
 							worker.config = { ...worker.config, id: moved.key }
 							this.decoders.set(moved.key, worker)
@@ -2923,7 +3006,7 @@ export class DecoderManager extends EventEmitter {
 							this.updateDecoderOptions(worker.decoder, {
 								channelHz: moved.channelHz,
 							})
-							this.startMovedListening(worker)
+							this.startMovedListening(worker, previousId)
 							continue
 						}
 					}
@@ -2939,13 +3022,25 @@ export class DecoderManager extends EventEmitter {
 					victimKeys.has(worker.placement.key)
 				// A removal left pending (DECODER_STOP_PENDING) keeps the short
 				// kill for the stop that arms it; other outcomes restore 5 s.
-				if (fastStop)
-					await stopDecoderWithKill(
-						worker.decoder,
-						DSD_VICTIM_STOP_KILL_MS,
-						() => this.removeDecoder(worker.config.id),
-					)
+				if (fastStop) (victims ??= []).push(worker)
 				else await this.removeDecoder(worker.config.id)
+			}
+			// Share one stop interval across simultaneous returns. Even on failure,
+			// drain every stop before leaving this pass or admitting replacements.
+			if (victims) {
+				const results = await Promise.allSettled(
+					victims.map(async worker => {
+						const id = worker.config.id
+						if (this.decoders.get(id) !== worker) return
+						await stopDecoderWithKill(
+							worker.decoder,
+							DSD_VICTIM_STOP_KILL_MS,
+							() => this.removeDecoder(id),
+						)
+					}),
+				)
+				for (const result of results)
+					if (result.status === "rejected") throw result.reason
 			}
 			for (const parent of [...this.decoders.values()]) {
 				if (parent.owner !== "config") continue
@@ -3007,23 +3102,39 @@ export class DecoderManager extends EventEmitter {
 					if (!parent.desiredRunning) continue
 					const config =
 						parent.effectiveConfig ?? parent.originalConfig ?? parent.config
-					this.registerDecoder(
-						{
-							...config,
-							id: placement.key,
-							sourceId: placement.sourceId,
-							useChannelizer: placement.reach === "channel",
-							options: {
-								...config.options,
-								...placement.options,
-								...(placement.channelHz !== null
-									? { channelHz: placement.channelHz }
-									: {}),
-							},
+					let child: DecoderConfig = {
+						...config,
+						id: placement.key,
+						sourceId: placement.sourceId,
+						useChannelizer: placement.reach === "channel",
+						options: {
+							...config.options,
+							...placement.options,
+							...(placement.channelHz !== null
+								? { channelHz: placement.channelHz }
+								: {}),
 						},
-						null,
-						parent.config.id,
-					)
+					}
+					const voice =
+						child.type === "dsd-fme" ? this.placementVoice : undefined
+					if (voice) {
+						child = await voice.preparePlacement(child, parent.config.id)
+						if (
+							this.destroying ||
+							parent.parentIntent !== parentIntent ||
+							this.decoders.get(parent.config.id) !== parent
+						) {
+							await voice.removeChannel(child.id)
+							continue
+						}
+					}
+					try {
+						const decoder = this.registerDecoder(child, null, parent.config.id)
+						voice?.attachDecoder(child.id, decoder)
+					} catch (err) {
+						await voice?.removeChannel(child.id)
+						throw err
+					}
 					state = this.decoders.get(placement.key)!
 					state.desiredRunning = parent.desiredRunning
 					state.intentionallyStopped = parent.intentionallyStopped
@@ -3040,7 +3151,8 @@ export class DecoderManager extends EventEmitter {
 						placementOptionsKey(placement.options)
 				let moved =
 					state.placement !== undefined &&
-					(state.placement.key !== placement.key ||
+					((state.rawMixerStale && state.decoder.getStatus().running) ||
+						state.placement.key !== placement.key ||
 						state.placement.channelHz !== placement.channelHz ||
 						optionsChanged ||
 						(rawOffsetHz !== undefined &&
@@ -3165,6 +3277,7 @@ export class DecoderManager extends EventEmitter {
 					const retryPending =
 						moved &&
 						(state.restartTimer !== null ||
+							state.restartRunning === true ||
 							state.direct?.phase === "exit-pending")
 					// A wanted worker whose start was already refused (suspended
 					// before its lifecycle exists) is not started again on every
@@ -3187,6 +3300,12 @@ export class DecoderManager extends EventEmitter {
 								() =>
 									parent.parentIntent === parentIntent && parent.desiredRunning,
 							)
+						} catch (error) {
+							if (!moved) throw error
+							// A rejected restart may emit no exit. Use the usual backoff
+							// and keep wiring the other placements on this receiver.
+							if (!state.restartTimer && parent.parentIntent === parentIntent)
+								this.handleDecoderExit(state, null, null)
 						} finally {
 							state.keepFailureAccounting = false
 						}
@@ -3395,6 +3514,7 @@ export class DecoderManager extends EventEmitter {
 				now,
 				since.liveAtCursor === true && live,
 			)
+		if (changed) this.digitalMemory?.forget(tierKey)
 		since.listenCursorMonoMs = now
 		since.liveAtCursor = live
 		since.connectedAtCursor = connected
@@ -3463,6 +3583,14 @@ export class DecoderManager extends EventEmitter {
 							placement.channelHz,
 						)
 					: null
+			// The first measurement must compete without a speculative incumbent.
+			if (
+				this.recalling &&
+				tierKey &&
+				(placement.origin === "activity" || placement.origin === "bandplan") &&
+				this.digitalMemory?.loaded(tierKey, placement.channelHz)
+			)
+				continue
 			const syncSeen =
 				tierKey !== null && this.dsdChannelTiers.held(tierKey, now)
 			const syncUntilMonoMs = syncSeen
@@ -3571,6 +3699,12 @@ export class DecoderManager extends EventEmitter {
 			incumbents,
 			recentMoves: [...this.activityMoves],
 			pendingStarts,
+		}
+		// Slots are shared across sources. Silence and epoch changes never rearm recall.
+		if (this.recalling && this.digitalMemory) {
+			if (plannerActivity.observed?.some(o => o.channelsHz.length))
+				this.recalling = false
+			else plannerActivity.recalled = this.digitalMemory.recalled(now)
 		}
 		const withActivity = { ...input, activity: plannerActivity }
 		let snapshots: readonly ActivitySnapshot[] = []
@@ -3888,10 +4022,7 @@ export class DecoderManager extends EventEmitter {
 		}
 
 		// Validate decoder version if constraints are specified (Requirements 27.1, 27.2, 27.3)
-		let versionValidation: VersionValidationResult | undefined
-		if (this.config.validateVersions) {
-			versionValidation = this.validateDecoderVersion(config)
-		}
+		if (this.config.validateVersions) this.validateDecoderVersion(config)
 
 		const optionIssues = this.checkDecoderOptions(config)
 
@@ -3913,7 +4044,6 @@ export class DecoderManager extends EventEmitter {
 			assignedSourceId: null,
 			lastHealth: "running",
 			lastOutputAt: null,
-			versionValidation,
 			lastError: null,
 			lastStartedAt: null,
 			ratePlan: undefined,
@@ -4968,9 +5098,7 @@ export class DecoderManager extends EventEmitter {
 		}
 		state.stagedOptions = null
 		// Counters and derived views as on a fresh create.
-		state.versionValidation = this.config.validateVersions
-			? this.validateDecoderVersion(config)
-			: undefined
+		if (this.config.validateVersions) this.validateDecoderVersion(config)
 		state.optionIssues = this.checkDecoderOptions(config)
 		delete state.inputCaps
 		if (!keepFailureAccounting) {
@@ -5048,7 +5176,7 @@ export class DecoderManager extends EventEmitter {
 		const state = this.decoders.get(id)
 		if (!state) return undefined
 		return {
-			running: state.decoder.getStatus().running,
+			running: !state.rawMixerStale && state.decoder.getStatus().running,
 			health: state.lastHealth,
 			suspended: state.suspension !== null,
 			owner: state.owner,
@@ -5106,6 +5234,19 @@ export class DecoderManager extends EventEmitter {
 											state.suspension.reasonCode),
 					}
 				: state.suspension
+		const incompatible =
+			state.unplaced === "unsupported-input-format" ||
+			state.unplaced === "unsupported-input-kind"
+		const sourceError =
+			incompatible && suspension
+				? createDecoderLastError(
+						state.decoder.caps.input === "iq"
+							? "This decoder needs an IQ receiver with U8_IQ samples."
+							: "This decoder needs a PCM audio source.",
+						"error",
+						suspension.since,
+					)
+				: null
 		return {
 			...state.decoder.getStatus(),
 			health: state.lastHealth,
@@ -5165,7 +5306,7 @@ export class DecoderManager extends EventEmitter {
 				config: state.config,
 				caps: state.decoder.caps,
 				assignedSourceId: state.assignedSourceId,
-				lastError: state.lastError,
+				lastError: sourceError ?? state.lastError,
 				idleTimeoutMs: this.config.idleTimeout,
 			}),
 			...this.placementTargetFields(state),
@@ -5263,7 +5404,12 @@ export class DecoderManager extends EventEmitter {
 	 * running): its pending local counts go to the old listening period, then
 	 * its source starts a fenced one (decoder-counters.ts ListeningStart.fenced).
 	 */
-	private startMovedListening(state: DecoderState): void {
+	private startMovedListening(
+		state: DecoderState,
+		previousId = state.config.id,
+	): void {
+		if (state.config.type === "dsd-fme")
+			this.placementVoice?.resetCapture(previousId, state.config.id)
 		flushDecoderCounters(state.decoder)
 		this.counterStore.startListening(state.parentId ?? state.config.id, {
 			source: state.counterSource,
@@ -5490,6 +5636,16 @@ export class DecoderManager extends EventEmitter {
 			this.counterStore.dropSource(state.parentId, state.counterSource)
 		}
 
+		if (
+			state.parentId &&
+			state.config.type === "dsd-fme" &&
+			this.placementVoice
+		)
+			void this.placementVoice
+				.removeChannel(id)
+				.catch(() =>
+					this.log.warn({ decoderId: id }, "Could not close placement audio"),
+				)
 		// Remove event listeners
 		state.decoder.removeAllListeners()
 
@@ -5497,7 +5653,9 @@ export class DecoderManager extends EventEmitter {
 		if (this.decoders.get(id) === state) {
 			this.decoders.delete(id)
 			this.decoderSetVersion++
-			if (state.owner !== "placement") {
+			if (state.owner === "placement")
+				this.emit("decoder:placement-removed", id)
+			else {
 				this.counterStore.forget(id)
 				this.emit("decoder:removed", id)
 			}
@@ -5563,6 +5721,7 @@ export class DecoderManager extends EventEmitter {
 		}
 
 		await this.stopAll()
+		await this.digitalMemory?.close()
 
 		for (const id of this.decoders.keys()) {
 			await this.removeDecoder(id)
@@ -5591,12 +5750,68 @@ export class DecoderManager extends EventEmitter {
 		}
 	}
 
+	/** The input feeding this instance at the first line, before a delayed call announcement. */
+	private snapshotCallBinding(
+		state: DecoderState,
+	): DecoderOutput["callBinding"] {
+		const sourceId = state.assignedSourceId ?? this.selectedSourceId(state)
+		if (!sourceId) return null
+		const unknown = {
+			sourceId,
+			targetFrequenciesHz: [],
+			tuningTrust: "unverified" as const,
+		}
+		try {
+			if (!this.sourceManager || state.rawMixerStale || state.channelStale)
+				return unknown
+			let hz: number | undefined
+			if (state.owner === "scanner") {
+				// Pre-roll and replay belong to the requested probe channel.
+				hz = state.config.frequencies?.[0]
+			} else {
+				const centre = this.sourceManager.getCaps(sourceId)?.centerFreq
+				if (centre === undefined || !(centre > 0)) return unknown
+				if (this.sourceManager.isRtlTcpSource(sourceId)) {
+					const proof = this.sourceManager.tuningLedger.trustNow(sourceId)
+					if (proof.trust === "unverified" || proof.frequency !== centre)
+						return unknown
+				}
+				// An in-place move updates the placement. Otherwise a granted
+				// channel already absorbed the offset. Only raw IQ needs a shift.
+				hz =
+					state.placement?.channelHz ??
+					state.channel?.centerHz ??
+					readChannelHz(state.config.options)
+				if (hz === undefined) {
+					const offset = state.config.options["offsetHz"]
+					hz =
+						centre +
+						(typeof offset === "number" && Number.isFinite(offset) ? offset : 0)
+				}
+			}
+			if (hz === undefined) return unknown
+			const binding = this.callProvenance?.(state.parentId ?? state.config.id, {
+				sourceId,
+				channelHz: hz,
+			})
+			return {
+				sourceId,
+				targetFrequenciesHz: [hz],
+				tuningTrust: binding?.tuningTrust ?? "unverified",
+			}
+		} catch {
+			return unknown
+		}
+	}
+
 	/**
 	 * Sets up event handlers for a decoder to forward events and handle auto-restart.
 	 * All handlers are wrapped in try-catch to ensure failure isolation (Requirement 10.1).
 	 */
 	private setupDecoderEventHandlers(state: DecoderState): void {
 		const { decoder } = state
+		if (decoder instanceof DsdFmeDecoder)
+			decoder.callBinding = () => this.snapshotCallBinding(state)
 
 		// The manager consumes output via events. Drain the parallel stream so
 		// unattended decoders do not retain every event for the lifetime of the app.
@@ -5606,6 +5821,7 @@ export class DecoderManager extends EventEmitter {
 		// (non-enumerable, set before any other listener reads the line). A placed worker is never
 		// `decoder:created`, so its lines are also forwarded under the parent's id.
 		decoder.prependListener("link", (line: unknown) => {
+			if (state.rawMixerStale) return
 			const placement = state.placement
 			if (!placement || line === null || typeof line !== "object") return
 			if (
@@ -5631,6 +5847,12 @@ export class DecoderManager extends EventEmitter {
 					since.demoted = false
 					// The existing expiry timer re-reads the renewed deadline; steady
 					// checked output asks for a pass only when the channel becomes held.
+					this.digitalMemory?.note(tierKey, {
+						decoderId: placement.decoderId,
+						sourceId: placement.sourceId,
+						hz: placement.channelHz!,
+						checkedAt: Date.now(),
+					})
 					if (this.dsdChannelTiers.noteSync(tierKey, now))
 						this.requestActivityPass()
 				}
@@ -5670,15 +5892,63 @@ export class DecoderManager extends EventEmitter {
 			}
 		})
 
+		// One open call per dsd-fme lane. The adapter drains its ends before
+		// stop resolves, while the placement still names the old channel.
+		const announced = new Map<string, z.infer<typeof RawCallStart>>()
 		// Forward output events (Requirement 4.4, 4.6)
 		// Also track last output time for health checks (Requirement 20.1, 20.2)
 		// Wrapped in try-catch for failure isolation (Requirement 10.1)
 		decoder.on("output", (original: DecoderOutput) => {
+			const stale = state.rawMixerStale
+			if (stale && original.type !== "call_end") return
 			const parentId = state.parentId ?? decoder.id
-			const output: DecoderOutput = state.placement
+			let output: DecoderOutput = state.placement
 				? { ...original, decoder: parentId }
 				: original
+			if (state.config.type === "dsd-fme" && state.placement?.reach === "raw") {
+				if (original.type === "call_start") {
+					const start = RawCallStart.safeParse(original.data)
+					if (start.success) announced.set(start.data.callId, start.data)
+				} else if (original.type === "call_end") {
+					const end = RawCallEnd.safeParse(original.data).data
+					const start =
+						end && !end.flags?.wavFileUpdate && announced.get(end.callId)
+					if (start) announced.delete(start.callId)
+					if (stale) {
+						if (decoder instanceof DsdFmeDecoder)
+							decoder.suppressWavUpdate(original)
+						if (!start || !end) return
+						const { encrypted, ...identity } = start
+						const isEncrypted =
+							encrypted || end.encrypted || end.flags?.encrypted
+						output = {
+							decoder: parentId,
+							timestamp: original.timestamp,
+							type: "call_end",
+							data: {
+								...identity,
+								endedAt: end.endedAt,
+								duration: end.duration,
+								encryptionKnown: false,
+								flags: {
+									retuned: true,
+									encrypted: isEncrypted === true,
+									timeout: end.flags?.timeout === true,
+								},
+							},
+						}
+					}
+				}
+			} else if (stale) return
+			// A placement copy drops non-enumerable fields. Keep the start snapshot
+			// separate from the current placement that other listeners consume.
+			if (output !== original && original.callBinding !== undefined)
+				Object.defineProperty(output, "callBinding", {
+					value: original.callBinding,
+				})
 			// Keep internal binding context out of serialized output and envelope metadata.
+			if (state.parentId && state.config.type === "dsd-fme")
+				Object.defineProperty(output, "voiceOwner", { value: state.config.id })
 			if (state.placement)
 				Object.defineProperty(output, "provenanceBinding", {
 					value: {
@@ -5687,11 +5957,13 @@ export class DecoderManager extends EventEmitter {
 					},
 				})
 			try {
-				state.lastOutputAt = new Date()
-				state.currentDelay = this.config.restartDelay
-				// Output proves the run is stable and ends any crash loop.
-				state.consecutiveFailures = 0
-				this.updateDecoderHealth(state, "running")
+				if (!stale) {
+					state.lastOutputAt = new Date()
+					state.currentDelay = this.config.restartDelay
+					// Output proves the run is stable and ends any crash loop.
+					state.consecutiveFailures = 0
+					this.updateDecoderHealth(state, "running")
+				}
 				this.emit("decoder:output", parentId, output)
 			} catch (err) {
 				this.log.error(
@@ -5732,6 +6004,8 @@ export class DecoderManager extends EventEmitter {
 		// Handle started event
 		// Wrapped in try-catch for failure isolation (Requirement 10.1)
 		decoder.on("started", () => {
+			announced.clear()
+			if (state.branchId) delete state.rawMixerStale
 			// Each actual run earns its own dwell and sync evidence, even when a quick
 			// restart never leaves a stopped state visible to an activity pass.
 			if (
@@ -6195,9 +6469,7 @@ export class DecoderManager extends EventEmitter {
 				)
 					this.updateDecoderOptions(decoder, {
 						inputSampleRate: caps.sampleRate,
-						...(caps.centerFreq !== undefined
-							? { inputCenterFreq: caps.centerFreq }
-							: {}),
+						inputCenterFreq: caps.centerFreq,
 					})
 			}
 			this.refreshRatePlan(state, caps ?? null)
@@ -6365,9 +6637,7 @@ export class DecoderManager extends EventEmitter {
 				state.inputCaps = { ...caps }
 				this.updateDecoderOptions(state.decoder, {
 					inputSampleRate: caps.sampleRate,
-					...(caps.centerFreq !== undefined
-						? { inputCenterFreq: caps.centerFreq }
-						: {}),
+					inputCenterFreq: caps.centerFreq,
 				})
 			}
 			const next = this.channelRequestFor(state, caps)
@@ -6388,6 +6658,7 @@ export class DecoderManager extends EventEmitter {
 			groupDelaySamples: result.realised.groupDelaySamples,
 		})
 		const ref: OpenChannelRef = {
+			centerHz: request.centerHz,
 			provider,
 			channelId: result.channelId,
 			sourceId,
@@ -7436,6 +7707,8 @@ export class DecoderManager extends EventEmitter {
 		this.ownsSourceRouting = !routing
 		this.sourceConnectedHandler = sourceId => {
 			this.sourceConnectedMono.set(sourceId, this.activityMonoNow())
+			const caps = sourceManager.getCaps(sourceId)
+			if (caps) this.detachStaleMixers(sourceId, caps)
 			for (const state of this.decoders.values()) {
 				const selected =
 					state.config.sourceId ?? this.sourceRouting?.getDefaultSourceId()
@@ -7482,6 +7755,7 @@ export class DecoderManager extends EventEmitter {
 		this.sourceGoneHandler = sourceId => {
 			this.scanTainted.delete(sourceId)
 			this.dsdChannelTiers.dropSource(sourceId)
+			this.digitalMemory?.dropSource(sourceId)
 			this.sourceConnectedMono.delete(sourceId)
 			this.efficiencyEvaluations.delete(sourceId)
 		}
@@ -7506,11 +7780,31 @@ export class DecoderManager extends EventEmitter {
 	private subscribeToSourceCapsChanges(): void {
 		if (!this.sourceManager || this.capsChangedHandler) return
 
-		this.capsChangedHandler = (sourceId: string, caps: SourceCaps) =>
+		this.capsChangedHandler = (sourceId: string, caps: SourceCaps) => {
+			this.detachStaleMixers(sourceId, caps)
 			this.enqueueSourceEvaluation(sourceId, { caps, adapt: true })
+		}
 
 		this.sourceManager.on("caps-changed", this.capsChangedHandler)
 		this.log.debug("Subscribed to source caps changes")
+	}
+
+	/** Stop feeding fixed-frequency raw mixers before the next block, even during a sweep. */
+	private detachStaleMixers(sourceId: string, caps: SourceCaps): void {
+		for (const state of this.decoders.values()) {
+			const placement = state.placement
+			if (
+				!state.branchFanout ||
+				placement?.reach !== "raw" ||
+				placement.channelHz === null ||
+				placement.sourceId !== sourceId ||
+				(!inputChanged(state.inputCaps, caps) &&
+					state.inputCaps?.centerFreq === caps.centerFreq)
+			)
+				continue
+			state.rawMixerStale = true
+			this.detachBranch(state)
+		}
 	}
 
 	/**
@@ -7523,46 +7817,41 @@ export class DecoderManager extends EventEmitter {
 	): void {
 		if (!this.capsChangedHandler) return
 		const previous = this.pendingCapsChanges.get(sourceId)
+		// Only a caps change re-arms this source's delay. Ordinary requests
+		// join it and another receiver's sweep cannot keep it waiting.
+		let timer = previous?.timer
+		if (!timer || evaluation.adapt) {
+			clearTimeout(timer)
+			const due = setTimeout(() => {
+				void this.drainCapsChanges({ sourceId, timer: due })
+			}, DecoderManager.CAPS_CHANGE_DEBOUNCE_MS)
+			timer = due
+		}
 		this.pendingCapsChanges.set(sourceId, {
+			timer,
 			caps: evaluation.caps,
 			adapt:
-				evaluation.caps !== null &&
-				(evaluation.adapt || (previous?.adapt ?? false)),
+				evaluation.caps !== null && (evaluation.adapt || !!previous?.adapt),
 		})
-
-		// Debounce rapid changes - SDR++ may send multiple rate changes quickly.
-		// Only a caps change re-arms it: any other request joins the pending
-		// drain, which starts after it, so a stream of requests (a pass every
-		// 250 ms) can no longer postpone it.
-		if (this.capsChangeDebounceTimer) {
-			if (!evaluation.adapt) return
-			clearTimeout(this.capsChangeDebounceTimer)
-		}
-
-		this.capsChangeDebounceTimer = setTimeout(() => {
-			this.capsChangeDebounceTimer = null
-			void this.drainCapsChanges()
-		}, DecoderManager.CAPS_CHANGE_DEBOUNCE_MS)
 	}
 
-	/**
-	 * Keep stop/start cycles serialized while retaining the latest tuning
-	 * request. Resolves once every evaluation pending at call time is applied.
-	 */
-	private drainCapsChanges(): Promise<void> {
-		this.capsWork = this.capsWork.then(() => this.runPendingCapsChanges())
+	/** Explicit drains flush all sources. A timer only drains its own still-current request. */
+	private drainCapsChanges(due?: PendingTimer): Promise<void> {
+		this.capsWork = this.capsWork.then(() => this.runPendingCapsChanges(due))
 		return this.capsWork
 	}
 
-	private async runPendingCapsChanges(): Promise<void> {
+	private async runPendingCapsChanges(due?: PendingTimer): Promise<void> {
 		this.applyingCaps = true
 		try {
-			while (this.capsChangedHandler && this.pendingCapsChanges.size > 0) {
-				const pending = new Map(this.pendingCapsChanges)
-				this.pendingCapsChanges.clear()
-				for (const [id, evaluation] of pending) {
-					await this.handleCapsChange(id, evaluation.caps, evaluation.adapt)
-				}
+			const ids = due ? [due.sourceId] : [...this.pendingCapsChanges.keys()]
+			for (const id of ids) {
+				if (!this.capsChangedHandler) break
+				const evaluation = this.pendingCapsChanges.get(id)
+				if (!evaluation || (due && due.timer !== evaluation.timer)) continue
+				clearTimeout(evaluation.timer)
+				this.pendingCapsChanges.delete(id)
+				await this.handleCapsChange(id, evaluation.caps, evaluation.adapt)
 			}
 		} catch (err) {
 			this.log.error(
@@ -7602,8 +7891,17 @@ export class DecoderManager extends EventEmitter {
 			if (caps && state.suboptimalRateWarned !== caps.sampleRate)
 				delete state.suboptimalRateWarned
 			const adapting = await this.evaluateRate(state, caps)
-			// A decoder whose channel was invalidated is re-wired on any evaluation.
-			if (adapting && caps && (adapt || state.channelStale))
+			// Removal can consume a pending caps event. Compare the returning
+			// capture with the actual pipeline even on a plain connection event.
+			if (
+				adapting &&
+				caps &&
+				(adapt ||
+					state.channelStale ||
+					(state.inputCaps &&
+						(inputChanged(state.inputCaps, caps) ||
+							state.inputCaps.centerFreq !== caps.centerFreq)))
+			)
 				affectedDecoders.push(decoderId)
 			// A direct decoder that exited at its channel's end is restarted here, once, like a stale one.
 			else if (caps && state.direct && this.directRestartDue(state))
@@ -7636,12 +7934,6 @@ export class DecoderManager extends EventEmitter {
 			if (!state) continue
 
 			const previous = state.inputCaps
-			const inputChanged =
-				!previous ||
-				previous.sampleRate !== caps.sampleRate ||
-				previous.format !== caps.format ||
-				previous.kind !== caps.kind ||
-				previous.channels !== caps.channels
 			const passive =
 				[
 					"dsd-fme",
@@ -7660,6 +7952,8 @@ export class DecoderManager extends EventEmitter {
 			// on a fixed slot holds its offset from the centre as `--shift-hz`.
 			const referenceMoved =
 				(state.config.type === "rtl433" ||
+					(VFO_CHANNEL_TYPES.includes(state.config.type) &&
+						readChannelHz(state.config.options) !== undefined) ||
 					(state.config.type === "lora-meshtastic" &&
 						!state.config.options["followCenter"])) &&
 				!state.channel &&
@@ -7677,7 +7971,7 @@ export class DecoderManager extends EventEmitter {
 					? "input-format"
 					: previous.sampleRate !== caps.sampleRate
 						? "sample-rate"
-						: inputChanged
+						: inputChanged(previous, caps)
 							? "input-format"
 							: !passive
 								? "active-pipeline"
@@ -7701,9 +7995,7 @@ export class DecoderManager extends EventEmitter {
 				// Propagate the new sample rate to the decoder's options
 				this.updateDecoderOptions(state.decoder, {
 					inputSampleRate: caps.sampleRate,
-					...(caps.centerFreq !== undefined
-						? { inputCenterFreq: caps.centerFreq }
-						: {}),
+					inputCenterFreq: caps.centerFreq,
 				})
 				this.log.debug(
 					{
@@ -7789,12 +8081,9 @@ export class DecoderManager extends EventEmitter {
 	 * Unsubscribes from source caps changes.
 	 */
 	private unsubscribeFromSourceCapsChanges(): void {
+		for (const { timer } of this.pendingCapsChanges.values())
+			clearTimeout(timer)
 		this.pendingCapsChanges.clear()
-		if (this.capsChangeDebounceTimer) {
-			clearTimeout(this.capsChangeDebounceTimer)
-			this.capsChangeDebounceTimer = null
-			this.pendingCapsChanges.clear()
-		}
 		if (this.capsChangedHandler && this.sourceManager) {
 			this.sourceManager.off("caps-changed", this.capsChangedHandler)
 			this.capsChangedHandler = null
@@ -8169,6 +8458,13 @@ export class DecoderManager extends EventEmitter {
 		const sourceId = this.selectedSourceId(state)
 		if (!sourceId || !this.sourceManager) return
 		if (state.decoder.caps.input === "external") return
+		const caps = this.sourceManager.getCaps(sourceId)
+		if (!caps && state.unplaced === "source-rate-unknown") return
+		if (caps && decoderInputMismatch(state.decoder.caps.input, caps)) {
+			this.sourceManager.unassignDecoder(state.config.id)
+			state.assignedSourceId = null
+			return
+		}
 		this.sourceManager.assignDecoder(state.config.id, sourceId, {
 			input: state.decoder.caps.input,
 			wantsExclusiveSource: state.decoder.caps.wantsExclusiveSource ?? false,
@@ -8182,6 +8478,10 @@ export class DecoderManager extends EventEmitter {
 	 */
 	private detachBranch(state: DecoderState): void {
 		const { decoder, branchId, branchFanout, assignedSourceId } = state
+		if (state.branchReady) {
+			decoder.off("started", state.branchReady)
+			delete state.branchReady
+		}
 		try {
 			if (branchId) decoder.detachInput()
 		} finally {
@@ -8918,6 +9218,10 @@ export class DecoderManager extends EventEmitter {
 			sourceCaps?.centerFreq !== undefined
 		const blockedBy =
 			this.heldReason(state) ??
+			(unplaced === "unsupported-input-kind" ||
+			unplaced === "unsupported-input-format"
+				? unplaced
+				: null) ??
 			// 11.3: rate reasons, then decoder-unavailable (as getStatus reports).
 			(rate.verdict === "unusable"
 				? (rate.reasonCode ?? "unsupported-sample-rate")
@@ -9141,11 +9445,8 @@ export class DecoderManager extends EventEmitter {
 	 * Requirements: 27.1, 27.2, 27.3
 	 *
 	 * @param config - Decoder configuration with version constraints
-	 * @returns Version validation result
 	 */
-	private validateDecoderVersion(
-		config: DecoderConfig,
-	): VersionValidationResult {
+	private validateDecoderVersion(config: DecoderConfig): void {
 		const { type, minVersion, maxVersion } = config
 
 		// Skip validation if no constraints specified
@@ -9154,7 +9455,7 @@ export class DecoderManager extends EventEmitter {
 				{ decoderId: config.id, type },
 				"No version constraints specified, skipping validation",
 			)
-			return { valid: true }
+			return
 		}
 
 		this.log.info(
@@ -9229,31 +9530,6 @@ export class DecoderManager extends EventEmitter {
 			// Emit version mismatch event
 			this.emit("decoder:version-mismatch", config.id, result)
 		}
-
-		return result
-	}
-
-	/**
-	 * Gets the version validation result for a decoder.
-	 *
-	 * @param id - Decoder ID
-	 * @returns Version validation result or undefined if not found
-	 */
-	getVersionValidation(id: string): VersionValidationResult | undefined {
-		return this.decoders.get(id)?.versionValidation
-	}
-
-	/**
-	 * Gets all version validation results.
-	 *
-	 * @returns Map of decoder ID to version validation result
-	 */
-	getAllVersionValidations(): Map<string, VersionValidationResult | undefined> {
-		const validations = new Map<string, VersionValidationResult | undefined>()
-		for (const [id, state] of this.decoders) {
-			validations.set(id, state.versionValidation)
-		}
-		return validations
 	}
 
 	// ============================================================================

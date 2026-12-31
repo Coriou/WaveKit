@@ -30,6 +30,7 @@ import {
 	RECORDINGS_PAGE_LIMIT_MAX,
 } from "@wavekit/api-types"
 import type {
+	RecordingContent,
 	RecordingCut,
 	RecordingSpeech,
 	RecordingInventoryItem,
@@ -60,6 +61,10 @@ interface Seed {
 	cut?: RecordingCut | null
 	part?: number
 	parts?: number
+	/**
+	 * Scanner analog recordings: what the core measured in the file. Default: speech when speech was heard, else unknown.
+	 */
+	content?: RecordingContent
 	/** Scanner analog recordings: the recorder's verdict at the finish (default heard, final). */
 	speech?: RecordingSpeech
 	keptBy?: string
@@ -109,6 +114,38 @@ const SEEDS: readonly Seed[] = [
 		callType: "group",
 		talkgroup: "9",
 		source: "2081045",
+	},
+	// What a scanner recording can hold besides speech (made-up channels): a pager burst, a data burst, and FM
+	// nothing was recognised in. Their Activity rows read "Digital signal" twice and "FM transmission".
+	{
+		kind: "scanner-analog",
+		agoMin: 8,
+		durationS: 3,
+		mhz: 148.2125,
+		content: "pager-burst",
+		speech: "not-heard",
+		keptBy: "prior-none",
+		tone: false,
+	},
+	{
+		kind: "scanner-analog",
+		agoMin: 10,
+		durationS: 2,
+		mhz: 151.0375,
+		content: "data-burst",
+		speech: "not-heard",
+		keptBy: "prior-none",
+		tone: false,
+	},
+	{
+		kind: "scanner-analog",
+		agoMin: 12,
+		durationS: 7,
+		mhz: 149.5125,
+		content: "unknown",
+		speech: "not-heard",
+		keptBy: "prior-none",
+		tone: false,
 	},
 	// An unsaved channel heard with its carrier 0.3 kHz off the raster, rolled over before its chain is known:
 	// it reads "FM voice", "145.5625" and "Continues…" (naming.ts, recordingCutLabel).
@@ -285,6 +322,9 @@ const SEEDS: readonly Seed[] = [
 interface Rec {
 	item: RecordingInventoryItem
 	seed: number
+	/** Scanner analog recordings: what the Activity row and record say of the file (the core's payload members). */
+	content?: RecordingContent
+	signal?: { startedAt: string; durationMs: number }
 	/**
 	 * A Kept call file whose Keep recorded its clear call verdict (the core's keep entry
 	 * `callClear`): listed and served without its call's row. Seeded kept call files have it.
@@ -353,6 +393,13 @@ function makeRec(s: Seed, at: Date): Rec {
 	const prefix = s.kind === "scanner-dv" ? "dv" : "analog"
 	return {
 		seed: n,
+		...(s.kind === "scanner-analog"
+			? {
+					content:
+						s.content ?? (s.speech === "not-heard" ? "unknown" : "speech"),
+					signal: signalOf(s, at),
+				}
+			: {}),
 		item: {
 			id: `scan:${discoveryId}~${prefix}-${localStamp(at)}.wav`,
 			key: `scan:${discoveryId}~${prefix}-${localStamp(at)}.wav`,
@@ -394,6 +441,20 @@ function makeRec(s: Seed, at: Date): Rec {
 					? factsOf(s, n, discoveryId, hz, at, modifiedAt)
 					: null,
 		},
+	}
+}
+
+/** A file opens a little before its signal (the pre-roll) and closes after it (the hang). */
+const PRE_ROLL_MS = 250
+const HANG_MS = 500
+
+function signalOf(
+	s: Seed,
+	at: Date,
+): { startedAt: string; durationMs: number } {
+	return {
+		startedAt: new Date(at.getTime() + PRE_ROLL_MS).toISOString(),
+		durationMs: s.durationS * 1000 - PRE_ROLL_MS - HANG_MS,
 	}
 }
 
@@ -631,7 +692,13 @@ export function linkRecordingActivity(
 	eventId: string,
 ): void {
 	const r = state.recs.get(id)
-	if (r) r.item = { ...r.item, activityEventId: eventId }
+	if (r)
+		r.item = {
+			...r.item,
+			activityEventId: eventId,
+			...(r.content ? { content: r.content } : {}),
+			...(r.signal ? { signal: r.signal } : {}),
+		}
 }
 
 export function registerRecordingsMock(

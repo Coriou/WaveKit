@@ -856,6 +856,39 @@ describe("TunerArbiter lease discipline", () => {
 		expect(b.lease.snapshot.frequency).toBe(446_100_000)
 	})
 
+	it.each(["rest", "relay"])(
+		"discards a pending restore when %s takes over during recovery",
+		async origin => {
+			const h = harness()
+			h.arbiter.recoverPersistedLeases([
+				{
+					sourceId: "rtl",
+					jobId: "old",
+					acquiredAt: 1,
+					snapshot: { frequency: 100_000_000 },
+					changedFields: ["frequency"],
+				},
+			])
+			// TEST_MODE off has started but the restore has not written a frequency.
+			h.sources.emit("payload-started", "rtl")
+			if (origin === "rest")
+				await h.tuner.setFrequency("rtl", 433_920_000, { origin: "rest" })
+			else {
+				h.tuner.setControl("rtl", "external")
+				h.tuner.setControl("rtl", "internal")
+			}
+			await new Promise(resolve => setImmediate(resolve))
+			h.sources.emit("payload-started", "rtl")
+			await new Promise(resolve => setImmediate(resolve))
+			expect(
+				h.tuner.sent.filter(
+					c => c.origin === "scanner" && c.name === "set-frequency",
+				),
+			).toEqual([])
+			expect(h.persisted.at(-1)).toEqual({ sourceId: "rtl", lease: null })
+		},
+	)
+
 	it("retries a relay-blocked recovery and closes an open marker when control returns", async () => {
 		const h = harness()
 		const recovered: string[] = []

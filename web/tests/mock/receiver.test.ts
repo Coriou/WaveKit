@@ -1,3 +1,4 @@
+import { once } from "node:events"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import WebSocket from "ws"
 import { RTL_TUNER_GAIN_TABLES } from "@wavekit/api-types"
@@ -344,14 +345,20 @@ describe("mock receiver controls", () => {
 	it("emits command-sent then state-changed, and restarts the stream on a new rate", async () => {
 		const { port } = await server.listen()
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`)
-		const messages: { type: string; data: Record<string, unknown> }[] = []
-		await new Promise<void>((resolve, reject) => {
-			ws.once("open", () => resolve())
-			ws.once("error", reject)
-		})
+		type Message = { type: string; data: Record<string, unknown> }
+		const messages: Message[] = []
+		await once(ws, "open")
 		ws.on("message", raw => {
-			messages.push(JSON.parse(String(raw)) as (typeof messages)[number])
+			messages.push(JSON.parse(String(raw)) as Message)
 		})
+		// Frames and tuner events can arrive together or before inject resolves.
+		const receive = async (matches: (message: Message) => boolean) => {
+			for (;;) {
+				const message = messages.find(matches)
+				if (message) return message
+				await once(ws, "message")
+			}
+		}
 		ws.send(
 			JSON.stringify({
 				type: "subscribe",
@@ -359,15 +366,11 @@ describe("mock receiver controls", () => {
 				options: { spectrum: { sourceId: "rtl-0", hz: 20, bins: 512 } },
 			}),
 		)
-		const epochOf = async () => {
-			await new Promise(resolve => setTimeout(resolve, 150))
-			const frames = messages.filter(m => m.type === "spectrum:frame")
-			return frames.at(-1)?.data["epoch"]
-		}
-		const before = await epochOf()
+		const first = await receive(m => m.type === "spectrum:frame")
+		const before = first.data["epoch"]
 		const capsBefore = server.receiver.capabilities()
 		await inject("POST", "/api/tuner/rtl-0/sample-rate", { hz: 2_048_000 })
-		await new Promise(resolve => setTimeout(resolve, 50))
+		await receive(m => m.type === "tuner:state-changed")
 		const tuner = messages.filter(m => m.type.startsWith("tuner:"))
 		expect(tuner.map(m => m.type).slice(-2)).toEqual([
 			"tuner:command-sent",
@@ -382,7 +385,10 @@ describe("mock receiver controls", () => {
 		expect((tuner.at(-1)?.data["state"] as TunerState).sampleRate).toBe(
 			2_048_000,
 		)
-		const after = await epochOf()
+		const restarted = await receive(
+			m => m.type === "spectrum:frame" && m.data["epoch"] !== before,
+		)
+		const after = restarted.data["epoch"]
 		expect(typeof before).toBe("number")
 		expect(after).toBe(Number(before) + 1)
 		const capsAfter = server.receiver.capabilities()
@@ -390,7 +396,7 @@ describe("mock receiver controls", () => {
 		expect(capsAfter.sessionId).not.toBe(capsBefore.sessionId)
 
 		server.receiver.relayClient(true)
-		await new Promise(resolve => setTimeout(resolve, 50))
+		await receive(m => m.type === "tuner:control-mode-changed")
 		expect(messages.some(m => m.type === "tuner:control-mode-changed")).toBe(
 			true,
 		)

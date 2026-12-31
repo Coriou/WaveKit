@@ -94,7 +94,7 @@ export function PanelFailed({
 }) {
 	const retry = useRetryText(retryAt)
 	return (
-		<div className="wk-panel-failed" role="alert">
+		<div className="wk-panel-failed" role="alert" data-wk-load-failed="">
 			{icon && <span className="wk-panel-failed-icon">{icon}</span>}
 			<span className="wk-panel-failed-title">{title}</span>
 			<span className="wk-panel-failed-text">{text}</span>

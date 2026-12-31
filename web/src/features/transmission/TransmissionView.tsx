@@ -1,15 +1,23 @@
 import "./transmission.css"
 
 // The Transmission view: one transmission, pushed into the drawer the user is in, in the order a listener asks
-// about it: Listen; What we know (Who, Tone, Signal, Ended, Kept); its copies (Copy of / Also heard on); the Conversation, oldest first with Play all;
-// the channel's doors (History, Open in Scanner, Tune); and, collapsed, the expert Details: the facts in words
+// about it: what and where, large; Listen; Keep, Download, Tune; the facts as tiles (Tone, Signal, or a digital call's
+// Talkgroup and Radio); its copies (Copy of / Also heard on); the Conversation, oldest first with Play all; the
+// channel's doors (everything heard here, what the scanner found); and, collapsed, the Technical details: the facts in words
 // and rounded units, the important first, then, collapsed again, the Identifiers, each with a copy button. It renders only the Transmission DTO (loadTransmission); Back and Esc return to the origin in one step.
-import type { JsonValue } from "@wavekit/api-types"
+import type { ActivityRecord, JsonValue } from "@wavekit/api-types"
 import { Fragment, useEffect, useMemo, useRef, useState } from "react"
 import { z } from "zod"
 
 import { useServices } from "../../app/context.ts"
 import { errorMessage } from "../../data/index.ts"
+import {
+	evidenceOfRecord,
+	knownRecordingName,
+	liveTransmissionName,
+	recordingName,
+	useRecordingNames,
+} from "../../data/recording-names.ts"
 import { showAppToast } from "../../shell/toast.ts"
 import { Button } from "../../ui/Button.tsx"
 import { Icon } from "../../ui/Icon.tsx"
@@ -22,18 +30,11 @@ import {
 } from "../activity/ActivityPlayback.tsx"
 import { useDisplay } from "../display.ts"
 import { JsonView } from "../messages/JsonView.tsx"
-import {
-	historyLabel,
-	protocolSpelling,
-	rasterHz,
-	savedNameAt,
-	useSavedNames,
-} from "../naming.ts"
+import { channelMHz, rasterHz, savedNameAt, useSavedNames } from "../naming.ts"
 import { KeepButton, PlayDisc, WaveView } from "../playback/PlaybackUi.tsx"
 import type { QueueRef } from "../playback/service.ts"
 import { RecIcon } from "../recordings/icons.tsx"
-import type { RecordingIcon } from "../recordings/model.ts"
-import { formatBytes, recordingIconOf } from "../recordings/model.ts"
+import { formatBytes } from "../recordings/model.ts"
 import type { TransmissionDto, TransmissionMember } from "./contract.ts"
 import { parseRef, refText } from "./contract.ts"
 import { loadTransmission, TransmissionNotFoundError } from "./load.ts"
@@ -72,6 +73,7 @@ import {
 	SPEECH_WORDS,
 	startText,
 	TONE_FROM_WORDS,
+	TONE_NOT_STORED,
 	toneRow,
 	TRANSMISSION_STARTED,
 	utcText,
@@ -123,12 +125,27 @@ export async function copyValue(
 	}
 }
 
-/** What a transmission is, in content words, when nobody is named: "FM voice", "Digital voice". */
+/**
+ * What a transmission is, in content words, when nobody is named: a recording's own name ("FM voice", "Digital signal"), a
+ * live one's modulation ("FM transmission"), "Digital voice".
+ */
 export function transmissionWhat(t: TransmissionDto): string {
 	if (t.identity?.talkgroup) return `TG ${t.identity.talkgroup}`
 	if (t.identity?.label) return t.identity.label
-	if (t.kind === "voice-analog")
-		return protocolSpelling(t.protocol) ?? "FM voice"
+	if (t.kind === "voice-analog") {
+		const key = t.refs.recordingKeys[0] ?? null
+		if (t.recordingKind === "scanner-analog")
+			return recordingName(key, {
+				...evidenceOfRecord(t.raw.activity as ActivityRecord | null),
+				...(t.verdict.speech !== "unchecked"
+					? { speech: t.verdict.speech }
+					: {}),
+			})
+		return (
+			(key !== null ? knownRecordingName(key) : null) ??
+			liveTransmissionName(t.protocol?.replace(/^analog-?/, ""))
+		)
+	}
 	if (t.kind === "voice-digital") return "Digital voice"
 	return "Transmission"
 }
@@ -138,77 +155,130 @@ export function transmissionHeading(t: TransmissionDto): string {
 	return savedNameAt(t.channel.hz) ?? t.channel.name ?? transmissionWhat(t)
 }
 
-/**
- * The header tile's icon, the one the Recordings rows use for its recording's kind (a call's voice, a scanner file's
- * scan); a digital call known only from Activity is voice. Null (no tile) when no recording kind fits: a live
- * transmission, which is no recording.
- */
-export function transmissionIcon(t: TransmissionDto): RecordingIcon | null {
-	if (t.recordingKind !== null) return recordingIconOf(t.recordingKind)
-	if (t.kind === "voice-digital" && t.artefacts.length > 0) return "voice"
-	return null
-}
-
 const KeptRecordTimes = z.object({
 	kind: z.literal("recording-change"),
 	payload: z.object({
 		observationStartedAt: z.string().nullable(),
 		finalizedAt: z.string(),
+		signal: z.object({ startedAt: z.string() }).optional(),
 	}),
 })
 
 /**
  * The times a kept file known only from its Activity record carries (no recording read, so no start of its own):
- * its transmission's start and its keep. Null for any other transmission.
+ * its transmission's start (not when the record has the signal's own, which the header shows) and its keep. Null for any other transmission.
  */
 export function keptRecordTimes(
 	t: TransmissionDto,
 ): { transmissionStartedAt: string | null; keptAt: string } | null {
-	if (t.startedAt !== null || t.raw.recording !== null) return null
+	if (t.raw.recording !== null) return null
 	const r = KeptRecordTimes.safeParse(t.raw.activity)
 	if (!r.success) return null
+	const signal = r.data.payload.signal !== undefined
+	if (t.startedAt !== null && !signal) return null
 	return {
-		transmissionStartedAt: r.data.payload.observationStartedAt,
+		transmissionStartedAt: signal ? null : r.data.payload.observationStartedAt,
 		keptAt: r.data.payload.finalizedAt,
 	}
 }
 
-/**
- * "What we know": at most six short rows in a fixed order; Tone always for analog FM. A kept file known only from
- * its record leads with "Transmission started" (its transmission's start, never passed off as the file's) and
- * "Kept at".
- */
-export function knownRows(
-	t: TransmissionDto,
-): { term: string; value: string; hint: string | null }[] {
-	const rows: { term: string; value: string; hint: string | null }[] = []
-	const times = keptRecordTimes(t)
-	if (times !== null) {
-		const began = startText(times.transmissionStartedAt)
-		if (began !== "")
-			rows.push({ term: TRANSMISSION_STARTED, value: began, hint: null })
-		const kept = startText(times.keptAt)
-		if (kept !== "") rows.push({ term: "Kept at", value: kept, hint: null })
+/** One fact tile: a short value and what it is, the same shape for an analog and a digital transmission. */
+export interface FactTile {
+	term: string
+	value: string
+	note: string
+	/** Why there is no value (a tooltip). */
+	hint: string | null
+	/** Nothing measured or heard: drawn quietly. */
+	quiet: boolean
+	/** Signal only: how many of four bars. */
+	bars?: number
+}
+
+const tile = (
+	term: string,
+	value: string,
+	note: string,
+	more: Partial<FactTile> = {},
+): FactTile => ({ term, value, note, hint: null, quiet: false, ...more })
+
+/** The tiles under the player: the tone always for analog FM; who and how for a digital call; the signal when it was measured. */
+export function factTiles(t: TransmissionDto): FactTile[] {
+	const tiles: FactTile[] = []
+	if (t.kind === "voice-digital") {
+		// with no channel known, the title is already the talkgroup
+		if (t.identity?.talkgroup && t.channel.hz !== null)
+			tiles.push(tile("Talkgroup", t.identity.talkgroup, "Who it was for"))
+		else if (t.identity?.label && t.channel.hz !== null)
+			tiles.push(tile("Call", t.identity.label, "Who it was for"))
+		if (t.identity?.radio)
+			tiles.push(tile("Radio", t.identity.radio, "Who was speaking"))
 	}
-	const who = [
-		t.identity?.talkgroup ? `TG ${t.identity.talkgroup}` : null,
-		t.identity?.radio ? `radio ${t.identity.radio}` : null,
-	].filter((x): x is string => x !== null)
-	if (who.length > 0)
-		rows.push({ term: "Who", value: who.join(" · "), hint: null })
-	if (t.tone !== null) rows.push({ term: "Tone", ...toneRow(t.tone) })
-	const signal = signalText(t.signal?.snrDb)
-	if (signal !== null) rows.push({ term: "Signal", value: signal, hint: null })
-	const ended =
-		wordsFor(FINISH_CUT_WORDS, t.close?.reason) ??
-		wordsFor(ITEM_CUT_WORDS, t.verdict.itemCut) ??
-		wordsFor(CLOSE_WORDS, t.close?.reason)
-	if (ended !== null) rows.push({ term: "Ended", value: ended, hint: null })
-	const kept =
-		wordsFor(KEPT_BY_WORDS, t.verdict.keptBy) ??
-		(t.verdict.speech !== "unchecked" ? SPEECH_WORDS[t.verdict.speech] : null)
-	if (kept !== null) rows.push({ term: "Kept", value: kept, hint: null })
-	return rows.slice(0, 6)
+	if (t.tone !== null) {
+		const row = toneRow(t.tone)
+		const m = /^(CTCSS|DCS) (.+)$/.exec(row.value)
+		tiles.push(
+			m
+				? tile("Tone", m[2]!, m[1]!)
+				: row.value === TONE_NOT_STORED
+					? tile("Tone", "Heard", "Which one was not stored")
+					: tile("Tone", row.hint === null ? "None" : "Unknown", row.value, {
+							hint: row.hint,
+							quiet: true,
+						}),
+		)
+	}
+	const snr = t.signal?.snrDb
+	if (typeof snr === "number" && Number.isFinite(snr)) {
+		// the bars follow the number shown
+		const db = Math.round(snr)
+		tiles.push(
+			tile(
+				"Signal",
+				signalText(snr)!.split(",")[0]!,
+				`${db} dB over the noise`,
+				{ bars: db >= 30 ? 4 : db >= 20 ? 3 : db >= 10 ? 2 : 1 },
+			),
+		)
+	}
+	return tiles
+}
+
+/** "DMR voice", or "Digital voice" when its protocol is not known. */
+function digitalText(t: TransmissionDto): string {
+	return t.protocol ? `${protocolText(t.protocol)} voice` : "Digital voice"
+}
+
+/** "DMR", "P25", "D-STAR": a decoder protocol as people write it. */
+export function protocolText(protocol: string): string {
+	const p = protocol.toLowerCase()
+	return p === "dstar" || p === "d-star" ? "D-STAR" : protocol.toUpperCase()
+}
+
+/** When it was: its start, or when it was kept for a file known only from its record. */
+export function headerTime(t: TransmissionDto): string {
+	const start = startText(t.startedAt)
+	if (start !== "") return start
+	const kept = startText(keptRecordTimes(t)?.keptAt)
+	return kept === "" ? "" : `Kept at ${kept}`
+}
+
+function SignalBars({ level }: { level: number }) {
+	return (
+		<svg className="wkt-bars" viewBox="0 0 20 16" aria-hidden="true">
+			{[0, 1, 2, 3].map(i => (
+				<rect
+					key={i}
+					x={i * 5.2}
+					y={12 - i * 4}
+					width={3.4}
+					height={4 + i * 4}
+					rx={1}
+					data-on={i < level || undefined}
+				/>
+			))}
+		</svg>
+	)
 }
 
 /** The Conversation's queue: every member with audio, oldest first, under its own list (no list rewrites it). */
@@ -272,6 +342,7 @@ export function TransmissionView({
 	const { data, playback } = services
 	useDisplay() // times follow Settings › Display
 	useSavedNames() // a saved name renames the title
+	useRecordingNames() // what a recording holds names it
 	const [state, setState] = useState<LoadState>({ status: "loading" })
 	const [attempt, setAttempt] = useState(0)
 	const gate = useRef(retryGate()).current
@@ -342,8 +413,6 @@ export function TransmissionView({
 	const host = open.origin.host
 	const audioId =
 		state.status === "ready" ? (state.t.artefacts[0]?.id ?? null) : null
-	// a file the core still saves is not listed yet: a Keep then would be refused
-	const audioSaving = useRecordingSaving(audioId)
 
 	// the player's Next, Prev, Auto-next or Play all moved on from the recording shown here: the view follows
 	// (its content replaced, its origin kept)
@@ -372,14 +441,6 @@ export function TransmissionView({
 				>
 					‹ {open.origin.label}
 				</Button>
-				<span className="wkt-gap" />
-				{audioId !== null && !audioSaving && state.status === "ready" && (
-					<KeepButton
-						id={audioId}
-						title={transmissionHeading(state.t)}
-						kept={state.t.artefacts[0]?.kept ?? null}
-					/>
-				)}
 			</div>
 			<div className="wkt-body wk-scroll">
 				{state.status === "loading" && (
@@ -393,7 +454,12 @@ export function TransmissionView({
 					</p>
 				)}
 				{state.status === "error" && (
-					<p className="wkt-note" data-tone="warn" role="status">
+					<p
+						className="wkt-note"
+						data-tone="warn"
+						role="status"
+						data-wk-load-failed=""
+					>
 						Could not load this transmission: {state.error}{" "}
 						<button
 							type="button"
@@ -449,44 +515,29 @@ function Ready({
 		queue !== null && audio !== null && queue.ids.includes(audio.id)
 			? queue
 			: (own ?? { source: host, ids: [] })
-	const sub = [
-		t.channel.hz !== null && savedNameAt(t.channel.hz) !== null
-			? transmissionWhat(t)
-			: null,
-		channelText(t.channel.hz),
-	]
-		.filter((x): x is string => x !== null)
-		.join(" · ")
-	const rows = knownRows(t)
+	const when = headerTime(t)
+	const name = savedNameAt(t.channel.hz) ?? t.channel.name
+	const what = t.kind === "voice-digital" ? digitalText(t) : transmissionWhat(t)
+	const mhz = t.channel.hz !== null ? channelMHz(t.channel.hz) : null
+	const tiles = factTiles(t)
 	const noAudio =
 		audio === null
 			? (wordsFor(NO_AUDIO_WORDS, t.noAudioReason) ?? "Not recorded")
 			: null
-	const icon = transmissionIcon(t)
 	return (
 		<>
-			<header className="wkt-head">
-				{icon !== null && (
-					<span className="wk-tile" data-tone="accent" aria-hidden="true">
-						<RecIcon name={icon} />
-					</span>
-				)}
-				<span className="wkt-head-main">
-					<span className="wkt-head-line">
-						<h3 className="wkt-title">{title}</h3>
-						<span className="wkt-gap" />
-						{startText(t.startedAt) !== "" && (
-							<time className="wkt-time" dateTime={t.startedAt ?? undefined}>
-								{startText(t.startedAt)}
-							</time>
-						)}
-					</span>
-					<span className="wkt-head-line wkt-sub">
-						<span>{sub}</span>
-						<span className="wkt-gap" />
-						<span>{durationWords(t.durationMs) ?? ""}</span>
-					</span>
-				</span>
+			<header className="wkt-hero">
+				<p className="wkt-eyebrow">
+					<span>{what}</span>
+					{when !== "" && (
+						<time dateTime={t.startedAt ?? undefined}>{when}</time>
+					)}
+				</p>
+				<h3 className="wkt-title" data-freq={name === null || undefined}>
+					{name ?? mhz ?? transmissionWhat(t)}
+					{name === null && mhz !== null && <small>MHz</small>}
+				</h3>
+				{name !== null && mhz !== null && <p className="wkt-sub">{mhz} MHz</p>}
 			</header>
 
 			<section className="wkt-listen" aria-label="Listen">
@@ -518,23 +569,60 @@ function Ready({
 				)}
 			</section>
 
-			{rows.length > 0 && (
-				<section aria-label="What we know">
-					<Label>What we know</Label>
-					<dl className="wkt-known">
-						{rows.map(r => (
-							<div key={r.term} className="wkt-known-row">
-								<dt>{r.term}</dt>
-								<dd>
+			<div className="wkt-actions">
+				{audio !== null && !saving && (
+					<>
+						<KeepButton id={audio.id} title={title} kept={audio.kept} />
+						<a
+							className="wk-btn"
+							data-variant="outline"
+							href={services.data.recordings.fileUrl(
+								audio.inventoryId ?? audio.id,
+							)}
+							download
+							title={
+								audio.bytes > 0
+									? `Save the sound file (WAV, ${formatBytes(audio.bytes)})`
+									: "Save the sound file (WAV)"
+							}
+						>
+							<RecIcon name="download" size={15} />
+							Download
+						</a>
+					</>
+				)}
+				{t.channel.hz !== null && (
+					<Button
+						variant="outline"
+						title="Tune the receiver to this channel"
+						onClick={() => void services.tuning.tune(rasterHz(t.channel.hz!))}
+					>
+						<RecIcon name="tune" size={15} />
+						Tune
+					</Button>
+				)}
+			</div>
+
+			{tiles.length > 0 && (
+				<dl className="wkt-tiles" aria-label="What we know">
+					{tiles.map(r => (
+						<div
+							key={r.term}
+							className="wkt-tile"
+							data-quiet={r.quiet || undefined}
+							title={r.hint ?? undefined}
+						>
+							<dt>{r.term}</dt>
+							<dd>
+								<strong>
 									{r.value}
-									{r.hint !== null && (
-										<span className="wkt-hint">{r.hint}</span>
-									)}
-								</dd>
-							</div>
-						))}
-					</dl>
-				</section>
+									{r.bars !== undefined && <SignalBars level={r.bars} />}
+								</strong>
+								<span>{r.note}</span>
+							</dd>
+						</div>
+					))}
+				</dl>
 			)}
 
 			{t.copy != null && <Copies copy={t.copy} onPicked={onPicked} />}
@@ -550,14 +638,7 @@ function Ready({
 
 			<ChannelDoors t={t} />
 
-			<Details
-				t={t}
-				fileUrl={
-					audio
-						? services.data.recordings.fileUrl(audio.inventoryId ?? audio.id)
-						: null
-				}
-			/>
+			<Details t={t} />
 		</>
 	)
 }
@@ -586,6 +667,7 @@ function Conversation({
 	const heading = t.group?.heuristic
 		? `Around this time on this channel · ${members.length}`
 		: `Conversation · ${members.length} transmissions over ${durationWords(span) ?? ""}`
+	const longest = Math.max(1, ...members.map(m => m.durationMs ?? 0))
 	const isSelf = (m: TransmissionMember) =>
 		m.ref === refText({ recording: self ?? "" }) ||
 		t.refs.recordingKeys.some(k => m.ref === refText({ recording: k }))
@@ -637,8 +719,14 @@ function Conversation({
 								}}
 							>
 								<time dateTime={m.startedAt}>{startText(m.startedAt)}</time>
+								<span className="wkt-conv-bar" aria-hidden="true">
+									<i
+										style={{
+											width: `${Math.max(4, (100 * (m.durationMs ?? 0)) / longest)}%`,
+										}}
+									/>
+								</span>
 								<span>{durationWords(m.durationMs) ?? ""}</span>
-								{current && <span className="wkt-this">this one</span>}
 							</button>
 						</li>
 					)
@@ -701,6 +789,30 @@ export function Copies({
 	)
 }
 
+/** One way on from the channel: what is there, in words, and where it opens. */
+function Door({
+	icon,
+	title,
+	note,
+	onClick,
+}: {
+	icon: "activity" | "scanner"
+	title: string
+	note: string
+	onClick: () => void
+}) {
+	return (
+		<button type="button" className="wk-row wkt-door" onClick={onClick}>
+			<Icon name={icon} />
+			<span>
+				<b>{title}</b>
+				<small>{note}</small>
+			</span>
+			<Icon name="chevron-down" className="wkt-door-go" />
+		</button>
+	)
+}
+
 function ChannelDoors({ t }: { t: TransmissionDto }) {
 	const services = useServices()
 	const hz = t.channel.hz
@@ -721,38 +833,27 @@ function ChannelDoors({ t }: { t: TransmissionDto }) {
 	if (hz === null && discovery === null) return null
 	return (
 		<section aria-label="On this channel" className="wkt-doors">
-			<Label>On this channel</Label>
-			{line !== "" && <p className="wkt-line">{line}</p>}
-			<div className="wkt-door-row">
+			<Label>This channel</Label>
+			<div className="wkt-door-list">
 				{hz !== null && (
-					<Button
-						variant="tonal"
-						size="sm"
-						title="Everything heard on this channel, in Activity"
+					<Door
+						icon="activity"
+						title="Everything heard here"
+						note={
+							line !== ""
+								? line
+								: "Every transmission on this channel, in Activity"
+						}
 						onClick={() => openChannelHistory(services.activity, hz)}
-					>
-						{historyLabel(hz)}
-					</Button>
+					/>
 				)}
 				{discovery !== null && (
-					<Button
-						variant="tonal"
-						size="sm"
-						title="This channel's discovery in the Scanner"
+					<Door
+						icon="scanner"
+						title="What the scanner found"
+						note="Kind of signal, habits and measurements"
 						onClick={() => void openInScanner(discovery, services.data.scanner)}
-					>
-						Open in Scanner
-					</Button>
-				)}
-				{hz !== null && (
-					<Button
-						variant="tonal"
-						size="sm"
-						title="Tune the receiver to this channel"
-						onClick={() => void services.tuning.tune(rasterHz(hz))}
-					>
-						Tune
-					</Button>
+					/>
 				)}
 			</div>
 		</section>
@@ -800,7 +901,10 @@ export function detailFacts(
 	const cut = codeText(t.verdict.itemCut, ITEM_CUT_WORDS)
 	const tone = t.tone !== null ? toneRow(t.tone) : null
 	const copies = t.copy?.copiesTotal ?? 0
+	const times = keptRecordTimes(t)
 	const facts: (DetailFact | null)[] = [
+		timeFact(TRANSMISSION_STARTED, times?.transmissionStartedAt ?? null),
+		timeFact("Kept at", times?.keptAt ?? null),
 		timeFact("Started", t.startedAt),
 		timeFact("Ended", t.endedAt),
 		fact("Channel", channelText(hz)),
@@ -904,13 +1008,7 @@ function IdText({ value }: { value: string }) {
 }
 
 /** The expert Details: facts in words, then the collapsed Identifiers, the file and the stored JSON. */
-export function Details({
-	t,
-	fileUrl,
-}: {
-	t: TransmissionDto
-	fileUrl: string | null
-}) {
+export function Details({ t }: { t: TransmissionDto }) {
 	const [open, setOpen] = useState(readDetailsOpen)
 	const [rawOpen, setRawOpen] = useState(false)
 	const audio = t.artefacts.find(a => a.kind === "audio") ?? null
@@ -930,7 +1028,10 @@ export function Details({
 				writeDetailsOpen(next)
 			}}
 		>
-			<summary>Details</summary>
+			<summary>
+				Technical details
+				<Icon name="chevron-down" />
+			</summary>
 			<dl className="wkt-facts">
 				{facts.map(f => (
 					<div key={f.term} className="wkt-fact-row">
@@ -986,11 +1087,6 @@ export function Details({
 						))}
 					</dl>
 				</details>
-			)}
-			{fileUrl !== null && (
-				<a className="wkt-link" href={fileUrl} download>
-					Download WAV
-				</a>
 			)}
 			{open && (
 				// the stored JSON, collapsed too: drawn only once opened

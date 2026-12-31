@@ -94,7 +94,6 @@ export class FrameSource {
 	private scanPos = 0
 	private prevByte = -1
 	private streakStart = 0
-	private streakLen = 0
 	private runStartSample: number | null = null
 
 	constructor(opts: {
@@ -245,23 +244,29 @@ export class FrameSource {
 
 	private scan(): ScanResult {
 		const b = this.buf
-		for (; this.scanPos < this.tail; this.scanPos++) {
-			const v = b[this.scanPos]!
-			const increments = this.prevByte >= 0 && v === ((this.prevByte + 1) & 255)
-			if (this.runStartSample !== null) {
-				if (!increments) return "run-end"
+		if (this.runStartSample !== null) {
+			// Active runs release their scanned bytes, so keep the last byte across pushes.
+			for (; this.scanPos < this.tail; this.scanPos++) {
+				const v = b[this.scanPos]!
+				if (v !== ((this.prevByte + 1) & 255)) return "run-end"
 				this.prevByte = v
-				continue
 			}
-			if (increments) {
-				this.streakLen++
-			} else {
-				this.streakLen = 1
-				this.streakStart = this.scanPos
-			}
-			this.prevByte = v
-			if (this.streakLen >= MIN_COUNTER_RUN_BYTES) {
-				this.scanPos++
+			return "end"
+		}
+
+		// The earliest possible run ends at streakStart + MIN_COUNTER_RUN_BYTES.
+		// Search backwards from there for the last broken increment. It rules out
+		// every earlier start, leaving exactly the suffix to hold back. Bytes before
+		// scanPos already form a streak, including across a push or compaction.
+		while (this.scanPos < this.tail) {
+			const end = Math.min(this.tail, this.streakStart + MIN_COUNTER_RUN_BYTES)
+			const first = Math.max(this.scanPos, this.streakStart + 1)
+			let i = end - 1
+			while (i >= first && b[i] === ((b[i - 1]! + 1) & 255)) i--
+			if (i >= first) this.streakStart = i
+			this.scanPos = end
+			if (end - this.streakStart === MIN_COUNTER_RUN_BYTES) {
+				this.prevByte = b[end - 1]!
 				return "run-start"
 			}
 		}
@@ -347,7 +352,6 @@ export class FrameSource {
 		this.scanPos = this.head
 		this.prevByte = -1
 		this.streakStart = this.head
-		this.streakLen = 0
 	}
 
 	private dropSamples(samples: number): void {

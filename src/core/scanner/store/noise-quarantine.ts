@@ -12,13 +12,9 @@
  *
  * Bounds (arithmetic): 8 kHz 16-bit mono is 16 000 B/s, so NOISE_QUARANTINE_MAX_BYTES (500 MiB =
  * 524 288 000 B) holds 524 288 000 / 16 000 ≈ 32 768 s ≈ 9.1 h of audio, about 6 500 five-second
- * files (80 044 B each). Over 6 days a corpus had about 2 200 noise files ≈ 3 h ≈ 165 MiB, so the
- * size bound holds more than 2 weeks at that rate and NOISE_QUARANTINE_MAX_AGE_MS (7 days) bites
- * first. A measured file is at least 94 frames (about 3 s: 44 + 48 000 = 48 044 B), so 500 MiB holds
- * at most 524 288 000 / 48 044 ≈ 10 912 files: the NOISE_QUARANTINE_MAX_FILES (20 000) count bound
- * never applies before the size bound on such files; it caps one prune's work (at most twice that
- * many folder entries are examined, and one purge reads at most twice that many sidecars) and
- * guards against a flood of small foreign files.
+ * files (80 044 B each). At 150 files an hour, five-second WAVs fill the byte limit in
+ * about 43 hours and 120-second WAVs in under two hours. At the 47-frame partial floor
+ * (1.504 s), the 20 000 file limit can apply first.
  *
  * Pruning runs after every quarantine write (in the background, never awaited by the move) and
  * at startup: files older than the age bound go first, then the oldest until the total and count
@@ -56,6 +52,7 @@ import { WaveKitError } from "../../../utils/errors.js"
 import { createComponentLogger, type Logger } from "../../../utils/logger.js"
 import { WAV_HEADER_BYTES, wavHeader } from "../channel/wav-writer.js"
 
+const NOISE_QUARANTINE_VERSION = 1
 /** Feature flag (Main seam, no config): false deletes noise files as before. */
 export const NOISE_QUARANTINE = true
 /** The top-level quarantine folder under the scanner storage root (never in state backups). */
@@ -114,7 +111,7 @@ export type NoiseQuarantineFacts = z.infer<typeof NoiseQuarantineFactsSchema>
 
 export const NoiseQuarantineSidecarSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(NOISE_QUARANTINE_VERSION),
 		verdict: z.literal("discarded:noise"),
 		operationId: z.string().regex(OPERATION_ID),
 		discoveryId: z.string().regex(DISCOVERY_ID),
@@ -136,6 +133,12 @@ export interface NoiseQuarantineIds {
 	readonly operationId: string
 	readonly discoveryId: string
 	readonly observationId: string | null
+}
+
+/** Only the pending operation can recall the pair it successfully moved. */
+export interface NoiseQuarantineRecall {
+	readonly veto: AbortSignal
+	remove?: () => Promise<boolean>
 }
 
 /** The file system calls quarantine uses (a test seam). */
@@ -237,13 +240,14 @@ export class NoiseQuarantine {
 		source: string,
 		ids: NoiseQuarantineIds,
 		facts: NoiseQuarantineFacts,
+		recall?: NoiseQuarantineRecall,
 	): Promise<boolean> {
 		let moved: string | null = null
 		try {
 			const now = this.opts.now()
 			const day = new Date(now).toISOString().slice(0, 10)
 			const sidecar = NoiseQuarantineSidecarSchema.parse({
-				version: 1,
+				version: NOISE_QUARANTINE_VERSION,
 				verdict: "discarded:noise",
 				operationId: ids.operationId,
 				discoveryId: ids.discoveryId,
@@ -270,12 +274,14 @@ export class NoiseQuarantine {
 				if (codeOf(cause) !== "ENOENT") throw cause
 			}
 			const move = async (): Promise<void> => {
+				recall?.veto.throwIfAborted()
 				try {
 					await this.fs.rename(source, target)
 					moved = target
 				} catch (cause) {
 					if (codeOf(cause) !== "EXDEV") throw cause
 					// Another device: copy (exclusive create), then remove the source.
+					recall?.veto.throwIfAborted()
 					await this.fs.copyFile(source, target)
 					moved = target
 					await this.fs.unlink(source)
@@ -290,18 +296,28 @@ export class NoiseQuarantine {
 				await this.fs.mkdir(folder)
 				await move()
 			}
+			recall?.veto.throwIfAborted()
 			await this.fs.writeHeader(target, wavHeader(SAMPLE_RATE_HZ, dataBytes))
+			recall?.veto.throwIfAborted()
 			const body = Buffer.from(
 				JSON.stringify({ ...sidecar, fileBytes: info.size }),
 			)
 			await this.fs.writeFile(join(folder, `${ids.operationId}.json`), body)
+			if (recall) {
+				recall.remove = () => this.remove({ day, id: ids.operationId })
+				if (recall.veto.aborted) {
+					if (await recall.remove()) delete recall.remove
+					return false
+				}
+			}
 			this.schedulePrune()
 			return true
 		} catch (err) {
-			this.log.warn(
-				safeErrorFields(err),
-				"Noise quarantine failed; the file is deleted instead",
-			)
+			if (!recall?.veto.aborted || err !== recall.veto.reason)
+				this.log.warn(
+					safeErrorFields(err),
+					"Noise quarantine failed; the file is deleted instead",
+				)
 			// A partly moved file is removed, so nothing half made stays (the source goes too).
 			if (moved !== null)
 				await this.fs.unlink(moved).catch((cause: unknown) => {
@@ -370,8 +386,9 @@ export class NoiseQuarantine {
 		const visited: string[] = []
 		const entries: Entry[] = []
 		// Folder entries examined per prune (each costs at most two lstat calls: a WAV and its
-		// sidecar), so a flooded folder stays bounded.
-		const budget = this.maxFiles * 2
+		// sidecar), so a flooded folder stays bounded. Read one extra pair:
+		// otherwise a full set of WAVs with sidecars hides the next arrival.
+		const budget = (this.maxFiles + 1) * 2
 		let scanned = 0
 		let orphans = 0
 		let exhausted = false
@@ -456,7 +473,7 @@ export class NoiseQuarantine {
 			)
 	}
 
-	private async remove(e: Entry): Promise<boolean> {
+	private async remove(e: Pick<Entry, "day" | "id">): Promise<boolean> {
 		const folder = join(this.dir, e.day)
 		try {
 			await this.fs.unlink(join(folder, `${e.id}.wav`))

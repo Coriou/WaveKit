@@ -40,8 +40,8 @@ export interface SceneRenderer {
 	uploadRow(index: number, row: Uint8Array, count: number): void
 	uploadPeak(row: Uint8Array, count: number): void
 	uploadTrace(row: Uint8Array, count: number): void
-	/** Per ring row: its start in bins from the newest row's start (0 for the newest). */
-	uploadRowOffsets(offsets: Float32Array): void
+	/** Starts in bins relative to the newest row, beginning at ring slot `first` (default 0). */
+	uploadRowOffsets(offsets: Float32Array, first?: number): void
 	setRamp(rgba: Uint8Array): void
 	draw(params: DrawParams): void
 	dispose(): void
@@ -318,12 +318,12 @@ export class SpectrumRenderer implements SceneRenderer {
 		this.uploadLine(this.trace, row, count)
 	}
 
-	uploadRowOffsets(offsets: Float32Array): void {
+	uploadRowOffsets(offsets: Float32Array, first = 0): void {
 		const gl = this.gl
-		const n = Math.min(offsets.length, this.depth)
+		const n = Math.min(offsets.length, this.depth - first)
 		if (n <= 0) return
 		gl.bindTexture(gl.TEXTURE_2D, this.rowOff)
-		gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, 1, gl.RED, gl.FLOAT, offsets)
+		gl.texSubImage2D(gl.TEXTURE_2D, 0, first, 0, n, 1, gl.RED, gl.FLOAT, offsets)
 	}
 
 	private uploadLine(tex: WebGLTexture, row: Uint8Array, count: number): void {

@@ -1,0 +1,6 @@
+# Reconstructed from composed_pocsag_466075k_2048k.json and the raw stray in fixtures/GOLDENS.md.
+POCSAG1200: Address: 1234567  Function: 3  Alpha:   WAVEKIT CHANNELIZER TEST 1200<EOT><NUL>
+POCSAG1200: Address: 1690848  Function: 3  Alpha:
+POCSAG512: Address: 1122334  Function: 0  Numeric:   0123456789
+POCSAG1200: Address: 1500001  Function: 0  Numeric:   466075
+POCSAG512: Address: 2000016  Function: 3  Alpha:   POCSAG 512 OK

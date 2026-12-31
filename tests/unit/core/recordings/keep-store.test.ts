@@ -123,6 +123,30 @@ describe("recording keep store", () => {
 		expect(await readdir(dir)).toEqual([RECORDING_KEEPS_FILE_NAME])
 	})
 
+	it("a stale or unreadable proof cannot authorize a reused Keep or lose protection", async () => {
+		await mk()
+		const opts = { stateDir: dir, log: spyLogger().logger }
+		const store = await openRecordingKeepStore(opts)
+		const original = fileOf([KEY_DSD(1)])
+		const entry = { ...original.keeps[0]!, callClear: true as const }
+		await store.write({ ...original, keeps: [entry] })
+		await store.close()
+		const later = { ...entry, keptAt: "2026-10-18T08:00:00.000Z" }
+		await writeFile(filePath(), JSON.stringify({ ...original, keeps: [later] }))
+		const reused = await openRecordingKeepStore(opts)
+		expect(reused.state()).toBe("ready")
+		expect(reused.snapshot().keeps).toEqual([
+			{ ...original.keeps[0], keptAt: later.keptAt },
+		])
+		await reused.close()
+		await writeFile(filePath(), JSON.stringify({ ...original, keeps: [entry] }))
+		await writeFile(path.join(dir, "recording-call-proofs-v2.json"), "{")
+		const corrupt = await openRecordingKeepStore(opts)
+		expect(corrupt.state()).toBe("ready")
+		expect(corrupt.snapshot()).toEqual(original)
+		await corrupt.close()
+	})
+
 	it("fails closed on corrupt JSON, leaving the file in place", async () => {
 		await expectFailed("{ not json")
 	})

@@ -131,6 +131,7 @@ export interface AmbientEvidenceEvent {
 /** Where an ambient decode lies, for the shared confirm pairing. */
 export interface AmbientPairContext {
 	sourceId: string
+	epoch: number
 	hz: number
 	/** Decode time (ms). */
 	at: number
@@ -145,7 +146,7 @@ export interface AmbientDeps {
 	decoders: Pick<DecoderManager, "on" | "off" | "getDecoder" | "getAllStatus"> &
 		Partial<Pick<DecoderManager, "getStatus" | "probeEligibility">>
 	/** Configured target of a decoder (config frequencies, or caps centre + offsetHz). */
-	targetOf: (decoderId: string) => AmbientTarget | null
+	targetOf: (decoderId: string, placementSource?: string) => AmbientTarget | null
 	/** Current engine epoch of a source; null when no engine runs there. */
 	epochOf: (sourceId: string) => number | null
 	logger: Logger
@@ -176,6 +177,7 @@ export interface AmbientDeps {
 
 /** Acceptance memory of one decoder for one epoch; multimon keeps it per capcode (interp null). */
 interface AmbientState {
+	sourceId: string
 	epoch: number
 	interp: InterpreterState | null
 	capcodes: CapcodeWindows | null
@@ -494,7 +496,13 @@ export class AmbientEvidence extends EventEmitter {
 		out: DecoderOutputLike,
 	): void {
 		if (!this.running) return
-		const target = this.deps.targetOf(decoderId)
+		const rawBinding = out.provenanceBinding
+		const binding =
+			rawBinding === undefined
+				? undefined
+				: PlacedBindingSchema.safeParse(rawBinding)
+		if (binding && !binding.success) return
+		const target = this.deps.targetOf(decoderId, binding?.data.sourceId)
 		if (!target || target.external !== false) return
 		const targetsHz = target.targetsHz
 		// Still checked at run time: a target is external data from the config (fail closed).
@@ -504,16 +512,7 @@ export class AmbientEvidence extends EventEmitter {
 		if (!this.eligible(decoderId)) return
 		// Parse against every target, then one trust lookup at the placed channel BEFORE
 		// acceptance memory is touched: an untrusted decode never primes the H2 match.
-		const rawBinding = out.provenanceBinding
-		const binding =
-			rawBinding === undefined
-				? undefined
-				: PlacedBindingSchema.safeParse(rawBinding)
-		if (
-			binding &&
-			(!binding.success || binding.data.sourceId !== target.sourceId)
-		)
-			return
+		if (binding && binding.data.sourceId !== target.sourceId) return
 		const placement = binding?.data
 		const channelHz =
 			placement?.channelHz ??
@@ -552,8 +551,9 @@ export class AmbientEvidence extends EventEmitter {
 		const adsb = parsed.protocol === "adsb"
 		const stateKey = placedKey(decoderId, parsed.hz)
 		let entry = this.states.get(stateKey)
-		if (!entry || entry.epoch !== epoch) {
+		if (!entry || entry.sourceId !== target.sourceId || entry.epoch !== epoch) {
 			const fresh: AmbientState = {
+				sourceId: target.sourceId,
 				epoch,
 				interp: null,
 				capcodes: null,
@@ -605,6 +605,7 @@ export class AmbientEvidence extends EventEmitter {
 			? null
 			: {
 					sourceId: target.sourceId,
+					epoch,
 					hz: parsed.hz,
 					at,
 					protocol: parsed.protocol,
@@ -725,12 +726,6 @@ export class AmbientEvidence extends EventEmitter {
 		input: Parameters<typeof interpretDsdFme>[0] | DecoderOutputLike,
 	): void {
 		if (!this.running) return
-		const target = this.deps.targetOf(decoderId)
-		if (!target) return
-		const epoch = this.deps.epochOf(target.sourceId)
-		if (epoch === null) return
-		const type = this.types.get(decoderId)
-		if (type === undefined) return
 		// A placed point decoder (a multimon-ng or dsd-fme channel the planner put on a band-plan
 		// channel) hears its own channel, not the parent's target: its binding names it. A binding
 		// on another source drops the output (fail closed); a centre-reach binding keeps the target.
@@ -738,6 +733,12 @@ export class AmbientEvidence extends EventEmitter {
 		const binding =
 			raw === undefined ? undefined : PlacedBindingSchema.safeParse(raw)
 		if (binding !== undefined && !binding.success) return
+		const target = this.deps.targetOf(decoderId, binding?.data.sourceId)
+		if (!target) return
+		const epoch = this.deps.epochOf(target.sourceId)
+		if (epoch === null) return
+		const type = this.types.get(decoderId)
+		if (type === undefined) return
 		if (
 			binding?.data.sourceId !== undefined &&
 			binding.data.sourceId !== target.sourceId
@@ -765,8 +766,9 @@ export class AmbientEvidence extends EventEmitter {
 		const key =
 			placedHz === undefined ? decoderId : placedKey(decoderId, placedHz)
 		let entry = this.states.get(key)
-		if (!entry || entry.epoch !== epoch) {
+		if (!entry || entry.sourceId !== target.sourceId || entry.epoch !== epoch) {
 			const fresh: AmbientState = {
+				sourceId: target.sourceId,
 				epoch,
 				interp: null,
 				capcodes: null,
@@ -818,6 +820,7 @@ export class AmbientEvidence extends EventEmitter {
 		entry.pairCtx = {
 			...(protocol ? { protocol } : {}),
 			sourceId: target.sourceId,
+			epoch,
 			hz: onSource ? onSource.centreHz : (placedHz ?? target.hz),
 			at,
 			get message() {

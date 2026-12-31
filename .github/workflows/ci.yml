@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-typecheck-test:
     runs-on: ubuntu-latest
@@ -108,10 +111,12 @@ jobs:
         run: node scripts/check-docs.mjs --since="${{ github.event.pull_request.base.sha || github.event.before }}" --fallback=origin/main
 
   docker-build:
-    needs: lint-typecheck-test
+    needs: [lint-typecheck-test, channelizer, docs]
+    # Keep the three latest tags from two releases from interleaving.
+    concurrency: ${{ github.event_name == 'pull_request' && github.run_id || 'wavekit-release' }}
     # Images are published from version tags only (a release); pull requests check the build.
     # A push to main does not build or publish images.
-    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
+    if: success() && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -138,15 +143,33 @@ jobs:
           set: |-
             *.platform=linux/amd64,linux/arm64
             *.cache-to=
-      - name: Build and push (release tag)
+      - name: Publish versioned images
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/bake-action@v5
         env:
-          # bake variables come from the environment; `set` takes only target.key overrides
+          TAG: ${{ github.ref_name }}
           CACHE_FROM_ONLY: "false"
-        with:
-          files: docker/bake.hcl
-          targets: default
-          push: true
-          set: |-
-            *.platform=linux/amd64,linux/arm64
+        run: |
+          # v1.2.3-core is the name of v1.2.3's core image: never a release of its own.
+          case "$TAG" in
+            *-core | *-sdrpp) echo "Reserved tag suffix: $TAG" >&2; exit 1 ;;
+          esac
+          docker buildx bake --file docker/bake.hcl --push \
+            --metadata-file "$RUNNER_TEMP/images.json" default
+      - name: Promote all three manifests to latest
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          REGISTRY: ghcr.io/coriou/wavekit
+        run: |
+          # Validate every digest before moving the first tag. Reuse the exact
+          # multi-platform manifests from this build, without rebuilding.
+          declare -A digests
+          for target in final final-core final-sdrpp; do
+            digests[$target]=$(jq -er --arg target "$target" \
+              '.[$target]["containerimage.digest"] | select(test("^sha256:[0-9a-f]{64}$"))' \
+              "$RUNNER_TEMP/images.json")
+          done
+          for target in final final-core final-sdrpp; do
+            docker buildx imagetools create --tag "$REGISTRY:latest${target#final}" \
+              "$REGISTRY@${digests[$target]}"
+          done

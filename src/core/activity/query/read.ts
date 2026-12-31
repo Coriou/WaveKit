@@ -16,19 +16,26 @@ import {
 	ActivityQueryInvalidError,
 	ActivityReaderFailedError,
 } from "./errors.js"
+import { boundCall } from "../../dv-recorder/binding.js"
+import { callLinkAdmits } from "../../transmissions/redact.js"
+import { rowTrustOf, trustColumns } from "../storage/links.js"
 import { recordWithoutRecordingPath } from "../recording-path.js"
 import {
 	callTrustAdmits,
+	dsdFmeCallMatches,
 	dsdFmeCallRecordable,
 	protocolRecordable,
-	type CallTrustFields,
 } from "../../../decoders/builtin/dmr-recording-gate.js"
 import {
 	DV_CALL_RECORDINGS_SERVED,
 	dvCallDecoderField,
 	dvCallNameField,
 } from "../../recordings/names.js"
-import { channelHzOfRef, channelRefValue } from "../storage/row.js"
+import {
+	applyRecordingName,
+	channelHzOfRef,
+	channelRefValue,
+} from "../storage/row.js"
 import { ACTIVITY_CHANNEL_FALLBACK_HALF_STEP_HZ } from "@wavekit/api-types"
 import { bindSeq, formatSeq, MAX_SEQ, parseSeq, seqFromSqlite } from "./seq.js"
 import type { SqlDatabase, SqlStatement, SqlValue } from "./sqlite.js"
@@ -41,6 +48,8 @@ const DSD_KEEP_PREFIX = "dsd~"
 export interface SummaryRow {
 	seq: string
 	summary: ActivitySummary
+	/** Excluded after redaction, but still advances the page or replay cursor. */
+	skip?: boolean
 }
 
 interface SearchReadRequest {
@@ -611,6 +620,22 @@ function appendIn(
 	for (const value of values) params.push(value)
 }
 
+/**
+ * A refused link stays indexed for the file sweep. Only an admitted digital link
+ * may match its key, including for old stores, facets and the channelMatch probe.
+ */
+function recordingRefFilter(key: string): string {
+	if (!key.startsWith(DSD_KEEP_PREFIX))
+		return "seq IN (SELECT seq FROM activity_refs WHERE ref_type = ? AND ref_value = ?)"
+	return `seq IN (
+		SELECT r.seq FROM activity_refs r JOIN activity a ON a.seq = r.seq
+		WHERE r.ref_type = ? AND r.ref_value = ?
+		AND CASE WHEN json_valid(a.summary_json)
+			THEN json_extract(a.summary_json, '$.recording.id') END = r.ref_value
+		AND wavekit_call_link(r.ref_value, a.kind, a.record_json)
+	)`
+}
+
 function appendFilters(
 	where: string[],
 	params: SqlValue[],
@@ -630,7 +655,7 @@ function appendFilters(
 		// refs (a job's id) can match most rows, where the per-row probe stops sooner.
 		where.push(
 			ref.type === "recordingId"
-				? "seq IN (SELECT seq FROM activity_refs WHERE ref_type = ? AND ref_value = ?)"
+				? recordingRefFilter(ref.value)
 				: "EXISTS (SELECT 1 FROM activity_refs WHERE activity_refs.seq = activity.seq AND activity_refs.ref_type = ? AND activity_refs.ref_value = ?)",
 		)
 		params.push(ref.type, ref.value)
@@ -726,7 +751,7 @@ function appendLiteralFilters(
 	for (const ref of query.refs) {
 		where.push(
 			ref.type === "recordingId"
-				? "seq IN (SELECT seq FROM activity_refs WHERE ref_type = ? AND ref_value = ?)"
+				? recordingRefFilter(ref.value)
 				: "EXISTS (SELECT 1 FROM activity_refs WHERE activity_refs.seq = activity.seq AND activity_refs.ref_type = ? AND activity_refs.ref_value = ?)",
 		)
 		params.push(ref.type, ref.value)
@@ -773,12 +798,8 @@ function bounds(window: SeqWindow): { where: string[]; params: SqlValue[] } {
 	return { where: ["seq > ?", "seq <= ?"], params: [...windowParams(window)] }
 }
 
-/**
- * A row's call trust, from its stored call_end data (decodedData's protocol, else the row's,
- * and its encrypted, encryptionKnown, clearEvidence and flags.encrypted), read only for a row
- * whose summary links a `dsd~` recording.
- */
-type RowTrust = (seq: bigint) => { protocol: unknown; data: CallTrustFields }
+/** Use the link index's exact JSON types so numeric 1 and null never become proof. */
+type RowTrust = (seq: bigint, name: string, decoderId: unknown) => boolean
 
 function readSummary(
 	seq: bigint,
@@ -808,23 +829,12 @@ function readSummary(
 	}
 }
 
-/** A per-call recording name, dsd-fme's or the dv call recorder's (the same shape). */
-const CALL_WAV_NAME = /^\d{8}_\d{6}_\d{5}_.*_TGT_.*_SRC_.*\.wav$/
-
-/**
- * Whether a stored `dsd~` link of a row of `decoderId` may be presented, decided by the file's
- * source. A per-call name is the dv call recorder's only when its decoder field is exactly
- * dvCallNameField(decoderId) of the row's own decoder (the recorder names each call after the
- * decoder whose call it is; the catalogue serves those whatever the field says, the recorder
- * writes no DMR audio), and only while DV_CALL_RECORDINGS_SERVED is on (off: never presented,
- * as the catalogue serves none). A field that reads `dmr` itself stays refused while DMR is not
- * recordable, so a dsd-fme DMR name never passes for a dv one. Every other per-call name is
- * dsd-fme's and is presented only when the catalogue serves it (dsdFmeNameServable: a
- * recordable protocol label; DMR, an unknown label or no label is refused). Not a per-call
- * name: presented.
- */
-function dsdLinkPresentable(name: string, decoderId: unknown): boolean {
-	if (!CALL_WAV_NAME.test(name)) return true
+/** Legacy names only. Bound recordings use the same gate as detail and the link index. */
+function dsdLinkPresentable(
+	name: string,
+	decoderId: unknown,
+	protocol: string,
+): boolean {
 	const field = dvCallDecoderField(name)
 	if (
 		field !== null &&
@@ -836,7 +846,7 @@ function dsdLinkPresentable(name: string, decoderId: unknown): boolean {
 			DV_CALL_RECORDINGS_SERVED &&
 			(field.toLowerCase() !== "dmr" || protocolRecordable("dmr"))
 		)
-	return dsdFmeCallRecordable(name)
+	return dsdFmeCallRecordable(name) && dsdFmeCallMatches(name, protocol)
 }
 
 /**
@@ -858,14 +868,7 @@ function withoutUnservableRecording(
 	if (!isRecord(recording)) return summary
 	const id = recording["id"]
 	if (typeof id !== "string" || !id.startsWith(DSD_KEEP_PREFIX)) return summary
-	if (
-		dsdLinkPresentable(
-			id.slice(DSD_KEEP_PREFIX.length),
-			summary["decoderId"],
-		) &&
-		trust !== null &&
-		rowTrustAdmits(trust(seq), summary["protocol"])
-	)
+	if (trust?.(seq, id.slice(DSD_KEEP_PREFIX.length), summary["decoderId"]))
 		return summary
 	const rest: Record<string, unknown> = {}
 	for (const [key, value] of Object.entries(summary))
@@ -873,49 +876,32 @@ function withoutUnservableRecording(
 	return rest
 }
 
-/** The row's trust admits its recording; the summary's protocol when the data names none. */
-function rowTrustAdmits(
-	row: { protocol: unknown; data: CallTrustFields },
-	summaryProtocol: unknown,
-): boolean {
-	const protocol =
-		typeof row.protocol === "string" && row.protocol.length > 0
-			? row.protocol
-			: summaryProtocol
-	return callTrustAdmits(protocol, row.data)
-}
-
-/** JSON booleans read back from json_extract as 1 / 0. */
-const sqlBool = (v: unknown): unknown =>
-	v === 1 || v === 1n ? true : v === 0 || v === 0n ? false : v
-
 /** Reads a row's call trust by seq (RowTrust), one prepared statement per page. */
 function rowTrustReader(db: SqlDatabase): RowTrust {
 	let statement: SqlStatement | null = null
-	return seq => {
+	return (seq, name, decoderId) => {
 		statement ??= db.prepare(
-			`SELECT json_extract(record_json, '$.payload.decodedData.protocol') AS protocol,
-				json_extract(record_json, '$.payload.decodedData.encrypted') AS encrypted,
-				json_extract(record_json, '$.payload.decodedData.encryptionKnown') AS known,
-				json_extract(record_json, '$.payload.decodedData.clearEvidence') AS evidence,
-				json_extract(record_json, '$.payload.decodedData.flags.encrypted') AS flagged
-			 FROM activity WHERE seq = ?`,
+			`SELECT ${trustColumns("activity")} FROM activity WHERE seq = ?`,
 		)
-		const row = statement.get(bindSeq(seq))
-		// No row (pruned between the page and this read): nothing admits.
-		if (!row) return { protocol: null, data: { encryptionKnown: false } }
-		const flagged = sqlBool(row["flagged"])
-		return {
-			protocol: row["protocol"],
-			data: {
-				encrypted: sqlBool(row["encrypted"]),
-				encryptionKnown: sqlBool(row["known"]),
-				clearEvidence: sqlBool(row["evidence"]),
-				...(flagged !== null && flagged !== undefined
-					? { flags: { encrypted: flagged } }
-					: {}),
-			},
-		}
+		const row = rowTrustOf(statement.get(bindSeq(seq)))
+		if (boundCall(name))
+			return (
+				row?.kind === "decoder-reception" &&
+				row.decoderId === decoderId &&
+				callLinkAdmits(
+					row.protocol,
+					row.data,
+					DSD_KEEP_PREFIX + name,
+					decoderId,
+				)
+			)
+		return (
+			row?.kind === "decoder-reception" &&
+			typeof row.protocol === "string" &&
+			protocolRecordable(row.protocol) &&
+			callTrustAdmits(row.protocol, row.data) &&
+			dsdLinkPresentable(name, decoderId, row.protocol)
+		)
 	}
 }
 
@@ -949,7 +935,15 @@ export function searchStatement(
 	limit: number = request.limit,
 ): { sql: string; params: SqlValue[] } {
 	const { where, params } = bounds(window)
-	appendForm(where, params, request.query, form, window)
+	const { query } = request
+	if (query.hasRecording === false) {
+		// Only dsd~ links can disappear at read time. Keep them as candidates
+		// alongside unlinked rows, leaving scanner recordings out as before.
+		appendForm(where, params, { ...query, hasRecording: null }, form, window)
+		where.push(
+			`seq NOT IN (SELECT seq FROM activity_refs WHERE ref_type = 'recordingId' AND ref_value NOT GLOB '${DSD_KEEP_PREFIX}*')`,
+		)
+	} else appendForm(where, params, query, form, window)
 	const direction = request.order === "asc" ? "ASC" : "DESC"
 	params.push(limit)
 	// Keyset page inside the window. No COUNT(*): the extra row is the continuation signal.
@@ -1025,10 +1019,15 @@ function detail(
 	request: Extract<ReadRequest, { op: "detail" }>,
 ): ActivityRecord | null {
 	const row = db
-		.prepare("SELECT seq, record_json FROM activity WHERE event_id = ?")
+		.prepare(
+			"SELECT seq, record_json, CASE WHEN kind = 'recording-change' THEN summary_json END AS summary FROM activity WHERE event_id = ?",
+		)
 		.get(request.eventId)
 	if (!row) return null
-	return readRecord(seqFromSqlite(row["seq"]), row["record_json"])
+	const record = readRecord(seqFromSqlite(row["seq"]), row["record_json"])
+	if (record.kind === "recording-change")
+		applyRecordingName(record.payload, row["summary"])
+	return record
 }
 
 function emptyFacets(
@@ -1266,10 +1265,17 @@ function readBody(
 	options: ReadOptions,
 ): ReadBody {
 	switch (request.op) {
-		case "search":
+		case "search": {
+			const rows = search(db, request, options)
+			const { hasRecording } = request.query
+			if (hasRecording !== null) {
+				for (const row of rows)
+					if ((row.summary.recording !== undefined) !== hasRecording)
+						row.skip = true
+			}
 			return {
 				op: "search",
-				rows: search(db, request, options),
+				rows,
 				...(request.channelMatch === true && request.query.channel !== null
 					? {
 							channelMatch: channelMatchOf(
@@ -1281,6 +1287,7 @@ function readBody(
 						}
 					: {}),
 			}
+		}
 		case "detail":
 			return { op: "detail", record: detail(db, request) }
 		case "facets":
@@ -1345,8 +1352,13 @@ export function assembleSummaries(
 	const items: ActivitySummary[] = []
 	let bytes = 0
 	let lastSeq: string | null = null
+	let scanned = 0
 	for (const row of rows) {
-		if (items.length >= limit) return { items, lastSeq, hasMore: true }
+		if (scanned++ >= limit) return { items, lastSeq, hasMore: true }
+		if (row.skip) {
+			lastSeq = row.seq
+			continue
+		}
 		const size = Buffer.byteLength(JSON.stringify(row.summary))
 		if (items.length > 0 && bytes + size > maxBytes) {
 			return { items, lastSeq, hasMore: true }

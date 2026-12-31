@@ -68,6 +68,7 @@ import { NoiseQuarantineFactsSchema } from "./noise-quarantine.js"
 import { MAX_OPERATION_METADATA_BYTES } from "./recording-operation.js"
 import { TX_ID } from "../../transmissions/types.js"
 
+const RECORDING_FACTS_VERSION = 1
 export const RECORDING_FACTS_FILE = "facts.json"
 export const RECORDING_FACTS_TEMP = "facts.tmp"
 /** See the module comment for the arithmetic. */
@@ -406,7 +407,7 @@ export function toneFactOf(
 
 export const RecordingFactsSchema = z
 	.object({
-		version: z.literal(1),
+		version: z.literal(RECORDING_FACTS_VERSION),
 		operationId: z.string().regex(UUID),
 		/** The discovery whose folder the file was kept in (the session's owner at the keep). */
 		discoveryId: z.string().regex(IDENTITY),
@@ -489,7 +490,7 @@ export function recordingFactsBytes(input: RecordingFactsInput): Buffer | null {
 			? new Date(startMs + input.durationMs).toISOString()
 			: null
 	const parsed = RecordingFactsSchema.safeParse({
-		version: 1,
+		version: RECORDING_FACTS_VERSION,
 		operationId: input.operationId,
 		discoveryId: input.discoveryId,
 		observationId: input.observationId,

@@ -214,7 +214,7 @@ export const multimonNgOptionDescriptors: DecoderOptionDescriptor[] = [
 		secret: false,
 		effect: "restart",
 		description:
-			"Protocols to decode, at most one per mode (8); empty or absent means the POCSAG modes.",
+			"Select up to eight protocols. An empty or omitted list enables POCSAG512, POCSAG1200, POCSAG2400 and FLEX.",
 	},
 	{
 		key: "offsetHz",

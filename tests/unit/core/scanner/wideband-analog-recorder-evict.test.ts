@@ -85,6 +85,123 @@ const fsk = (offsetHz: number, seed: number, fs = FS): Keyed => ({
 const wholeFrames = (txMs: number): number => 8 * (300 + txMs + 2000)
 
 describe("WidebandAnalogRecorder unclassed signals and slots", () => {
+	it("two new channels take one shadow each even when the first reports again", async () => {
+		const h = harness({ liveClock: true })
+		const report = (id: string, offset: number, shadow = false) => {
+			const track = snapshot(id, 0, h.engine.liveEdge(), {
+				centreHz: CENTRE + offset,
+			})
+			h.rec.track(input(id, track, shadow ? SHADOW : { discoveryId: id }))
+		}
+		await h.feed(0.1, false)
+		report("a", -75_000, true)
+		report("b", -25_000, true)
+		expect(h.rec.activeOn("rtl")).toBe(2)
+		report("first", 25_000)
+		await h.feed(0.1, false)
+		report("first", 25_000)
+		expect(h.rec.owns("b")).toBe(true)
+		report("second", 75_000)
+		report("a", -75_000, true)
+		report("b", -25_000, true)
+		expect(h.rec.owns("first")).toBe(true)
+		expect(h.rec.owns("second")).toBe(true)
+		expect(
+			h.rec.diagnostics().recent.filter(d => d.code === "evicted"),
+		).toHaveLength(2)
+	})
+
+	it("a higher SNR cannot override an earlier onset or a lower eviction priority", async () => {
+		for (const digital of [false, true]) {
+			const h = harness()
+			await h.feed(0.1, false)
+			const end = h.engine.liveEdge()
+			h.rec.track(
+				input("first", snapshot("first", 0, end), {
+					...SHADOW,
+					spectralDigital: digital,
+				}),
+			)
+			const weak = snapshot("weak", digital ? 0 : 1, end, {
+				centreHz: CENTRE - OFFSET,
+				snrDb: 15,
+			})
+			h.rec.track(input("weak", weak, SHADOW))
+			h.rec.track(
+				input("third", snapshot("third", 0, end, { centreHz: CENTRE })),
+			)
+			expect(h.rec.owns("first")).toBe(false)
+			expect(h.rec.owns("weak")).toBe(true)
+		}
+	})
+
+	for (const strongFirst of [true, false]) {
+		for (const silent of [false, true]) {
+			it(`simultaneous shadows keep the voiced channel, then the stronger one (strong first ${strongFirst}, strong silent ${silent})`, async () => {
+				const h = harness({ fs: LOW_FS, offset: LOW_OFFSET })
+				const channels = [
+					{ id: "strong", offsetHz: LOW_OFFSET, snrDb: 30, voice: !silent },
+					{ id: "weak", offsetHz: -LOW_OFFSET, snrDb: 15, voice: true },
+				]
+				if (!strongFirst) channels.reverse()
+				const mix = channels.map(({ offsetHz, voice }) => ({
+					src: new NfmSource({
+						fs: LOW_FS,
+						offsetHz,
+						amp: 0.3,
+						noiseSigma: 0,
+						ctcssHz: null,
+						voice,
+					}),
+					on: true,
+				}))
+				const report = (classed: boolean) => {
+					for (const { id, offsetHz, snrDb } of channels)
+						h.rec.track(
+							input(
+								id,
+								snapshot(id, 0, h.engine.liveEdge(), {
+									centreHz: CENTRE + offsetHz,
+									snrDb,
+								}),
+								classed ? { discoveryId: id } : SHADOW,
+							),
+						)
+				}
+				await feedMix(h, mix, 3, () => report(false))
+				expect(sessions(h).map(s => s.qualified)).toEqual(
+					channels.map(c => c.voice),
+				)
+				const end = h.engine.liveEdge()
+				h.rec.track(
+					input("third", snapshot("third", 0, end, { centreHz: CENTRE })),
+				)
+				const survivor = silent ? "weak" : "strong"
+				expect(h.rec.owns(survivor)).toBe(true)
+				expect(h.rec.owns("third")).toBe(true)
+				report(true)
+				await h.feed(0.6, false)
+				for (const { id, offsetHz } of channels)
+					h.rec.closed(
+						id,
+						snapshot(id, 0, end, { centreHz: CENTRE + offsetHz }),
+						null,
+					)
+				h.rec.closed(
+					"third",
+					snapshot("third", 0, end, { centreHz: CENTRE }),
+					null,
+				)
+				await h.feed(3, false)
+				await h.fire()
+				await h.rec.idle()
+				expect(
+					h.ops.find(o => o.input.observationId === survivor)?.outcome,
+				).toBe("finalized")
+			}, 60_000)
+		}
+	}
+
 	it("two voiced unclassed 4FSK shadows do not keep out a voice classed at 1 s: one whole voice file", async () => {
 		const h = harness({ source: { amp: 0 } })
 		const a = fsk(OFFSET - 30_000, 1)

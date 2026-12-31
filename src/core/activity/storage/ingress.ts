@@ -1,3 +1,5 @@
+import { boundCall } from "../../dv-recorder/binding.js"
+import { builtRowLinkRefused } from "./links.js"
 import { randomUUID } from "node:crypto"
 import { ACTIVITY_RECORD_VERSION } from "./contract.js"
 import type {
@@ -423,7 +425,11 @@ export class ActivityIngress {
 				version: ACTIVITY_RECORD_VERSION,
 				eventId: randomUUID(),
 				commitSeq: "0",
-				producedAt: input.payload.finalizedAt,
+				producedAt:
+					input.payload.signal?.startedAt ??
+					input.payload.startedAt ??
+					input.payload.observationStartedAt ??
+					input.payload.finalizedAt,
 				receivedAt,
 				kind: "recording-change",
 				payload: input.payload,
@@ -472,10 +478,21 @@ export class ActivityIngress {
 				!row.refs.some(ref => ref.type === "callId" && ref.value === callId)
 			)
 				continue
+			if (
+				boundCall(recording.id.slice(4)) &&
+				builtRowLinkRefused(recording.id, row)
+			)
+				continue
 			this.queue[i] = rowWithRecording(row, recording)
 			found = true
 		}
 		return found
+	}
+
+	queuedRecording(id: string): boolean {
+		return this.queue.some(
+			row => row.kind === "recording-change" && rowRecordingId(row) === id,
+		)
 	}
 
 	/** Deleted files: queued rows linked to them lose the link (the writer handles stored ones). */

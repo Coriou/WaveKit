@@ -240,13 +240,16 @@ download below does not run either.
 1. **Local, instant, offline.** The country comes from the ICAO address block.
    The [tar1090-db](https://github.com/wiedehopf/tar1090-db) aircraft table
    (built from the [Mictronics database](https://www.mictronics.de/aircraft-database/),
-   about 8 MB, downloaded by the core 20 s after start, or 20 s after online
+   about 9 MB compressed and 34 MB unpacked, downloaded by the core 20 s after start, or 20 s after online
    lookups are turned on, and refreshed every 7 days while they stay on; turning
    them off cancels a download or an import in progress) gives the registration, type, year and military/interesting/PIA/LADD
    flags. It is stored in `<stateDir>/aircraft-db.sqlite`. A worker thread
    builds each new copy (about 500,000 aircraft) beside the current one and the
    core swaps it in when complete, so lookups and the rest of the core keep
-   running during the import, from the previous copy until the swap. A bundled airline table from [OpenFlights](https://openflights.org/data)
+   running during the import, from the previous copy until the swap.
+   WaveKit stops a refresh above 32 MiB downloaded or 128 MiB unpacked.
+   It removes the partial files and keeps the current database and refresh date.
+   A bundled airline table from [OpenFlights](https://openflights.org/data)
    (Open Database License) maps a callsign prefix to an airline
    (`AFR1234` to Air France).
 2. **On-disk cache.** Every online answer, including "not found", is kept in

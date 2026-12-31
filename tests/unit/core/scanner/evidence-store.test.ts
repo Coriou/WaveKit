@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { existsSync } from "node:fs"
+import type * as FsPromises from "node:fs/promises"
 import {
 	mkdir,
 	mkdtemp,
@@ -21,6 +22,26 @@ import {
 } from "../../../../src/core/scanner/store/evidence-store.js"
 import type { StorageCaps } from "../../../../src/core/scanner/store/evidence-store.js"
 import { createLogger } from "../../../../src/utils/logger.js"
+
+// Pause a publication after its reservation, before the file reaches its discovery.
+const move = vi.hoisted(() => ({
+	beforeMkdir: null as null | ((dir: string) => Promise<void>),
+	afterLink: null as null | (() => Promise<void>),
+}))
+vi.mock("node:fs/promises", async importOriginal => {
+	const fs = await importOriginal<typeof FsPromises>()
+	return {
+		...fs,
+		link: async (...args: Parameters<typeof fs.link>) => {
+			await fs.link(...args)
+			await move.afterLink?.()
+		},
+		mkdir: async (...args: Parameters<typeof fs.mkdir>) => {
+			await move.beforeMkdir?.(String(args[0]))
+			return fs.mkdir(...args)
+		},
+	}
+})
 
 const logger = createLogger({ level: "fatal" })
 const MIB = 1024 * 1024
@@ -808,6 +829,92 @@ describe("probeLinkCandidates", () => {
 		startedAt: at,
 		endedAt: at + 1_000,
 		encrypted,
+	})
+
+	function parking(root: string, maxRecordingsMb = 512) {
+		const store = new EvidenceStore({
+			dir: root,
+			caps: { ...CAPS, maxRecordingsMb },
+			logger,
+			now: Date.now,
+			statfs: plentyOfDisk,
+		})
+		const target = (id: string) => join(root, "recordings", "dv", id)
+		const park = async (id: string, bytes: number) => {
+			const name = callWav(T0, "9", "2002")
+			const probe = target(`probe-${id}`)
+			await mkdir(probe, { recursive: true })
+			await writeFile(join(probe, name), Buffer.alloc(bytes))
+			const result = await store.linkProbeRecordings(probe, [
+				{ ...obs, discoveryId: id },
+			])
+			expect(result.linked).toEqual([])
+			return existsSync(join(target(id), name))
+		}
+		return { store, target, park }
+	}
+
+	it("retention during a pending move cannot spend its reservation again", async () => {
+		await withDir(async root => {
+			const { store, park, target } = parking(root)
+			move.beforeMkdir = async dir => {
+				if (dir !== target("d_A")) return
+				await store.retention(new Set(["d_A"]))
+				expect(await park("d_B", MIB)).toBe(false)
+			}
+			try {
+				expect(await park("d_A", MIB)).toBe(true)
+				expect(await park("d_C", MIB)).toBe(false)
+			} finally {
+				move.beforeMkdir = null
+			}
+		})
+	})
+
+	it("counts a file seen during publication only once when its move finishes", async () => {
+		await withDir(async root => {
+			const { store, park } = parking(root)
+			move.afterLink = async () => {
+				await store.retention(new Set(["d_A"]))
+			}
+			try {
+				expect(await park("d_A", MIB / 2)).toBe(true)
+			} finally {
+				move.afterLink = null
+			}
+			expect(await park("d_B", MIB / 2)).toBe(true)
+			expect(await park("d_C", 1)).toBe(false)
+		})
+	})
+
+	it("a failed move releases only its own reservation", async () => {
+		await withDir(async root => {
+			const { park, target } = parking(root)
+			move.beforeMkdir = async dir => {
+				if (dir === target("d_A")) {
+					await expect(park("d_B", MIB / 2)).rejects.toThrow("move failed")
+					expect(await park("d_C", MIB / 2)).toBe(true)
+					expect(await park("d_D", 1)).toBe(false)
+				}
+				if (dir === target("d_B")) throw new Error("move failed")
+			}
+			try {
+				expect(await park("d_A", MIB / 2)).toBe(true)
+			} finally {
+				move.beforeMkdir = null
+			}
+		})
+	})
+
+	it("charges a minimum per file against one percent of a small quota, including after restart", async () => {
+		await withDir(async root => {
+			const { park, store } = parking(root, 50)
+			expect(await park("d_A", MIB / 2 + 1)).toBe(false)
+			expect(await park("d_B", MIB / 2 - 16 * 1024)).toBe(true)
+			await store.retention(new Set(["d_B"]))
+			expect(await park("d_C", 0)).toBe(true)
+			expect(await parking(root, 50).park("d_D", 0)).toBe(false)
+		})
 	})
 
 	it("parks each over of a conversation in its discovery's folder, serving none", async () => {

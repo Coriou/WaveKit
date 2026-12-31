@@ -125,16 +125,22 @@ jobs:
           path: verdict.json
           retention-days: 1
 
-  # The native job runs only when the client marked the commit message: the check touches native/
+  # The native jobs run only when the client marked the commit message: the check touches native/
   # or a TypeScript reference the kernels are compared with (NATIVE_PREFIXES in remote-check-lib.mjs).
   native:
+    name: ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native, recorder]
     if: contains(github.event.head_commit.message, '[native]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     continue-on-error: true
     env:
-      VERDICT_JOB: native
+      VERDICT_JOB: ${{ matrix.suite }}
       VERDICT_STEPS_S: "1560"
+      RECORDER_TESTS: tests/unit/core/scanner/wideband-analog-record
     steps:
       - uses: actions/checkout@v4
       - name: Start verdict
@@ -152,22 +158,29 @@ jobs:
       - name: Install Rust
         run: '"$RUNNER_TEMP/step.sh" rust bash -c "rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1 && rustup target add wasm32-unknown-unknown --toolchain 1.98.1"'
       - name: Channelizer
+        if: matrix.suite == 'native'
         env:
           WAVEKIT_CHAN_BIN: ${{ github.workspace }}/native/wavekit-chan/target/release/wavekit-chan
         run: '"$RUNNER_TEMP/step.sh" channelizer bash -c "make chan-test && make hub-test && make chan-build && pnpm exec vitest run tests/integration/wavekit-chan-binary.test.ts tests/integration/channelizer-recenter-real-binary.test.ts tests/integration/direct-channel-real-binary.test.ts"'
       - name: Wasm kernels
+        if: matrix.suite == 'native'
         run: >-
           "$RUNNER_TEMP/step.sh" kernels bash -c "cargo test --locked --manifest-path native/wavekit-frame/Cargo.toml
           && cargo test --locked --manifest-path native/wavekit-nfm/Cargo.toml
           && native/wavekit-frame/build.sh && native/wavekit-nfm/build.sh && pnpm run build
           && test -s dist/spectrum-frame.wasm && test -s dist/wideband-nfm.wasm && test -s dist/spectrum-worker.js"
+      # Keep channel-activity's wall-time assertion and any wideband-analog
+      # profiling runs serial, with the release binary and bundle available.
+      # Only the recorder and recording files move to the other runner.
       - name: Kernels against the JS reference
-        env:
+        if: matrix.suite == 'native'
+        env: &require-wasm
           WAVEKIT_REQUIRE_FRAME_WASM: "1"
           WAVEKIT_REQUIRE_NFM_WASM: "1"
           WAVEKIT_RECORDER_DSP_WASM: ${{ github.workspace }}/dist/wideband-nfm.wasm
         run: >-
           "$RUNNER_TEMP/step.sh" kernels-js pnpm exec vitest run --maxWorkers=1
+          --exclude="${RECORDER_TESTS}*.test.ts"
           tests/unit/core/spectrum/frame-wasm
           tests/unit/core/spectrum/pipeline-frame-linear-golden
           tests/unit/core/spectrum/pipeline-short-linear-golden
@@ -177,12 +190,26 @@ jobs:
           tests/unit/core/scanner/channel
           tests/unit/core/scanner/wideband-analog
           tests/unit/core/scanner/recorder-decisions
-      - name: Write verdict
-        if: always()
+      # The recorder files use the NFM artefact directly. Build it on this runner
+      # so they can start without waiting for the channelizer or kernel tests.
+      - name: Build recorder kernel
+        if: matrix.suite == 'recorder'
+        run: '"$RUNNER_TEMP/step.sh" kernels native/wavekit-nfm/build.sh'
+      - name: Recorder against the JS reference
+        if: matrix.suite == 'recorder'
+        env: *require-wasm
+        run: >-
+          "$RUNNER_TEMP/step.sh" kernels-js pnpm exec vitest run --maxWorkers=3
+          "$RECORDER_TESTS"
+      - name: Write native verdict
+        if: always() && matrix.suite == 'native'
         run: node scripts/remote-check-job.mjs verdict corepack install build-shared rust channelizer kernels kernels-js
+      - name: Write recorder verdict
+        if: always() && matrix.suite == 'recorder'
+        run: node scripts/remote-check-job.mjs verdict corepack install build-shared rust kernels kernels-js
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: verdict-native
+          name: verdict-${{ matrix.suite }}
           path: verdict.json
           retention-days: 1

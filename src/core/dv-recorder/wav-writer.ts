@@ -9,6 +9,7 @@
  * closes it. The first failure stops every later write and is reported once through `onError`.
  */
 
+import { endianness } from "node:os"
 import { WaveKitError } from "../../utils/errors.js"
 import { DV_TAP_SAMPLE_RATE_HZ } from "../dv-tap/types.js"
 
@@ -137,6 +138,21 @@ export class DvWavWriter {
 		this.buf = Buffer.allocUnsafe(WAV_WRITE_BUFFER_BYTES)
 		this.fill = 0
 		this.enqueue(h => writeAll(h, chunk, at))
+	}
+
+	/** A completed call transfers its blocks. No second PCM copy or end-of-call sample scan. */
+	appendOwned(pcm: Int16Array, update: (bytes: Uint8Array) => void): void {
+		if (this.done || this.failure !== null) return
+		this.flush()
+		const chunk = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)
+		if (endianness() === "BE") chunk.swap16()
+		const at = this.position
+		this.position += chunk.length
+		this.dataBytes += chunk.length
+		this.enqueue(async h => {
+			update(chunk)
+			await writeAll(h, chunk, at)
+		})
 	}
 
 	/**

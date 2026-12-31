@@ -77,6 +77,7 @@ export { RECORDING_DELETE_PRIVATE_PREFIX } from "./verified-unlink.js"
 export const RECORDING_DELETE_INNER_NAME = "recording"
 
 export interface RecordingKeepServiceOptions {
+	readOnly?: boolean
 	stateDir: string
 	inventory: RecordingInventory
 	logger: Logger
@@ -143,6 +144,7 @@ export async function openRecordingKeepService(
 	try {
 		store = await openRecordingKeepStore({
 			stateDir: options.stateDir,
+			readOnly: options.readOnly === true,
 			log,
 			...(options.storeFs ? { fs: options.storeFs } : {}),
 		})
@@ -303,16 +305,16 @@ export async function openRecordingKeepService(
 		keys?: readonly string[],
 	): Promise<number> {
 		if (!ready() || unstamped.size === 0) return Promise.resolve(0)
-		const wanted: string[] = []
+		const wanted = new Set<string>()
 		if (keys !== undefined) {
 			// Every named key is looked at (a links reset names up to ACTIVITY_LINKS_MAX, newest
 			// first, and an old keep's link sits deep in it): one O(1) Set read each, stopping once
 			// every unstamped keep (at most RECORDING_KEEPS_MAX_ENTRIES) is wanted.
 			for (const key of keys) {
-				if (typeof key === "string" && unstamped.has(key)) wanted.push(key)
-				if (wanted.length >= unstamped.size) break
+				if (typeof key === "string" && unstamped.has(key)) wanted.add(key)
+				if (wanted.size >= unstamped.size) break
 			}
-			if (wanted.length === 0) return Promise.resolve(0)
+			if (wanted.size === 0) return Promise.resolve(0)
 		}
 		stampAdmitted = admitted
 		if (stampWaiting !== null) {
@@ -320,7 +322,7 @@ export async function openRecordingKeepService(
 			else for (const key of wanted) stampWaiting.keys.add(key)
 			return stampRun
 		}
-		const waiting = { all: keys === undefined, keys: new Set(wanted) }
+		const waiting = { all: keys === undefined, keys: wanted }
 		stampWaiting = waiting
 		let stamped: string[] = []
 		const run = commit(file => {

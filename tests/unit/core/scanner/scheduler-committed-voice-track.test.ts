@@ -37,7 +37,7 @@ const ID_END_MS = 30_000
 const NEIGHBOUR_END_MS = 8_000
 /** When the neighbour's track qualifies in the visit: after the keep, before the ID voices. */
 const NEIGHBOUR_SEEN_MS = 1_000
-/** L on 2 hops (docs/SCANNER.md, Fair holds): 28 000 − 3450 − 5000. */
+/** L on 2 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 3450 − 5000. */
 const L2 = 19_550
 const KEPT_AT = 150
 /** A voice hold's end is seen at its next re-check (RECORD_RECHECK_MS) or sampled ask. */

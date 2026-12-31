@@ -22,6 +22,8 @@ import type {
 import type { DrawParams, SceneRenderer } from "./renderer.ts"
 import { splitHeight, texMapping, visibleRows } from "./view.ts"
 
+const ZERO_OFFSET = new Float32Array(1)
+
 export interface SceneOptions {
 	depth: number
 	texWidth: number
@@ -85,7 +87,12 @@ export class SpectrumScene {
 		const index = this.next
 		this.starts[index] = axis.startHz
 		this.renderer.uploadRow(index, row, count)
-		if (shifted || this.offsets[index] !== 0) this.uploadOffsets(axis)
+		if (shifted) this.uploadOffsets(axis)
+		else if (this.offsets[index] !== 0) {
+			// Overwriting a pre-retune row on a steady axis only changes this slot.
+			this.offsets[index] = 0
+			this.renderer.uploadRowOffsets(ZERO_OFFSET, index)
+		}
 		this.next = (index + 1) % this.depth
 		if (this.filled < this.depth) this.filled++
 		this.average.update(row, count, this.layout.traceAlpha)
@@ -190,6 +197,21 @@ export class SpectrumScene {
 
 	render(): void {
 		this.renderer.draw(this.drawParams())
+	}
+
+	/** The span a draw shows now (the view, else the newest row's) and the newest row's centre; null before a row. */
+	drawnSpan(): {
+		startHz: number | null
+		endHz: number | null
+		rowCentreHz: number | null
+	} {
+		const axis = this.axis
+		const rowEnd = axis ? axis.startHz + axis.binCount * axis.binHz : null
+		return {
+			startHz: this.view?.startHz ?? axis?.startHz ?? null,
+			endHz: this.view?.endHz ?? rowEnd,
+			rowCentreHz: axis && rowEnd !== null ? (axis.startHz + rowEnd) / 2 : null,
+		}
 	}
 
 	private pixelHeight(): number {

@@ -7,6 +7,7 @@ import { useMemo, useState } from "react"
 
 import { useServices } from "../../app/context.ts"
 import { useStore } from "../../data/index.ts"
+import { useRecordingNames } from "../../data/recording-names.ts"
 import { Button } from "../../ui/Button.tsx"
 import { cx } from "../../ui/cx.ts"
 import { useDisplay } from "../display.ts"
@@ -48,9 +49,10 @@ export function MessageCard({
 	const { data, tuning } = useServices()
 	const station = useStore(data.station, s => s.station)
 	const display = useDisplay()
+	const names = useRecordingNames()
 	const v = useMemo(
 		() => messageView(item, record),
-		[item, record, display], // time and units follow Settings › Display
+		[item, record, display, names], // time and units follow Settings › Display, a recording's name what it holds
 	)
 	const [raw, setRaw] = useState(jsonOpen)
 	const home =

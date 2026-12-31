@@ -25,6 +25,8 @@ import type {
 	SavedFrequencyInput,
 } from "@wavekit/api-types"
 
+const ACCESS_TIMEOUT_MS = 5_000
+
 export const CSRF_HEADER = "X-WaveKit-CSRF"
 
 // docs/API.md › remembered devices (session routes; the core exports no constants for them)
@@ -302,10 +304,10 @@ export class ApiClient {
 	/** GET /api/access/session: the session of this browser's cookie, or null on 401 (not paired). */
 	async getSession(signal?: AbortSignal): Promise<AccessSessionDto | null> {
 		try {
-			const body = await this.get<unknown>(
-				ACCESS_SESSION_ROUTE,
-				signal ? { signal } : {},
-			)
+			const body = await this.get<unknown>(ACCESS_SESSION_ROUTE, {
+				timeoutMs: ACCESS_TIMEOUT_MS,
+				...(signal ? { signal } : {}),
+			})
 			return this.adoptSession(body, "GET", ACCESS_SESSION_ROUTE)
 		} catch (error) {
 			if (error instanceof ApiError && error.status === 401) {
@@ -338,20 +340,14 @@ export class ApiClient {
 
 	/** POST /api/access/devices/revoke-all: ends every remembered session, this one too (token cleared). */
 	async revokeAllDevices(): Promise<void> {
-		try {
-			await this.post<unknown>(ACCESS_DEVICES_REVOKE_ALL_ROUTE)
-		} finally {
-			this.csrfToken = null
-		}
+		await this.post<unknown>(ACCESS_DEVICES_REVOKE_ALL_ROUTE)
+		this.csrfToken = null
 	}
 
-	/** POST /api/access/session/logout: ends the session; the token is cleared whatever the answer. */
+	/** POST /api/access/session/logout: keep the token until the core confirms sign-out. */
 	async logout(): Promise<void> {
-		try {
-			await this.post<unknown>(ACCESS_SESSION_LOGOUT_ROUTE)
-		} finally {
-			this.csrfToken = null
-		}
+		await this.post<unknown>(ACCESS_SESSION_LOGOUT_ROUTE)
+		this.csrfToken = null
 	}
 
 	private adoptSession(
@@ -390,11 +386,11 @@ export class ApiClient {
 
 	private async fetchBootstrap(signal?: AbortSignal): Promise<AccessState> {
 		try {
-			const body = await this.get<unknown>(
-				"/api/access/bootstrap",
-				signal ? { signal } : {},
-			)
-			if (!isBootstrap(body))
+			const body = await this.get<unknown>("/api/access/bootstrap", {
+				timeoutMs: ACCESS_TIMEOUT_MS,
+				...(signal ? { signal } : {}),
+			})
+			if (!isBootstrap(body) || body.access.sessionAvailable !== true)
 				throw new ApiError({
 					status: 200,
 					code: "BOOTSTRAP_INVALID",

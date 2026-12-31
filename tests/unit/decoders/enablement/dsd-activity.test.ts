@@ -392,6 +392,29 @@ describe("dsd-fme channel tiers (transition table)", () => {
 		},
 	)
 
+	it.each([true, false])(
+		"a renewed sync resets both live reclaims and listened decay (live=%s)",
+		live => {
+			const tiers = new DsdChannelTiers()
+			const bound = live ? DSD_DECAY_LIVE_MS : DSD_DECAY_QUIET_MS
+			const key = "site"
+			tiers.noteSync(key, 0)
+			tiers.noteReclaim(key, 10)
+			tiers.noteReclaim(key, 20)
+			tiers.account(key, 0, 30_000, live)
+			const last = 35_000
+			tiers.noteSync(key, last)
+			expect(tiers.account(key, 30_000, last + bound - 1, live)).toBe(false)
+			expect(tiers.snapshot(last + bound - 1, policy).tiers[0]).toMatchObject({
+				lastSyncMonoMs: last,
+				quietMs: bound - 1,
+				reclaims: 0,
+				decayed: false,
+			})
+			expect(tiers.account(key, last, last + bound, live)).toBe(true)
+		},
+	)
+
 	it("reclaims count in a 30 min window and a sync resets them", () => {
 		const tiers = new DsdChannelTiers()
 		const k = key(446_106_250)

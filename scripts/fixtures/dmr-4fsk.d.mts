@@ -57,6 +57,8 @@ export function dmrDirectEnvelope(
 ): Float64Array
 export const DMR_FRAME_MS: number
 export interface DmrPlanOver {
+	/** DMR service options privacy flag. */
+	privacy?: boolean
 	startMs: number
 	durationMs: number
 	slot?: 1 | 2

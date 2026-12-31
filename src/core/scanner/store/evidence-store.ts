@@ -31,6 +31,7 @@ import {
 } from "node:fs/promises"
 import { join, relative, resolve, sep } from "node:path"
 import { performance } from "node:perf_hooks"
+import { setTimeout as pause } from "node:timers/promises"
 import { z } from "zod"
 import { SCANNER_DISCOVERY_HOLDS_KEPT_CODE } from "@wavekit/api-types"
 import type { RecordingProtection } from "../../recordings/contract.js"
@@ -73,6 +74,9 @@ import {
 	PURGE_STOP_WAIT_MS,
 } from "./noise-quarantine.js"
 
+const IQ_EVIDENCE_VERSION = 1
+const PSD_EVIDENCE_VERSION = 1
+
 /** Test seam of the noise quarantine: its fs and bounds (root, logger and clock are the store's). */
 type NoiseQuarantineSeam = Pick<
 	NoiseQuarantineOptions,
@@ -100,6 +104,10 @@ const TEMP_WAV = /^TEMP_(\d{8})_(\d{6})_[0-9A-F]{4}\.wav$/
 const RECORDING_KINDS = ["dv", "analog"] as const
 const MATCH_SLACK_MS = 2_000
 const MIB = 1024 * 1024
+/** At most 64 parked files, including empty ones, even on a large disk. */
+const PARK_MIN_BYTES = 16 * 1024
+type ParkingCharge = { bytes: number }
+
 /**
  * How old the recordings byte count analog admission uses may be before a walk refreshes it:
  * 60 s = 60,000 ms. Within it, admission costs no walk at any store size; the count can miss
@@ -109,6 +117,22 @@ const MIB = 1024 * 1024
  */
 export const LEGACY_BYTES_MAX_AGE_MS = 60_000
 const DAY_MS = 86_400_000
+/** Reconcile outside edits to otherwise quiet evidence folders after two hours. */
+const EVIDENCE_AUDIT_MS = 2 * 60 * 60 * 1000
+
+interface EvidenceSummary {
+	bytes: number
+	oldestMs: number
+}
+
+interface RetentionWalk {
+	now: number
+	maxAgeMs: number
+	evidenceCap: number
+	deferEvidence: boolean
+	emptyDirs: Set<string>
+	unresolved: Set<string>
+}
 
 export interface LinkCandidate {
 	observationId: string
@@ -422,7 +446,7 @@ async function publishFile(
 				throw copyErr
 			}
 		}
-		await rm(from, { force: true })
+		// The caller records the charge before removing the source.
 		return candidate
 	}
 	return undefined
@@ -464,6 +488,10 @@ export class EvidenceStore {
 	private readonly now: () => number
 	private readonly statfs: (p: string) => Promise<{ freeBytes: number }>
 	private caps: StorageCaps
+	/** Pending publications are invisible to a walk. Only the move can release its charge. */
+	private readonly parking = new Set<ParkingCharge>()
+	private parked: Map<string, ParkingCharge> | null = null
+	private parkingWalk: Promise<void> | null = null
 	/** Per-discovery tail of pending evidence writes (`serialise`); never rejects. */
 	private readonly writeChains = new Map<string, Promise<void>>()
 	/** Only in-flight removals are retained; the discovery store supplies lasting authority. */
@@ -503,6 +531,12 @@ export class EvidenceStore {
 	private legacy: { bytes: number; atMs: number } | null = null
 	/** The walk refreshing `legacy` (one at a time). */
 	private legacyWalk: Promise<number> | null = null
+	/** One aggregate per quiet PSD/IQ folder. No file names or deletion authority survive a pass. */
+	private readonly evidenceFolders = new Map<string, EvidenceSummary>()
+	private evidenceAuditAt = -Infinity
+	/** Detect a write or removal that settled while a folder was being read. */
+	private evidenceRevision = 0
+
 	/** setDeletionGate: what a deletion waits for first, while it is pending (null otherwise). */
 	private deletionGate: () => Promise<void> | null = () => null
 
@@ -941,6 +975,10 @@ export class EvidenceStore {
 	analogActiveCountOn(sourceId: string): number {
 		return this.analog?.activeCountOn(sourceId) ?? 0
 	}
+	/** AnalogOperations.activeDiscoveryIds (empty without an analog authority). */
+	analogActiveDiscoveryIds(): Set<string> {
+		return this.analog?.activeDiscoveryIds() ?? new Set()
+	}
 	beginAnalog(input: AnalogInput): AnalogHandle {
 		if (!this.analog)
 			throw new WaveKitError(
@@ -1010,7 +1048,9 @@ export class EvidenceStore {
 	private async walkLegacyBytes(): Promise<number> {
 		const atMs = performance.now()
 		try {
-			const bytes = (await this.collect())
+			const files = await this.collect()
+			if (!this.parked) this.recountParked(files, new Set(), new Map())
+			const bytes = files
 				.filter(file => file.category === "recordings")
 				.reduce((sum, file) => sum + file.bytes, 0)
 			// A retention pass that walked later keeps its newer count.
@@ -1105,6 +1145,70 @@ export class EvidenceStore {
 		return removed
 	}
 
+	/** Reconcile a completed walk by path, preserving publications that raced it. */
+	private recountParked(
+		files: readonly StoredFile[],
+		gone: ReadonlySet<string>,
+		before: ReadonlyMap<string, ParkingCharge>,
+	): void {
+		const next = new Map<string, ParkingCharge>()
+		for (const [path, charge] of this.parked ?? [])
+			if (before.get(path) !== charge) next.set(path, charge)
+		for (const f of files) {
+			// More than this many pre-existing files already exhausts any budget.
+			if (next.size >= MIB / PARK_MIN_BYTES) break
+			if (f.probe || gone.has(f.path) || next.has(f.path)) continue
+			if (!f.rel.startsWith(`recordings${sep}dv${sep}`)) continue
+			if (CALL_WAV.test(f.path.split(sep).at(-1) ?? ""))
+				next.set(f.path, { bytes: Math.max(f.bytes, PARK_MIN_BYTES) })
+		}
+		this.parked = next
+	}
+
+	private parkingRoom(): number {
+		let room = Math.min(MIB, (this.caps.maxRecordingsMb * MIB) / 100)
+		for (const charge of this.parking) room -= charge.bytes
+		for (const charge of this.parked?.values() ?? []) room -= charge.bytes
+		return room
+	}
+
+	private async parkProbeFile(
+		from: string,
+		dir: string,
+		name: string,
+	): Promise<string | undefined> {
+		// Recovery normally seeded this count. Otherwise read only parked files
+		// once, without caching a live probe's bytes for analog admission.
+		if (!this.parked) {
+			this.parkingWalk ??= this.collect(undefined, true)
+				.then(files => {
+					if (!this.parked) this.recountParked(files, new Set(), new Map())
+				})
+				.finally(() => {
+					this.parkingWalk = null
+				})
+			await this.parkingWalk
+		}
+		if (!this.parked || this.parkingRoom() < PARK_MIN_BYTES) return undefined
+		const file = await lstat(from).catch(() => null)
+		if (!file?.isFile()) return undefined
+		const charge = { bytes: Math.max(file.size, PARK_MIN_BYTES) }
+		if (charge.bytes > this.parkingRoom()) return undefined
+		this.parking.add(charge)
+		try {
+			await mkdir(dir, { recursive: true })
+			const published = await publishFile(from, dir, name)
+			if (published === undefined) {
+				this.log.warn("Dropped a probe recording: every name tried is taken")
+				return undefined
+			}
+			this.parked.set(join(dir, published), charge)
+			return published
+		} finally {
+			this.parking.delete(charge)
+		}
+	}
+
 	private async linkFiles(
 		files: readonly { path: string; name: string }[],
 		candidates: readonly LinkCandidate[],
@@ -1156,22 +1260,16 @@ export class EvidenceStore {
 			await this.serialise(c.discoveryId, async () => {
 				if (!this.admits(c.discoveryId)) return
 				const target = join(this.root, "recordings", "dv", c.discoveryId)
-				await mkdir(target, { recursive: true })
 				// Never over a file already there: another discovery may list it.
 				let name: string | undefined
 				try {
-					name = await publishFile(f.path, target, f.name)
+					name = await this.parkProbeFile(f.path, target, f.name)
 				} catch (err) {
 					if (errorCode(err) === "ENOENT") return
 					throw err
 				}
-				if (name === undefined) {
-					this.log.warn(
-						{ discoveryId: c.discoveryId, file: f.name },
-						"Dropped a probe recording: every name tried is taken",
-					)
-					return
-				}
+				if (name === undefined) return
+				await rm(f.path, { force: true })
 				// Parked, not linked: a dsd-fme call file stays in its discovery's folder under the
 				// scanner retention (maxAgeDays, maxRecordingsMb, the discovery's removal), but no
 				// observation names it and no route lists or serves it (scannerRecordingNameServable):
@@ -1209,6 +1307,24 @@ export class EvidenceStore {
 		return run
 	}
 
+	private forgetEvidence(id: string): void {
+		this.evidenceFolders.delete(id)
+		this.evidenceRevision++
+	}
+
+	/** Also drop a read that raced the write, including a partial IQ pair or a failed removal. */
+	private async changeEvidence(
+		id: string,
+		change: () => Promise<void>,
+	): Promise<void> {
+		this.forgetEvidence(id)
+		try {
+			await change()
+		} finally {
+			this.forgetEvidence(id)
+		}
+	}
+
 	async writePsd(
 		discoveryId: string,
 		psd: { startHz: number; binHz: number; bins: number[]; snrDb: number },
@@ -1232,13 +1348,15 @@ export class EvidenceStore {
 						"Replacing an unreadable PSD evidence file",
 					)
 			}
-			await atomicWrite(
-				file,
-				JSON.stringify({
-					version: 1,
-					savedAt: new Date(this.now()).toISOString(),
-					...psd,
-				}),
+			await this.changeEvidence(discoveryId, () =>
+				atomicWrite(
+					file,
+					JSON.stringify({
+						version: PSD_EVIDENCE_VERSION,
+						savedAt: new Date(this.now()).toISOString(),
+						...psd,
+					}),
+				),
 			)
 			return true
 		}).finally(written)
@@ -1279,17 +1397,19 @@ export class EvidenceStore {
 			)
 				at++
 			const name = `iq-${at}.cu8`
-			await atomicWrite(join(dir, name), body)
-			await atomicWrite(
-				join(dir, `iq-${at}.json`),
-				JSON.stringify({
-					version: 1,
-					sampleRateHz: meta.sampleRateHz,
-					centreHz: meta.centreHz,
-					savedAt: new Date(savedAt).toISOString(),
-					bytes: body.length,
-				}),
-			)
+			await this.changeEvidence(discoveryId, async () => {
+				await atomicWrite(join(dir, name), body)
+				await atomicWrite(
+					join(dir, `iq-${at}.json`),
+					JSON.stringify({
+						version: IQ_EVIDENCE_VERSION,
+						sampleRateHz: meta.sampleRateHz,
+						centreHz: meta.centreHz,
+						savedAt: new Date(savedAt).toISOString(),
+						bytes: body.length,
+					}),
+				)
+			})
 			return name
 		}).finally(written)
 	}
@@ -1465,12 +1585,14 @@ export class EvidenceStore {
 						this.noteKeptUnknown(id, kept)
 					}
 				}
+				const removeAndForget = (id: string): Promise<void> =>
+					this.changeEvidence(id, () => removeFolders(id))
 				await this.serialise(discoveryId, async () => {
-					await removeFolders(discoveryId)
+					await removeAndForget(discoveryId)
 					// WG10 req 1.5: the alias folders go in the same removal, each through the
 					// per-file decision (a kept file refuses); a folder already gone is harmless.
 					for (const alias of aliases) {
-						await this.serialise(alias, () => removeFolders(alias))
+						await this.serialise(alias, () => removeAndForget(alias))
 					}
 				})
 				// Its quarantined noise files go too, in the background (never fails the removal).
@@ -1727,10 +1849,9 @@ export class EvidenceStore {
 	}
 
 	/**
-	 * One retention pass. `again`: the store is short of room for the next recording with files
-	 * this pass did not try still removable (an admission or a finalization after its last
-	 * removal decision used the room it freed); the caller runs another pass soon. The quota is
-	 * then not reported exceeded: that state means nothing removable is left.
+	 * Ask for another pass soon (`again`) when recordings are short of room with untried
+	 * removable files left, or when evidence needs a full walk under a fresh root check.
+	 * Only a partial evidence walk can ask, so persistent evidence pressure retries once.
 	 */
 	async retention(
 		keepDiscoveryIds: ReadonlySet<string>,
@@ -1744,9 +1865,19 @@ export class EvidenceStore {
 		const now = this.now()
 		const walkedAtMs = performance.now()
 		// The discovery folders this walk listed empty: the only folders, with those this pass
-		// empties, that the closing sweep may remove (no second walk of the trees).
+		// empties, that the closing sweep may remove without its own walk.
 		const emptyDirs = new Set<string>()
-		const files = await this.collect(emptyDirs).catch((err: unknown) => {
+		const unresolved = new Set<string>()
+		const walk: RetentionWalk = {
+			now,
+			maxAgeMs: this.caps.maxAgeDays * DAY_MS,
+			evidenceCap: this.caps.maxEvidenceMb * MIB,
+			deferEvidence: false,
+			emptyDirs,
+			unresolved,
+		}
+		const parkedBefore = new Map(this.parked)
+		const files = await this.collect(walk).catch((err: unknown) => {
 			// A failed walk is not trusted: the next admission waits for one of its own.
 			this.legacy = null
 			throw err
@@ -1754,7 +1885,6 @@ export class EvidenceStore {
 		// WG10 req 1.5: an operator keep of a survivor protects its alias folders.
 		keepDiscoveryIds = withAliasFolders(keepDiscoveryIds, this.aliasesOf)
 		const keep = keepDiscoveryIds
-		const unresolved = new Set<string>()
 		const unknownHeld = new Set<string>()
 		/**
 		 * One recording file's policy, asked again in its unlink's own turn: true keeps it. A
@@ -1782,7 +1912,8 @@ export class EvidenceStore {
 		}
 		/** An evidence file follows its folder's owner; an unresolved folder keeps it (counted). */
 		const evidenceKept = (f: StoredFile): boolean => {
-			if (this.folderResolved(f.discoveryId)) return keep.has(f.discoveryId)
+			if (this.folderResolved(f.discoveryId))
+				return walk.deferEvidence || keep.has(f.discoveryId)
 			unresolved.add(f.discoveryId)
 			return true
 		}
@@ -1807,6 +1938,7 @@ export class EvidenceStore {
 			// this pass keeps the file.
 			if (isProtected(f)) return false
 			await unlinkGone(f.path)
+			if (f.category === "evidence") this.forgetEvidence(f.discoveryId)
 			gone.add(f.path)
 			deleted.push(f.rel)
 			return true
@@ -1816,7 +1948,8 @@ export class EvidenceStore {
 			if (!isProtected(f) && now - f.mtimeMs > maxAgeMs) await remove(f)
 		const caps: [StoredFile["category"], number][] = [
 			["recordings", this.caps.maxRecordingsMb * MIB],
-			["evidence", this.caps.maxEvidenceMb * MIB],
+			// A tighter cap since collection needs its own pass with a complete candidate list.
+			["evidence", Math.max(walk.evidenceCap, this.caps.maxEvidenceMb * MIB)],
 		]
 		let recordingsLeft = 0
 		// With analog operations, the recordings quota is one oldest-first pass over the legacy
@@ -1868,6 +2001,7 @@ export class EvidenceStore {
 			recordingsLeft = pool.bytes
 			this.legacy = { bytes: recordingsLeft, atMs: walkedAtMs }
 		}
+		this.recountParked(files, gone, parkedBefore)
 		await this.removeEmptyDirs(emptyDirs, deleted)
 		// The folders left on disk: an alias whose folder retention emptied may be released again.
 		await this.loadFolderIndex().catch((err: unknown) =>
@@ -1903,7 +2037,7 @@ export class EvidenceStore {
 				{ deleted: deleted.length },
 				"Scanner retention removed files",
 			)
-		return again ? { deleted, again } : { deleted }
+		return again || walk.deferEvidence ? { deleted, again: true } : { deleted }
 	}
 
 	/**
@@ -1983,8 +2117,11 @@ export class EvidenceStore {
 		}
 	}
 
-	/** `emptyDirs`, when given, receives every discovery folder (not a probe's) listed empty. */
-	private async collect(emptyDirs?: Set<string>): Promise<StoredFile[]> {
+	/** Admission needs only recordings. Retention also collects evidence and empty folders. */
+	private async collect(
+		pass?: RetentionWalk,
+		parkedOnly = false,
+	): Promise<StoredFile[]> {
 		const out: StoredFile[] = []
 		// WG9 req 2.5: with a protection port, never descend an aliased directory or count a symlink.
 		const guarded = this.protection !== undefined
@@ -1997,6 +2134,9 @@ export class EvidenceStore {
 			const id = await realDirectory(dir)
 			return id === null ? null : [...chain, { path: dir, ...id }]
 		}
+		let usedSummary = false
+		let evidenceBytes = 0
+		let visited = 0
 		const scan = async (
 			base: string,
 			category: StoredFile["category"],
@@ -2004,9 +2144,28 @@ export class EvidenceStore {
 		): Promise<void> => {
 			const baseChain = await descend(base, parent)
 			if (baseChain === null) return
+			const evidence = category === "evidence" && guarded
 			for (const discoveryId of await listDir(base)) {
 				const probe = category === "recordings" && PROBE_DIR.test(discoveryId)
+				if (parkedOnly && probe) continue
 				if (!probe && !DISCOVERY_ID.test(discoveryId)) continue
+				if (evidence && pass) {
+					const prior = this.evidenceFolders.get(discoveryId)
+					if (prior && pass.now - prior.oldestMs <= pass.maxAgeMs) {
+						usedSummary = true
+						evidenceBytes += prior.bytes
+						if (
+							pass.now - prior.oldestMs >= RECORDING_IN_PROGRESS_MS &&
+							!this.folderResolved(discoveryId)
+						)
+							pass.unresolved.add(discoveryId)
+						continue
+					}
+					this.evidenceFolders.delete(discoveryId)
+					// Give other callers of the file workers a turn during large audits.
+					if (++visited % 64 === 0) await pause(5)
+				}
+				const revision = this.evidenceRevision
 				const top = join(base, discoveryId)
 				// a probe's dsd-fme may write into WAV/ or wav/ (Task 17 linking); those bytes count against the cap too
 				const topChain = await descend(top, baseChain)
@@ -2015,18 +2174,22 @@ export class EvidenceStore {
 					const chain = dir === top ? topChain : await descend(dir, topChain)
 					if (chain === null) continue
 					const names = await listDir(dir)
-					if (!probe && names.length === 0) emptyDirs?.add(dir)
+					if (!probe && names.length === 0) pass?.emptyDirs.add(dir)
+					const start = out.length
 					for (const name of names) {
+						if (parkedOnly && !CALL_WAV.test(name)) continue
+						if (parkedOnly && out.length >= MIB / PARK_MIN_BYTES) return
 						const path = join(dir, name)
 						try {
+							const rel = relative(this.root, path)
+							// The operation inventory already accounts for its own media.
+							const owner = category === "recordings" ? this.analog : null
+							if (owner?.ownsArtifact(rel)) continue
 							const s = guarded ? await lstat(path) : await stat(path)
-							if (
-								s.isFile() &&
-								!(this.analog?.ownsArtifact(relative(this.root, path)) ?? false)
-							)
+							if (s.isFile() && !owner?.ownsArtifact(rel))
 								out.push({
 									path,
-									rel: relative(this.root, path),
+									rel,
 									category,
 									discoveryId,
 									probe,
@@ -2038,18 +2201,52 @@ export class EvidenceStore {
 							if (errorCode(err) !== "ENOENT") throw err
 						}
 					}
+					if (evidence) {
+						let bytes = 0
+						let oldestMs = Infinity
+						for (let i = start; i < out.length; i++) {
+							const file = out[i]!
+							bytes += file.bytes
+							oldestMs = Math.min(oldestMs, file.mtimeMs)
+						}
+						evidenceBytes += bytes
+						// No partial listings, foreign entries, links or racing writes in the index.
+						if (
+							names.length &&
+							names.length === out.length - start &&
+							names.every(name => EVIDENCE_NAME.test(name)) &&
+							revision === this.evidenceRevision &&
+							!this.writeChains.has(discoveryId)
+						)
+							this.evidenceFolders.set(discoveryId, { bytes, oldestMs })
+					}
 				}
 			}
 		}
 		const recordings = await descend(join(this.root, "recordings"), [])
 		if (recordings !== null)
-			for (const kind of RECORDING_KINDS)
+			for (const kind of parkedOnly ? ["dv"] : RECORDING_KINDS)
 				await scan(
 					join(this.root, "recordings", kind),
 					"recordings",
 					recordings,
 				)
-		await scan(join(this.root, "evidence"), "evidence", [])
+		if (!pass) return out
+		const base = join(this.root, "evidence")
+		const at = performance.now()
+		if (at - this.evidenceAuditAt >= EVIDENCE_AUDIT_MS) {
+			this.evidenceFolders.clear()
+			this.evidenceAuditAt = at
+		}
+		await scan(base, "evidence", [])
+		if (usedSummary && evidenceBytes > pass.evidenceCap) {
+			// Defer all evidence cleanup. The next pass checks the root again and walks
+			// every folder, so it cannot ask for another pass on this account.
+			this.evidenceFolders.clear()
+			pass.deferEvidence = true
+			for (const dir of pass.emptyDirs)
+				if (dir.startsWith(base + sep)) pass.emptyDirs.delete(dir)
+		}
 		return out
 	}
 

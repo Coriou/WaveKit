@@ -474,6 +474,7 @@ class Service implements IqCaptureService {
 			now: this.now,
 			onRemove: (entry, reason) => this.onRemove(entry, reason),
 			openInTool: sourceId => this.openInTool(sourceId),
+			beforeAccept: () => this.dirOk(),
 		})
 		this.st = "on"
 		if (!this.o.trialOnly)
@@ -953,8 +954,10 @@ class Service implements IqCaptureService {
 		const slot = this.slots.get(req.sourceId)
 		const proc = slot?.proc
 		if (!slot || slot.givenUp || !proc?.ready) return this.refuse("unavailable")
-		// Safety: the whole anchored chain, root and directory re-proven before any command.
-		if (!this.dirOk()) return this.refuse("unavailable")
+		// Even a busy retry must turn capture off immediately on a changed directory.
+		// Walk anchor → root → direct child once here. A real command still requires
+		// the full independent proofs in beforeAccept, after capacity and rate checks.
+		if (!this.dirOk("request")) return this.refuse("unavailable")
 		const fs_ = slot.sampleRateHz
 		// Only a rate the running tool advertised is asked for; an older tool (or a source rate
 		// the tool cannot plan) gets an honest 48 kHz capture, recorded as such.
@@ -1000,6 +1003,11 @@ class Service implements IqCaptureService {
 			trial,
 		)
 		if ("refused" in admitted) return admitted
+		// Both ring history and pipe backlog can move the requested start.
+		store.get(captureId)!.input = {
+			start: req.fromSample - preRollSamples + (fromSample - wanted),
+			rateHz: fs_,
+		}
 		// Held before the tool can answer: the queue never sees it unheld.
 		if (holder !== null) store.reserve(captureId, holder)
 		if (trial) this.trials.add(captureId)
@@ -1646,7 +1654,7 @@ class Service implements IqCaptureService {
 		)
 	}
 
-	private dirOk(): boolean {
+	private dirOk(stage: "request" | "access" = "access"): boolean {
 		const dir = this.dir
 		const id = this.dirId
 		if (
@@ -1654,7 +1662,10 @@ class Service implements IqCaptureService {
 			id &&
 			this.rootOk() &&
 			this.anchor &&
-			dirStillProvenSync(this.anchor, dir, id)
+			(stage === "request"
+				? path.dirname(dir) === this.canonical &&
+					dirStillProvenSync(dir, dir, id)
+				: dirStillProvenSync(this.anchor, dir, id))
 		)
 			return true
 		this.dirRefused()

@@ -19,6 +19,7 @@
  * second of queued audio; older audio is dropped (latency beats completeness).
  */
 
+import type { LegacyBrowserPolicy } from "../access/legacy-browser.js"
 import type { NodeHttpAccessOptions } from "../access/node-http-adapter.js"
 import { EventEmitter } from "node:events"
 import { spawn, type ChildProcess } from "node:child_process"
@@ -304,6 +305,7 @@ export interface LiveDemodulatorOptions {
 	levelHz?: number
 	/** Borrowed shared protected policy/session/lease authority. */
 	httpAccess?: NodeHttpAccessOptions
+	legacyPolicy?: LegacyBrowserPolicy
 	/** Canonical configured public origin; never inferred from listener binding. */
 	publicOrigin?: string
 	httpHost?: string
@@ -337,6 +339,7 @@ type InjectedOptionKeys =
 	| "evidenceSquelch"
 	| "autoRouteClock"
 	| "autoRouteTrace"
+	| "legacyPolicy"
 	| "httpAccess"
 	| "publicOrigin"
 	| "httpHost"
@@ -626,6 +629,7 @@ export class LiveDemodulator extends EventEmitter {
 			req => this.resolveRoute(req),
 			err => this.emitError(err),
 			options.httpAccess,
+			options.legacyPolicy,
 		)
 		this.rustRuns = new RustLiveRun({
 			log: this.log,
@@ -948,6 +952,17 @@ export class LiveDemodulator extends EventEmitter {
 		} finally {
 			this.closeOverride = null
 		}
+	}
+
+	/** The scanner polls this even when no one is listening. */
+	getActivityStatus() {
+		return {
+			running: this.http.listening,
+			sourceId: this.activeSourceId ?? this.config.sourceId ?? "",
+			config: this.config,
+			clientCount: this.audio.size,
+			engine: this.run?.rust ? "rust" : "csdr",
+		} as const
 	}
 
 	/**

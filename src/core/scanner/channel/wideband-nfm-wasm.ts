@@ -6,12 +6,12 @@
  * - Selection: `WAVEKIT_RECORDER_DSP` = auto (default) | js | wasm, and `WAVEKIT_RECORDER_DSP_WASM`
  *   = the artefact's path (default: wideband-nfm.wasm next to the bundle, dist/index.js). Neither
  *   is a config key (no `__`), so config.ts ignores them.
- * - Equivalence: within ±1 LSB of the JS chain (native/wavekit-nfm/src/lib.rs states why); JS stays
- *   the reference and the fallback.
+ * - Equivalence tests bound PCM and tone differences at ±1 LSB on the reference scenes.
+ *   JS stays the fallback.
  * - Memory: one imported memory per chain, `initial === maximum`, sized from the chain's factors
  *   and MAX_SLICE_SAMPLES by `nfmKernelLayout`; it cannot grow, so views never detach and nothing
  *   is allocated per slice beyond the returned pcm copy (the JS chain allocates the same).
- * - Faults: each call first copies the stream state (control block and delay lines, 6.5 to 7.8 KB)
+ * - Faults: each call first copies the stream state (control block and delay lines, 6.56 to 7.84 KB)
  *   into a preallocated buffer; `state("slice-start")` hands it to the JS chain after a fault.
  */
 import { NFM_SOURCE_DIGEST } from "../../spectrum/kernel-digest.js"
@@ -26,7 +26,7 @@ import { WaveKitError } from "../../../utils/errors.js"
 export const NFM_WASM_FILE = "wideband-nfm.wasm"
 const NFM_CRATE = "native/wavekit-nfm"
 /** native/wavekit-nfm/src/lib.rs `ABI`. */
-export const NFM_KERNEL_ABI = 1
+export const NFM_KERNEL_ABI = 2
 const PAGE = 65_536
 /**
  * Pages below the layout for the kernel's stack (64 KiB, build.sh) and static data (a few KiB);
@@ -36,7 +36,8 @@ export const NFM_RESERVED_PAGES = 2
 
 // lib.rs control block: u32 slots, then f64 slots at CTL_U32 · 4.
 const CTL_U32 = 32
-const CTL_F64 = 56
+// Includes the SIMD group's anchor, carry and pending CU8 at words 54..61.
+const CTL_F64 = 62
 const CTL_BYTES = CTL_U32 * 4 + CTL_F64 * 8
 const C_ABI = 0
 const C_K = 1
@@ -524,7 +525,7 @@ export class NfmKernel {
 	}
 
 	/**
-	 * Bytes copied per `process` call to keep the slice-start state: the 576-byte control block
+	 * Bytes copied per `process` call to keep the slice-start state: the 624-byte control block
 	 * and the delay-line span (s2Line to dmHist, with the channel and discriminator taps between).
 	 */
 	get snapshotBytes(): number {

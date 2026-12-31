@@ -42,6 +42,20 @@
  * If the layout is still over, one sliding grid of `defaultWidthHz` over the
  * tuned window replaces it, doubling the half-width step until the cap holds.
  * Each of those grid reductions counts in `coarsened`.
+ *
+ * Half-raster slots (in-gap tracks): a raster entry whose width W is below its
+ * raster R leaves R − W of gap between slots. Each gap between two of the
+ * entry's raster channels also gets a slot of width W centred on it (raster
+ * centre + R/2), rangeKey `${key}:half`. They
+ * run their own CFAR loop (exposure = the entry span, false alarms counted, the
+ * host key's false-alarm target) and use k = max(host k, half k). A track whose
+ * span [centre ± OBW/2] fits a raster slot reads that slot exactly as without
+ * half slots. One whose span fits no raster slot but a half slot reads the
+ * nearest such half slot (its own SNR, never a neighbour's). Otherwise A9 or
+ * idle as before. Half slots are never summed by A9, never count for
+ * `burstCovered`, and read only bins inside the raster layout's bin span. They
+ * are added only when the layout needs no coarsening and they fit under the
+ * cap; otherwise all of them are dropped, which counts once in `coarsened`.
  */
 import {
 	CFAR_LOWER_WINDOW_MIN,
@@ -191,6 +205,8 @@ export interface ChannelGate {
 
 interface RangeState {
 	key: string
+	/** Key whose false-alarm target applies (the host key for a `:half` range). */
+	targetKey: string
 	/** Entry span in MHz (gaps included). Exposure is mhz × minutes. */
 	mhz: number
 	k: number
@@ -209,7 +225,12 @@ interface Draft {
 	key: string
 	burst: boolean
 	mhz: number
+	/** Host rangeKey of a half-raster slot; absent on every other slot. */
+	host?: string
 }
+
+/** Suffix of a half-raster slot's rangeKey. */
+const HALF_KEY_SUFFIX = ":half"
 
 export function createChannelGate(opts: {
 	binHz: number
@@ -268,6 +289,10 @@ class ChannelGateImpl implements ChannelGate {
 	private slotBin0 = new Int32Array(0)
 	private slotBin1 = new Int32Array(0)
 	private slotRange = new Int32Array(0)
+	/** 1 for a half-raster slot. */
+	private slotHalf = new Uint8Array(0)
+	/** Host range index of a half-raster slot, −1 otherwise. */
+	private slotHost = new Int32Array(0)
 	private slotBurst = new Uint8Array(0)
 	private slotOn = new Uint8Array(0)
 	private slotRunning = new Uint8Array(0)
@@ -290,6 +315,8 @@ class ChannelGateImpl implements ChannelGate {
 	private maxSlotWidth = 0
 	/** Some slot of the plan is burst (`burstCovers` is skipped otherwise). */
 	private anyBurst = false
+	/** Some slot is a half-raster slot. */
+	private anyHalf = false
 	/** Inclusive-exclusive bin span covered by any slot. Prefix sums stop here. */
 	private span0 = 0
 	private span1 = 0
@@ -328,6 +355,7 @@ class ChannelGateImpl implements ChannelGate {
 		this.plan = plan
 		this.lastNow = null
 		const keys = new Set(plan?.entries.map(e => e.rangeKey))
+		for (const e of plan?.entries ?? []) keys.add(e.rangeKey + HALF_KEY_SUFFIX)
 		keys.add(DEFAULT_RANGE_KEY)
 		for (const key of this.retained.keys()) {
 			if (plan === null || !keys.has(key)) this.retained.delete(key)
@@ -551,6 +579,7 @@ class ChannelGateImpl implements ChannelGate {
 			const slo = this.slotLo[s]!
 			if (slo <= centreHz - reach) break
 			if (centreHz >= this.slotHi[s]!) continue
+			if (this.slotHalf[s] === 1) continue
 			const d = Math.abs(this.slotCentre[s]! - centreHz)
 			const ord = this.slotOrd[s]!
 			if (d < primaryDist || (d === primaryDist && ord < primaryOrd)) {
@@ -571,6 +600,15 @@ class ChannelGateImpl implements ChannelGate {
 				this.slotBurst[primary] !== 1 && this.burstCovers(trackLo, trackHi)
 			return out
 		}
+		if (this.anyHalf) {
+			const h = this.halfContaining(centreHz, trackLo, trackHi)
+			if (h >= 0) {
+				this.writeSlot(h, out)
+				out.burstCovered =
+					this.slotBurst[h] !== 1 && this.burstCovers(trackLo, trackHi)
+				return out
+			}
+		}
 		let p = 0
 		let f = 0
 		let any = false
@@ -588,6 +626,7 @@ class ChannelGateImpl implements ChannelGate {
 			if (slo >= trackHi) continue
 			if (slo + reach <= trackLo) break
 			if (this.slotHi[s]! <= trackLo) continue
+			if (this.slotHalf[s] === 1) continue
 			any = true
 			if (this.slotBlockValid[s] === 1) {
 				const sp = this.slotP[s]!
@@ -644,11 +683,43 @@ class ChannelGateImpl implements ChannelGate {
 		for (let s = this.rightmostLo(hi); s >= 0; s--) {
 			const slo = this.slotLo[s]!
 			if (slo + reach <= lo) break
+			if (this.slotHalf[s] === 1) continue
 			if (this.slotBurst[s] !== 1 || this.slotHi[s]! < covered) continue
 			if (slo < covered) covered = slo
 			if (covered <= lo) return true
 		}
 		return false
+	}
+
+	/**
+	 * Nearest half-raster slot (by centre, then layout order) whose [lo, hi] holds the whole
+	 * span [trackLo, trackHi], or −1. Also −1 when a raster slot holds the span: a half slot
+	 * never reads a track a raster slot can (that track keeps its reading without half slots).
+	 */
+	private halfContaining(
+		centreHz: number,
+		trackLo: number,
+		trackHi: number,
+	): number {
+		const reach = this.maxSlotWidth
+		let best = -1
+		let bestDist = Infinity
+		let bestOrd = Infinity
+		for (let s = this.rightmostLo(trackLo); s >= 0; s--) {
+			const slo = this.slotLo[s]!
+			// hi ≤ lo + reach: this slot and every lower one end before trackHi.
+			if (slo + reach < trackHi) break
+			if (this.slotHi[s]! < trackHi) continue
+			if (this.slotHalf[s] !== 1) return -1
+			const d = Math.abs(this.slotCentre[s]! - centreHz)
+			const ord = this.slotOrd[s]!
+			if (d < bestDist || (d === bestDist && ord < bestOrd)) {
+				best = s
+				bestDist = d
+				bestOrd = ord
+			}
+		}
+		return best
 	}
 
 	/** Largest index whose lo is ≤ hz, or −1. Slots are sorted by lo. */
@@ -701,6 +772,7 @@ class ChannelGateImpl implements ChannelGate {
 			this.span1 = 0
 			this.maxSlotWidth = 0
 			this.anyBurst = false
+			this.anyHalf = false
 			this.zeroSlots(0)
 			return
 		}
@@ -714,10 +786,12 @@ class ChannelGateImpl implements ChannelGate {
 				idx = ranges.length
 				byKey.set(d.key, idx)
 				const prev = prevRanges.get(d.key)
+				const targetKey = d.host ?? d.key
 				ranges.push(
 					prev
 						? {
 								key: d.key,
+								targetKey,
 								mhz: 0,
 								k: prev.k,
 								fa5: prev.fa5,
@@ -729,6 +803,7 @@ class ChannelGateImpl implements ChannelGate {
 							}
 						: {
 								key: d.key,
+								targetKey,
 								mhz: 0,
 								k: CHANNEL_GATE_K_DB,
 								fa5: 0,
@@ -741,6 +816,28 @@ class ChannelGateImpl implements ChannelGate {
 				)
 			}
 			ranges[idx]!.mhz += d.mhz
+		}
+		// A half slot's host key reads its k even when no host slot is in the window.
+		for (const d of built.drafts) {
+			if (d.host === undefined || byKey.has(d.host)) continue
+			byKey.set(d.host, ranges.length)
+			const prev = prevRanges.get(d.host)
+			ranges.push(
+				prev
+					? { ...prev, targetKey: d.host, mhz: 0 }
+					: {
+							key: d.host,
+							targetKey: d.host,
+							mhz: 0,
+							k: CHANNEL_GATE_K_DB,
+							fa5: 0,
+							exp5: 0,
+							min5: 0,
+							fa30: 0,
+							exp30: 0,
+							min30: 0,
+						},
+			)
 		}
 		for (const r of ranges) this.retained.set(r.key, r)
 		const drafts = built.drafts
@@ -767,18 +864,22 @@ class ChannelGateImpl implements ChannelGate {
 			this.slotBin0[s] = b0
 			this.slotBin1[s] = b1
 			this.slotRange[s] = byKey.get(d.key)!
+			const half = d.host !== undefined
+			this.slotHalf[s] = half ? 1 : 0
+			this.slotHost[s] = half ? byKey.get(d.host!)! : -1
 			const burst = d.burst ? 1 : 0
 			this.slotBurst[s] = burst
 			const match = takeSlot(prevSlots, used, d.lo, d.hi, d.key, burst)
 			if (match) this.copyRun(s, match)
 			else this.clearRun(s)
-			if (b1 > b0) {
+			if (b1 > b0 && !half) {
 				if (b0 < span0) span0 = b0
 				if (b1 > span1) span1 = b1
 			}
 		}
 		this.maxSlotWidth = maxWidth
 		this.anyBurst = this.slotBurst.subarray(0, n).includes(1)
+		this.anyHalf = this.slotHalf.subarray(0, n).includes(1)
 		this.ranges = ranges
 		this.slotCount = n
 		this.coarsened = built.coarsened
@@ -788,6 +889,15 @@ class ChannelGateImpl implements ChannelGate {
 		} else {
 			this.span0 = 0
 			this.span1 = 0
+		}
+		// Half slots read only bins the raster layout already sums, so the prefix sums (and
+		// every raster reading) are the same as without them.
+		for (let s = 0; s < n; s++) {
+			if (this.slotHalf[s] !== 1) continue
+			const b0 = Math.max(this.slotBin0[s]!, this.span0)
+			const b1 = Math.min(this.slotBin1[s]!, this.span1)
+			this.slotBin0[s] = b0
+			this.slotBin1[s] = b1 > b0 ? b1 : b0
 		}
 	}
 
@@ -844,6 +954,8 @@ class ChannelGateImpl implements ChannelGate {
 		this.slotBin0 = new Int32Array(n)
 		this.slotBin1 = new Int32Array(n)
 		this.slotRange = new Int32Array(n)
+		this.slotHalf = new Uint8Array(n)
+		this.slotHost = new Int32Array(n)
 		this.slotBurst = new Uint8Array(n)
 		this.slotOn = new Uint8Array(n)
 		this.slotRunning = new Uint8Array(n)
@@ -1001,7 +1113,11 @@ class ChannelGateImpl implements ChannelGate {
 
 	private kOfSlot(s: number): number {
 		if (this.pinnedOffset !== null) return CHANNEL_GATE_K_DB + this.pinnedOffset
-		return this.ranges[this.slotRange[s]!]?.k ?? CHANNEL_GATE_K_DB
+		const own = this.ranges[this.slotRange[s]!]?.k ?? CHANNEL_GATE_K_DB
+		if (this.slotHalf[s] !== 1) return own
+		// A half slot is never more permissive than its host raster.
+		const host = this.ranges[this.slotHost[s]!]?.k ?? CHANNEL_GATE_K_DB
+		return host > own ? host : own
 	}
 
 	private adapt(elapsedMin: number): void {
@@ -1014,7 +1130,7 @@ class ChannelGateImpl implements ChannelGate {
 			r.min30 += elapsedMin
 			r.exp5 += exposure
 			r.exp30 += exposure
-			const target = this.targets.get(r.key) ?? this.defaultTarget
+			const target = this.targets.get(r.targetKey) ?? this.defaultTarget
 			if (r.min5 >= CFAR_RAISE_WINDOW_MIN) {
 				const rate = r.exp5 > 0 ? r.fa5 / r.exp5 : 0
 				const cap = CHANNEL_GATE_K_DB + CFAR_MAX_RAISE_DB
@@ -1256,6 +1372,73 @@ function clipPlan(
 }
 
 function layoutPlan(
+	plan: ChannelPlan,
+	win: { lo: number; hi: number },
+): { drafts: Draft[]; coarsened: number } {
+	const base = layoutRaster(plan, win)
+	let halves = 0
+	forEachHalf(plan, win, () => {
+		halves++
+	})
+	if (halves === 0) return base
+	// Half slots go first under the cap: any coarsening, or no room left, drops all of them.
+	if (
+		base.coarsened === 0 &&
+		base.drafts.length + halves <= CHANNEL_GATE_MAX_SLOTS
+	) {
+		const drafts = base.drafts.slice()
+		forEachHalf(plan, win, d => {
+			drafts.push(d)
+		})
+		return { drafts, coarsened: 0 }
+	}
+	return { drafts: base.drafts, coarsened: base.coarsened + 1 }
+}
+
+/**
+ * Half-raster slots of an entry whose width leaves a gap on its raster: one per gap between
+ * two raster channels of the (unclipped) entry, centred on the gap (raster centre + R/2), for
+ * the gaps whose centre lies in the tuned window. A half slot's rangeKey is `${key}:half`; the
+ * first one of an entry carries the clipped entry span as its exposure.
+ */
+function forEachHalf(
+	plan: ChannelPlan,
+	win: { lo: number; hi: number },
+	emit: (d: Draft) => void,
+): void {
+	for (const e of plan.entries) {
+		if (!isRaster(e)) continue
+		const width = clampWidth(e.widthHz)
+		const step = e.rasterHz!
+		if (!(width < step)) continue
+		const startHz = Math.max(e.startHz, win.lo)
+		const endHz = Math.min(e.endHz, win.hi)
+		const span = endHz - startHz
+		if (!(span > 0)) continue
+		const first = e.firstChannelHz! + step / 2
+		const n0 = Math.ceil((startHz - first) / step - COUNT_SLACK)
+		const n1 = Math.floor((endHz - first) / step - COUNT_SLACK)
+		let firstSlot = true
+		for (let n = n0; n <= n1; n++) {
+			const c = first + n * step
+			if (c < startHz || c >= endHz) continue
+			// Both raster channels either side of the gap belong to the entry.
+			if (c - step / 2 < e.startHz || c + step / 2 >= e.endHz) continue
+			emit({
+				lo: c - width / 2,
+				hi: c + width / 2,
+				centre: c,
+				key: e.rangeKey + HALF_KEY_SUFFIX,
+				burst: e.burst,
+				mhz: firstSlot ? span / 1e6 : 0,
+				host: e.rangeKey,
+			})
+			firstSlot = false
+		}
+	}
+}
+
+function layoutRaster(
 	plan: ChannelPlan,
 	win: { lo: number; hi: number },
 ): { drafts: Draft[]; coarsened: number } {

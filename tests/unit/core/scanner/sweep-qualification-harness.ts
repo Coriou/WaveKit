@@ -254,7 +254,7 @@ export function qualificationWorld(opts: {
 	settled?: boolean
 	/**
 	 * Settled only: the recorder's per-turn budget clock (WidebandAnalogRecorder `clock`) advances
-	 * this many ms at each read, instead of standing still (Settled). A drain turn reads it once
+	 * this many ms per read within a chunk, instead of standing still. A drain turn reads it once
 	 * when it starts and once after each slice it demodulated, so with the production
 	 * WIDEBAND_TURN_BUDGET_MS (2 ms) a turn demodulates ceil(2 / step) slices of 25 ms
 	 * (WIDEBAND_SLICE_MS), then defers to its next turn: the recorder lags the live edge as on a
@@ -337,10 +337,16 @@ export function qualificationWorld(opts: {
 		now: clock,
 	})
 	const internals = service as unknown as Internals
-	const settle =
-		opts.settled === true
-			? settledChunks(service, () => clock() - T0, opts.recorderClockStepMs)
-			: null
+	const rec = (service as unknown as { widebandAnalog: RecorderSettling })
+		.widebandAnalog
+	if (opts.recorderClockStepMs !== undefined && !(opts.recorderClockStepMs > 0))
+		throw new Error("settled: recorderClockStepMs must be positive")
+	const fireTimers = recorderTimers(
+		rec,
+		() => clock() - T0,
+		opts.settled ? (opts.recorderClockStepMs ?? 0) : undefined,
+	)
+	const settle = opts.settled ? settledChunks(service, rec) : null
 	const visits: VisitLog[] = []
 	const tracks: TrackLog[] = []
 	let chunksFed = 0
@@ -454,7 +460,7 @@ export function qualificationWorld(opts: {
 				fanout.write(Buffer.from(iq))
 				settle?.flush()
 				internals.tick()
-				settle?.fireTimers()
+				fireTimers()
 				await turn()
 				await turn()
 				await turn()
@@ -495,8 +501,6 @@ const SETTLE_ROUNDS = 50
  */
 interface Settled {
 	flush(): void
-	/** Runs the recorder timers due by the sample clock, earliest first. */
-	fireTimers(): void
 	drain(runners: Runners, turn: () => Promise<void>): Promise<void>
 }
 
@@ -521,10 +525,68 @@ interface AnalogHandleLike {
 	settled: Promise<unknown>
 }
 
+// A hop drains the tracker, then the recorder waits out the remaining second.
+// Advance its monotonic clock with the very same samples as its timers. Between
+// chunks, keep the real turn budget unless the scene specifies a simulated step.
+function recorderTimers(
+	rec: RecorderSettling,
+	nowMs: () => number,
+	step?: number,
+) {
+	if (
+		!rec ||
+		typeof rec.clock !== "function" ||
+		typeof rec.deps?.beginAnalog !== "function"
+	)
+		throw new Error("missing wideband recorder hooks")
+	if (step === undefined) {
+		// A slow chunk must not carry host time into later, faster chunks.
+		const read = rec.clock
+		let chunk = -1
+		let start = 0
+		rec.clock = () => {
+			const sample = nowMs()
+			const now = read()
+			if (sample !== chunk) {
+				chunk = sample
+				start = now
+			}
+			return sample + Math.min(CHUNK_MS, now - start)
+		}
+	} else {
+		let at = 0
+		rec.clock = () => (at = Math.max(nowMs(), at + step))
+	}
+	const timers: { at: number; seq: number; run: () => void }[] = []
+	let seq = 0
+	rec.deps.timer = (ms, run) => {
+		const timer = { at: rec.clock() + ms, seq: seq++, run }
+		timers.push(timer)
+		return () => {
+			const i = timers.indexOf(timer)
+			if (i >= 0) timers.splice(i, 1)
+		}
+	}
+	return () => {
+		for (;;) {
+			const at = rec.clock()
+			let next: (typeof timers)[number] | undefined
+			for (const t of timers)
+				if (
+					t.at <= at &&
+					(!next || t.at < next.at || (t.at === next.at && t.seq < next.seq))
+				)
+					next = t
+			if (next === undefined) return
+			timers.splice(timers.indexOf(next), 1)
+			next.run()
+		}
+	}
+}
+
 function settledChunks(
 	service: ScannerService,
-	nowMs: () => number,
-	clockStepMs?: number,
+	rec: RecorderSettling,
 ): Settled {
 	const inFlight = new Set<Promise<unknown>>()
 	const track = <T>(p: Promise<T>): Promise<T> => {
@@ -535,32 +597,6 @@ function settledChunks(
 		inFlight.add(settled)
 		void settled.finally(() => inFlight.delete(settled))
 		return p
-	}
-	const rec = (service as unknown as { widebandAnalog?: RecorderSettling })
-		.widebandAnalog
-	// The private hooks this relies on: a rename fails here, never unsettles the scene silently.
-	if (rec === undefined)
-		throw new Error("settled: the scanner has no wideband recorder")
-	if (typeof rec.clock !== "function")
-		throw new Error("settled: the wideband recorder has no clock")
-	if (typeof rec.deps?.beginAnalog !== "function")
-		throw new Error("settled: the wideband recorder has no deps.beginAnalog")
-	if (clockStepMs === undefined) rec.clock = () => 0
-	else {
-		if (!(clockStepMs > 0))
-			throw new Error("settled: recorderClockStepMs must be positive")
-		let at = 0
-		rec.clock = () => (at += clockStepMs)
-	}
-	const timers: { at: number; seq: number; run: () => void }[] = []
-	let seq = 0
-	rec.deps.timer = (ms, run) => {
-		const timer = { at: nowMs() + ms, seq: seq++, run }
-		timers.push(timer)
-		return () => {
-			const i = timers.indexOf(timer)
-			if (i >= 0) timers.splice(i, 1)
-		}
 	}
 	const begin = rec.deps.beginAnalog.bind(rec.deps)
 	rec.deps.beginAnalog = input => {
@@ -583,21 +619,6 @@ function settledChunks(
 			| { flushBatch?(): void }
 			| undefined
 	return {
-		fireTimers: () => {
-			for (;;) {
-				const at = nowMs()
-				let next: (typeof timers)[number] | undefined
-				for (const t of timers)
-					if (
-						t.at <= at &&
-						(!next || t.at < next.at || (t.at === next.at && t.seq < next.seq))
-					)
-						next = t
-				if (next === undefined) return
-				timers.splice(timers.indexOf(next), 1)
-				next.run()
-			}
-		},
 		flush: () => {
 			const e = engine()
 			if (e === undefined) return

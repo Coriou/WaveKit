@@ -53,6 +53,17 @@ use the same API.
 
 ## Core Components
 
+Before opening stores or starting file logging, the entry point checks the scanner
+format marker and versioned state files. A newer format or a marker read error selects [read-only startup](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state)
+for the process lifetime, including shutdown. The scanner starts its spectrum service
+without scan jobs, maintenance or writer admission. The API refuses edits after access checks.
+The core also reads scanner history before backup or cleanup, reusing that read for
+replay. A failed or stalled read selects the same read-only path with Activity enabled.
+On a writable start, the core publishes and syncs the format marker before opening state
+writers, even with the scanner disabled. A failed publication keeps the core read-only.
+Every start syncs the marker directory. Until the store is populated, it also retries every parent sync. In protected mode, new
+scanner directories are private (0700) and backups omit disposable IQ captures.
+
 ### SourceManager
 
 Manages TCP connections to SDR sources with automatic reconnection.
@@ -65,6 +76,12 @@ Manages TCP connections to SDR sources with automatic reconnection.
 - Auto-reconnect with exponential backoff (2s → 4s → 8s → max 30s)
 - Emit connection events and data rate metrics
 - Track source capabilities (sample rate, format, exclusivity)
+- Exclude incompatible sources before ranking receivers for a decoder. When the selected
+  receiver or all available receivers are incompatible, decoder status reports the required
+  input and the decoder waits for a compatible receiver.
+- Require `U8_IQ` when assigning an IQ source to a decoder. Both raw decoder branches and the
+  channelizer read unsigned byte pairs. Other formats such as `S16_IQ` remain available to
+  consumers that support them, including the spectrum display.
 - Report why the last connection attempt failed (`connectFailure`: a closed error class and a
   fixed hint, `src/core/source-manager-connect-failure.ts`)
 - Rotate an rtl_tcp U8_IQ source through its configured `candidates` (primary first; an endpoint
@@ -72,6 +89,13 @@ Manages TCP connections to SDR sources with automatic reconnection.
   one that sends bytes without an `RTL0` header delivers, with an unknown receiver), a
   delivering one after `SOURCE_CANDIDATE_RETRIES` losses) and report the endpoint in use
   (`candidate`)
+
+With [`make usb`](DOCKER-RUNTIME.md#use-a-directly-connected-usb-dongle), the
+host supervisor sends USB presence, probe outcome and listener state over IPC.
+The launcher serves `/api/status` on an ephemeral loopback port. The container
+reaches both this endpoint and `rtl_tcp` through `host.docker.internal`.
+The SDR host poller updates the verdict every second. TCP reconnection follows
+the usual backoff independently, and only incoming IQ confirms reception.
 
 **Source intake** (`src/core/iq-hub/`): every network source gets and dials its socket through a
 `SourceIntake`. The default is Node's own TCP socket (`new net.Socket()`, `connect(port, host)`).
@@ -217,6 +241,13 @@ Multiplexes a single audio stream to multiple decoder consumers.
   the derived marks of existing branches (a soft mark in the fanout's congestion
   check; a stream's own mark is fixed at construction). Measurements:
   [PERFORMANCE.md, "Branch marks in signal time"](PERFORMANCE.md#branch-marks-in-signal-time-2026-10-30).
+- When the burst absorber overflows or a branch drops IQ, the channelizer marks
+  the loss in its own input and resets its filters there. A mark at the last
+  complete sample is reported without waiting for more IQ. The mark travels on a
+  separate pipe, so a little IQ can overtake it.
+  On disconnect, the `Channelizer torn down` log gives the generation's total
+  `droppedInputBytes` and the last loss position `lastGapAtInputByte` if any.
+  These include marks still in flight when channel events stop.
 - Real-time priority: prefer dropping data over blocking source
 - Data is copied to each branch (no shared buffers)
 
@@ -266,6 +297,11 @@ Orchestrates decoder process lifecycles.
 - Handle auto-restart with exponential backoff
 - Track decoder health (running/degraded/faulted)
 - Assign decoders to sources
+- Load checked dsd-fme tunings as candidates before the first placement pass. The
+  versioned digital memory file contains only decoder and source IDs, frequency
+  and check time. The manager translates wall-clock age to its monotonic clock.
+  Disk errors leave decoding available. See [Decoder guide](DECODER-GUIDE.md).
+- Tell the settings view and PATCH route whether a decoder can use a channel list
 
 **Health states**:
 
@@ -348,6 +384,10 @@ Fastify-based REST and WebSocket server.
 - Handle WebSocket connections for real-time events
 - Broadcast decoder output to subscribed clients
 
+In legacy mode one `LegacyBrowserPolicy` checks the original Host and Origin
+headers at Fastify's root (including upgrades) and before stream lookup on
+both HTTP audio listeners. See [browser access](API.md#cors).
+
 ### Read-only regional and receiver metadata
 
 The API registers encapsulated regional and receiver plugins beneath normal
@@ -412,13 +452,17 @@ client such as SDR++).
 
 ### State backup
 
-`src/core/state-backup.ts` takes one bounded backup of the scanner state directory before a
-build that writes another format reads it (`ScannerPersistence.load`): see the rollback note in
-[SCANNER.md](SCANNER.md). It has two halves so the start never waits on one link per recording:
-`ensurePreMigrationBackup` copies every other file under a pending partial name before the load,
-and `completeDeferredLinks`, started by the load and not awaited, links the recordings in and
-renames the backup into place (a stop in between is completed by the next start). The top-level
-`quarantine/` folder (noise-discarded audio with its own age and size bounds) is never copied.
+`src/core/state-backup.ts` checks the inventory before writable startup.
+`prepareStateForStartup` stages the files and recording links together. It flushes
+the tree and a receipt containing a digest of the recording list before changing
+the format marker. An interruption before the marker change restarts the copy.
+Afterwards, only the final rename needs to resume. Legacy partials, receiptless cleanup
+remnants and mismatched lists remain unverified. Only `noteCleanLoad` retires backups, updating status
+at retirement even when recursive cleanup fails.
+
+The five-second wait includes inventory, staging and publication. A blocked or slow backup uses the existing
+read-only startup path, keeping reception available without admitting new recordings or
+running cleanup. See [upgrade and rollback](engineering/scanner-rules.md#upgrade-and-rollback).
 
 ### TunerRelay
 
@@ -486,7 +530,7 @@ Signal discovery: finds activity on a source, confirms it with a probe decode, a
 
 **Spectrum frame kernel:** the spectrum worker's per-frame path (convert, window, FFT, power, impulse blanker, short path, frame track sums) runs in `native/wavekit-frame`, a dependency-free Rust crate built to one wasm32 SIMD artefact (`dist/spectrum-frame.wasm`) for every architecture. `src/core/spectrum/frame-wasm.ts` loads it into fixed memory; the JS path stays the fallback and the reference, bit for bit, and block stages stay in JS. Profiling benches for this path live in `native/wavekit-chan/examples/frame_path*` and `scripts/profile-*`. Costs and commands: [PERFORMANCE.md](PERFORMANCE.md).
 
-**Wiring** (`src/index.ts`, step 7b): the scanner is built after the decoders and digital voice and started before any source connects, so a persisted lease is restored on the source's first data. It is always constructed: with `scanner.enabled: false` it runs no jobs, but its `SpectrumService` still serves `spectrum` subscribers and `/api/spectrum`. An unreadable state directory is handled inside `start()` (the scanner runs without the unread files and never overwrites them).
+**Wiring** (`src/index.ts`, step 7b): the scanner is built after the decoders and digital voice and started before any source connects, so a persisted lease is restored on the source's first data. It is always constructed: with `scanner.enabled: false` it runs no jobs, but its `SpectrumService` still serves `spectrum` subscribers and `/api/spectrum`. An unreadable snapshot or journal disables scanner writes through shutdown.
 
 **Paused feed:** `SourceManager.pause()` closes a network source's connection without reconnecting and keeps its registration; `resume()` makes one attempt and the normal reconnect path restores tuning (always with the `restore` policy: `isResumedSession()` marks that connection for `tuner-wiring`). `LiveDemodulator` releases its pipeline while paused and restarts the same configuration on `live`. While the feed is not `live`, `isPaused()` is true and decoders on the source report `suspension.reasonCode: "source-paused"` (ahead of `tuner-scanning`); `feed-changed` re-evaluates them. Paused ids persist in `<stateDir>/source-feed.json` (`SourceFeedStore`; `src/index.ts` hands `SourceManager` the configured `stateDir`), so a paused source registers at boot without connecting and the boot log says `Source feed paused; not connecting until resumed` instead of `Connected to source`. Health and the degraded-mode monitor count a `paused` or `resuming` feed as intentional (`feedHeldOffline`), not as a lost source.
 
@@ -515,7 +559,12 @@ answer `indexing: true` meanwhile), then kept current by targeted re-checks: sca
 events whose recording count changed, merges and deletions, the scanner's `recordings-removed`
 event after retention, ended digital-voice calls (that decoder's directory, newer calls only;
 `src/core/recordings/catalogue-wiring.ts`, wired in `src/index.ts`) and Keep or delete through
-`invalidate(id)`. The listed entries stay sorted incrementally, so a listing never sorts. A paced reconcile re-reads one folder at a time for anything else. Every indexed
+`invalidate(id)`. The catalogue stays in date order. The [frequency summary and alternate
+orders](API.md#get-apirecordings) share the list's single synchronous catalogue pass after
+the indexing wait, including its visibility and search checks. Groups use visible channel
+centres in the active plan. Only distinct off-grid readings need sorting to bound the
+fallback groups. All grouping state lasts for one request. A paced reconcile re-reads
+one folder at a time for anything else. Every indexed
 file passed the download's verification when it was indexed; `open(id)` verifies again at request
 time. At most 50 000 entries, newest first; past it only the oldest are left out.
 
@@ -525,19 +574,67 @@ One id joins an Activity row and its recording in both directions: the recording
 row carries it in its summary (`recording`) and in one `recordingId` ref; the catalogue item names
 the row (`activityEventId`, from the store's in-memory link index). Producers:
 
-- dsd-fme calls (`src/core/activity/ingress.ts`): a `call_end` of a decoder the catalogue lists
-  gets `dsd~<name>` and a `callId` ref; `wavFile` is reduced to the file name. A file found late
-  (`wavFileUpdate`) is a link change of that call's row: the store patches the row in its queue,
-  or the writer updates the stored row by its `callId` ref (`storage/links.ts`). It is never a row.
-  Only a recordable call file links (`dsdFmeCallRecordable`, `src/decoders/builtin/dmr-recording-gate.ts`):
-  the ingress and the backfill refuse a DMR name, or one without a known protocol, while DMR
-  recordings are off, whatever the decoder reported; the backfill also needs the row's protocol
-  to be recordable. Reads re-check each `dsd~` link against its row's stored call trust, and call recorder (`dv-call`) files are neither listed, served nor presented while `DV_CALL_RECORDINGS_SERVED` (`src/core/recordings/names.ts`) is off.
+- For digital calls, `src/core/dv-tap/capture.ts` takes each decoder's UDP
+  audio before listener mixing. It joins the decoder outputs and voice events
+  and releases a completed clear call to `src/core/dv-recorder/`. Each placement
+  owns its socket and voice state. A private output field identifies that socket
+  while Activity retains the parent decoder id. The decoder snapshots its
+  input channel at the first sync and passes it to the tap and both Activity
+  events, including when later frames confirm a call. The recorder reserves the
+  observed end before writing, so removing the decoder or waiting for the
+  catalogue cannot expire the link. It links the file by decoder and call id
+  after commit. The tap transfers the blocks without copying PCM. The writer
+  yields before the first block and after every 64 blocks. Activity verifies
+  the decoder, protocol, call id, final slot and start instant against the
+  binding on both write paths and on read. The same check admits the call start
+  and row frequency to the in-memory link index at commit, late link and reload.
+  The catalogue reads both from that index for listings and key lookups.
+  It checks the PCM digest at index and open. A native file cannot use the app namespace.
+  Existing native links still require matching D-STAR or YSF protocol and
+  clear evidence. The app decoder factory disables new native file lookups.
+- Digital Keeps retain deletion protection in `recording-keeps.json`, which older
+  versions can still read. Back up `recording-call-proofs-v2.json` alongside it.
+  The latter records which clear verdicts meet the current rule, matched by key,
+  Keep time and byte count. Without that proof, playback needs a clear linked
+  row. An indexed refusal always blocks playback.
 - scanner analog recordings: the scanner emits `recording-kept` at the irrevocable commit of a file
   (after any provisional hold), and `src/core/activity/recording-links.ts` admits one
   `recording-change` row. A discarded file never commits, so it never gets a row.
+  At final keep the wideband recorder clips accepted track spans to the part's
+  available input and dates them from the clock captured at file open.
+  Activity uses the first detection for `producedAt` and indexes the row on that
+  time. The link still measures playable audio in output frames. Receipt time
+  (`receivedAt`) and file commit time (`finalizedAt`) stay separate.
+  At commit the scanner combines the file's audio evidence with confirmed
+  decodes of its own observation. Activity derives the searchable title
+  from the content code. An undecoded `pager-burst` or `data-burst` is
+  **Digital signal**. **Data** is reserved for `decoded-data`. A confirmed
+  POCSAG, FLEX or APRS decode gives the protocol name. Neither payloads nor identifiers
+  enter the recording title. This classification has no role in retention.
+  The writer puts the stored content and signal span in the same bounded link
+  index at commit and on reload. The catalogue reads both from memory. Pruning
+  the row or dropping the link removes those measurements from the listing.
+  Activity assigns a recording's category from the same content code
+  when it writes the row. The scanner remembers up to 1,024 unnamed parts
+  without possible speech until a matching decode arrives or the scanner
+  restarts. A late decode must pass the same observation and signal span
+  checks. Replay timestamps alone cannot locate a message. The capture service
+  uses the actual command start and output length to bound gap-free captures
+  in source samples. The scanner keeps the latest replay bounds for up to
+  1,024 observations in memory and requires the entire capture to fit inside
+  the observation and the file's detected span before naming it.
+  The writer updates the linked summary, category and text index
+  together. Detail and link reload read the corrected content from the summary.
+  The link listener marks those changes so the Activity subscription hub can
+  send one bounded list of changed event IDs per socket after commit. The web
+  app reads individual records it already holds and leaves paging unchanged.
 
-A link only changes `summary_json` and `activity_refs`; `record_json` and `record_bytes` stay as
+Activity search and replay apply `hasRecording` to the summary after call privacy checks.
+For `false`, the reader also admits `dsd~` links as candidates because the call check can
+hide them. It reads one page of candidates plus the usual lookahead. Skipped rows advance
+the cursor even on an empty page. Facets and the channel match probe use stored refs.
+
+Adding or removing a link only changes `summary_json` and `activity_refs`. The original `record_json` and `record_bytes` stay as
 received, so retention counters never move. `recording-links.ts` also removes links of deleted
 files: a key a complete catalogue lacked on two sweeps 90 s apart is unlinked (`hasKey` answers
 null, "cannot tell", while the catalogue re-indexes, met an error or left files out). Rows a
@@ -566,6 +663,15 @@ transmission, 16,384 aliases. A lost source closes its transmissions `source-los
 epoch closes the older epoch's `retune`, a dsd-fme restart closes its run's `decoder-restart`, and
 shutdown stops its sweep. `GET /api/transmissions/:ref` reads it, then the stored Activity rows and
 the catalogue index for an id it no longer holds.
+
+A digital call ending before its start closes at its start as incomplete and unclean.
+It offers no audio. A duplicate end cannot change a closed call or end its successor.
+A forced close ends every active claim at the cut, even if a different claim already ended.
+A rollover waiting for its successor has no active claims and keeps the last reported end.
+The recorder can finish after the scanner observation closes. While its alias still identifies
+one transmission, a final noise discard can supply a missing `noAudioReason` without changing
+the closed claim or its first refusal. This moves a bare entry into the artefact ring.
+A recording alias takes precedence over that verdict.
 
 ### Dynamic Sample Rate Handling
 
@@ -930,6 +1036,11 @@ class ConfigValidationError extends WaveKitError { }
 | Config validation error  | Fail fast, exit                |
 | Stale state lock         | Reclaim after heartbeat check  |
 
+The station and decoder settings stores move damaged files aside before accepting
+edits. Each keeps one recovery copy and removes the previous copy only once the
+move succeeds. A failed move makes just that store read-only until restart.
+Station identity also reports `writable: false` when the station file cannot be read.
+
 ## Logging
 
 Structured JSON logging with Pino.
@@ -1029,6 +1140,14 @@ Targets and tags are defined in `docker/bake.hcl`; see [Docker setup](DOCKER-SET
 
 - Sample decoder output for parsing tests
 - Located in `tests/mocks/fixtures/`
+
+The IQ capture tool keeps up to two seconds of CU8 in its ring. When a capture
+starts, it processes the requested history in blocks of up to 4,096 complex
+samples. It converts and mixes CU8 directly into the first active filter's
+history, adding at most 32 KiB per block. The mixer phase and filter history
+continue across blocks, the ring wrap and the switch to live IQ.
+To measure CPU time for the initial conversion, run
+`cargo run --release --example iqcap_bench -- preroll` in `native/wavekit-chan`.
 
 The offline IQ replay tool reuses the native rational polyphase FIR for decoder
 clocks: 48/96/192 kHz captures can become exactly 105 kHz for VDL2, and a 192 kHz

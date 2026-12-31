@@ -3,10 +3,18 @@
  * GET /api/activity/:eventId): a digital call's recording file is named only when the call is
  * proven clear, so an unproven or encrypted call shows no file name, key or link on any route.
  */
+import {
+	boundCall,
+	callTag,
+	decoderHint,
+	type CallIdentity,
+} from "../dv-recorder/binding.js"
 import type { ActivityRecord, JsonValue } from "@wavekit/api-types"
 import {
 	callTrustAdmits,
+	dsdFmeCallMatches,
 	dsdFmeCallRecordable,
+	protocolRecordable,
 } from "../../decoders/builtin/dmr-recording-gate.js"
 import type { CallTrustFields } from "../../decoders/builtin/dmr-recording-gate.js"
 
@@ -84,12 +92,16 @@ export function callRowKeepsRecording(
 	record: ActivityRecord,
 	key: string,
 ): boolean {
-	if (!isCallRow(record) || record.kind !== "decoder-reception") return false
+	if (
+		record.kind !== "decoder-reception" ||
+		record.payload.outputType !== "call_end"
+	)
+		return false
 	const decoded = record.payload.decodedData
 	if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded))
 		return false
 	const data = decoded as { readonly [key: string]: JsonValue | undefined }
-	return callLinkAdmits(data["protocol"] ?? record.payload.protocol, data, key)
+	return callLinkAdmits(data["protocol"], data, key, record.payload.decoderId)
 }
 
 /**
@@ -101,13 +113,30 @@ export function callRowKeepsRecording(
  */
 export function callLinkAdmits(
 	protocol: unknown,
-	data: CallTrustFields,
+	data: CallTrustFields & CallIdentity,
 	key: string,
+	decoderId?: unknown,
 ): boolean {
 	if (typeof key !== "string" || !key.startsWith("dsd~")) return false
+	const name = key.slice("dsd~".length)
+	const bound = boundCall(name)
+	if (bound) {
+		const encrypted = (data.flags as { encrypted?: unknown } | undefined)
+			?.encrypted
+		return (
+			typeof decoderId === "string" &&
+			bound.decoder === decoderHint(decoderId) &&
+			bound.call === callTag(decoderId, protocol, data) &&
+			encrypted === false &&
+			callTrustAdmits(protocol, data)
+		)
+	}
 	return (
+		typeof protocol === "string" &&
+		protocolRecordable(protocol) &&
 		callTrustAdmits(protocol, data) &&
-		dsdFmeCallRecordable(key.slice("dsd~".length))
+		dsdFmeCallRecordable(name) &&
+		dsdFmeCallMatches(name, protocol)
 	)
 }
 

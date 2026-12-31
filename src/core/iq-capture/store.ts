@@ -36,6 +36,8 @@ export function minCaptureSamples(rateHz: number): number {
 export type IqCaptureState = "capturing" | "verifying" | "ready"
 
 export interface IqCaptureEntry {
+	/** Actual tool command start translated back to the source sample clock. */
+	input?: { start: number; rateHz: number }
 	readonly captureId: string
 	readonly privateTrial?: boolean
 	readonly sourceId: string
@@ -82,6 +84,8 @@ export interface IqCaptureStoreOptions {
 	 * their concurrency slot, or the tool would answer the next request `busy`.
 	 */
 	openInTool?: (sourceId?: string) => number
+	/** Final service availability check after admission checks, before charging a slot or a stamp. */
+	beforeAccept?: () => boolean
 }
 
 function zeroRecord<K extends string>(keys: readonly K[]): Record<K, number> {
@@ -217,6 +221,8 @@ export class IqCaptureStore {
 		const reserve = this.reservationBytes(rateHz)
 		if (this.heldBytes() + reserve > this.o.capBytes) return this.refuse("full")
 		if (this.entries.has(captureId)) return this.refuse("invalid")
+		if (this.o.beforeAccept && !this.o.beforeAccept())
+			return this.refuse("unavailable")
 		// Private trials are discarded after analysis; bytes and concurrency bound them.
 		if (!privateTrial && req.reason === "detection") stamps.push(now)
 		this.entries.set(captureId, {
@@ -459,6 +465,16 @@ export function viewOf(e: IqCaptureEntry): IqCaptureView {
 		tuningTrust: e.tuningTrust,
 		capturedAtMs: e.finishedAtMs ?? e.requestedAtMs,
 		durationMs: Math.round((e.samples * 1000) / e.rateHz),
+		...(e.input && !e.gapSamples
+			? {
+					sampleRange: {
+						start: e.input.start,
+						end:
+							e.input.start +
+							Math.ceil((e.samples * e.input.rateHz) / e.rateHz),
+					},
+				}
+			: {}),
 		gapSamples: e.gapSamples,
 		...(e.rateHz !== IQ_CAPTURE_RATE_HZ ? { rateHz: e.rateHz } : {}),
 	}

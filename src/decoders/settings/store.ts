@@ -106,6 +106,7 @@ export interface DecoderSettingsStore {
 }
 
 export interface DecoderSettingsStoreOptions {
+	readOnly?: boolean
 	stateDir: string
 	logger: Logger
 	now?: () => number
@@ -407,13 +408,15 @@ async function quarantine(
 ): Promise<boolean> {
 	try {
 		const old = corruptCopies(await fs.readdir(stateDir))
+		let suffix = at
+		while (old.includes(CORRUPT_PREFIX + suffix)) suffix++
+		await fs.rename(
+			join(stateDir, DECODER_SETTINGS_FILE_NAME),
+			join(stateDir, CORRUPT_PREFIX + suffix),
+		)
 		for (const name of old) {
 			await fs.unlink(join(stateDir, name)).catch(() => undefined)
 		}
-		await fs.rename(
-			join(stateDir, DECODER_SETTINGS_FILE_NAME),
-			join(stateDir, `${CORRUPT_PREFIX}${at}`),
-		)
 		return true
 	} catch (error: unknown) {
 		log.warn(
@@ -435,9 +438,10 @@ async function load(
 	stateDir: string,
 	log: Logger,
 	now: () => number,
+	readOnly = false,
 ): Promise<Loaded> {
 	const entries = await listDir(fs, stateDir)
-	await sweepTmp(fs, stateDir, entries, log)
+	if (!readOnly) await sweepTmp(fs, stateDir, entries, log)
 	let text: ReadResult
 	try {
 		text = await readBounded(fs, join(stateDir, DECODER_SETTINGS_FILE_NAME))
@@ -452,7 +456,7 @@ async function load(
 			"Decoder settings file unreadable; starting empty",
 		)
 		const at = now()
-		const moved = await quarantine(fs, stateDir, at, log)
+		const moved = !readOnly && (await quarantine(fs, stateDir, at, log))
 		if (!moved)
 			log.warn(
 				{},
@@ -487,10 +491,10 @@ async function load(
 		"Decoder settings file is corrupt; ignoring it and starting empty",
 	)
 	const at = now()
-	await quarantine(fs, stateDir, at, log)
+	const moved = !readOnly && (await quarantine(fs, stateDir, at, log))
 	return {
 		file: emptyFile(seedDecoderSettingsRevision(at, lostRevision)),
-		sealed: false,
+		sealed: !moved,
 	}
 }
 
@@ -519,9 +523,9 @@ export async function openDecoderSettingsStore(
 	const fs = opts.fs ?? defaultFs
 	const now = opts.now ?? Date.now
 	const log = createComponentLogger(opts.logger, "DecoderSettings")
-	const loaded = await load(fs, stateDir, log, now)
+	const loaded = await load(fs, stateDir, log, now, opts.readOnly)
 	let current = loaded.file
-	const sealed = loaded.sealed
+	const sealed = opts.readOnly || loaded.sealed
 	let chain: Promise<void> = Promise.resolve()
 	let closed = false
 

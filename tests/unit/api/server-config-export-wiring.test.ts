@@ -87,6 +87,7 @@ function dependencies(
 
 function config(): Config {
 	return ConfigSchema.parse({
+		api: { cors: { origins: ["https://station.example"] } },
 		decoders: [
 			{
 				id: "dmr",
@@ -164,6 +165,7 @@ describe("config export through the API server (WG6)", () => {
 		expect(ok.headers["content-type"]).toBe(CONFIG_EXPORT_CONTENT_TYPE)
 		expect(ok.headers["cache-control"]).toBe("no-store")
 		expect(ok.body).toContain("dsd-fme")
+		expect(ok.body).not.toContain("cors:")
 		expect(ok.body).not.toContain(KEY_SENTINEL)
 		expect(ok.body).not.toContain("0123456789ABCDEF")
 	})

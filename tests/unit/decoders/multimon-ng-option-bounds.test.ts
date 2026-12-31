@@ -4,7 +4,10 @@ import { describe, expect, it } from "vitest"
 import * as fc from "fast-check"
 import pino from "pino"
 import type { DecoderConfig } from "../../../src/decoders/types.js"
-import { MultimonDecoder } from "../../../src/decoders/builtin/multimon-ng.js"
+import {
+	effectiveMultimonModes,
+	MultimonDecoder,
+} from "../../../src/decoders/builtin/multimon-ng.js"
 import { multimonNgOptionsSchema } from "../../../src/decoders/options/multimon-ng.js"
 
 function build(options: Record<string, unknown>) {
@@ -320,12 +323,17 @@ describe("multimon-ng modes cap and dedupe", () => {
 			multimonNgOptionsSchema.safeParse({ modes: [...ALL, "FLEX"] }).success,
 		).toBe(false)
 	})
-	it("a non-array falls back to the POCSAG modes", () => {
-		expect(modesOf("FLEX; rm")).toEqual([
-			"POCSAG512",
-			"POCSAG1200",
-			"POCSAG2400",
-		])
+	it("defaults to all four paging modes in the planner and command", () => {
+		const paging = ["POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX"]
+		for (const modes of [undefined, null, [], "FLEX; rm", ["unknown"]]) {
+			expect(modesOf(modes)).toEqual(paging)
+			expect(effectiveMultimonModes(modes)).toEqual(paging)
+		}
+	})
+	it("leaves explicit POCSAG-only selections alone", () => {
+		const modes = ["POCSAG512", "POCSAG1200", "POCSAG2400"]
+		expect(modesOf(modes)).toEqual(modes)
+		expect(effectiveMultimonModes(modes)).toEqual(modes)
 	})
 })
 

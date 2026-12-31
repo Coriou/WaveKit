@@ -114,9 +114,9 @@ afterEach(() => {
 	fs.rmSync(root, { recursive: true, force: true })
 })
 
-function decoderWithUpdates() {
+function decoderWithUpdates(mode = "dstar") {
 	const d = createDecoder({
-		mode: "dstar",
+		mode,
 		enablePerCallRecording: true,
 		perCallRecordingDir: root,
 		perCallRecordingPrune: false,
@@ -369,6 +369,27 @@ describe("dsd-fme call_end held for its first lookup", () => {
 		await settleWavLookups(d)
 		expect(seen).toEqual([`call_end:41:${fileOf(41)}`])
 	})
+
+	it.each([
+		["dstar", `call_end:41:${fileOf(41)}`],
+		["auto", "call_end:41"],
+	])(
+		"mode %s with a matching older file on disk: only an explicit mode claims it",
+		async (mode, expected) => {
+			// The real admission, not this suite's stand-in
+			vi.spyOn(
+				DsdFmeDecoder.prototype as unknown as { recordingLinkable(): boolean },
+				"recordingLinkable",
+			).mockRestore()
+			fs.writeFileSync(path.join(root, fileOf(41)), "")
+			const { d, found } = decoderWithUpdates(mode)
+			const seen = recorder(d)
+			endThrough(d, 41)
+			await settleWavLookups(d)
+			expect(seen).toEqual([expected])
+			expect(found).toEqual([])
+		},
+	)
 
 	it("a later call's events never overtake an earlier held end", async () => {
 		fs.writeFileSync(path.join(root, fileOf(42)), "")
@@ -1121,6 +1142,21 @@ describe("dsd-fme stop with held ends", () => {
 		await restartedAfterStop(d)
 		await runOutLookups(d)
 		expect(found).toEqual([fileOf(66)])
+	})
+
+	it("keeps a stale end metadata-only across a restart without deleting its WAV", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+		const { d, found } = decoderWithUpdates()
+		d.once("output", (output: DecoderOutput) => d.suppressWavUpdate(output))
+		endThrough(d, 66)
+		await settleWavLookups(d)
+		await d.stop()
+		const file = path.join(root, fileOf(66))
+		fs.writeFileSync(file, "")
+		await restartedAfterStop(d)
+		await runOutLookups(d)
+		expect(found).toEqual([])
+		expect(fs.existsSync(file)).toBe(true)
 	})
 
 	it("a restart still links, once, the file of a call stop() itself ended", async () => {

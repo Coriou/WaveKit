@@ -20,8 +20,12 @@ export { hostCpuCapacity, resolveCpuCapacity } from "./cpu-budget.js"
 // Read one byte past this limit to distinguish an exact-sized file from overflow.
 export const BUDGET_SETTINGS_MAX_BYTES = 256
 export const BUDGET_SETTINGS_FILE = "decoder-efficiency.json"
+const FILE_VERSION = 1
 const FileSchema = z
-	.object({ version: z.literal(1), cpuBudgetCores: CpuBudgetSchema })
+	.object({
+		version: z.literal(FILE_VERSION),
+		cpuBudgetCores: CpuBudgetSchema,
+	})
 	.strict()
 
 export interface EfficiencyBudgetService {
@@ -115,7 +119,7 @@ export async function openEfficiencyBudget(options: {
 			try {
 				await (options.write ?? atomicWrite)(
 					file,
-					`${JSON.stringify({ version: 1, cpuBudgetCores: parsed.data })}\n`,
+					`${JSON.stringify({ version: FILE_VERSION, cpuBudgetCores: parsed.data })}\n`,
 				)
 			} catch {
 				throw new WaveKitError(

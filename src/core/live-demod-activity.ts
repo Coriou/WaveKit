@@ -107,6 +107,10 @@ type ChangeEvent = (typeof CHANGE_EVENTS)[number]
 /** The slice of LiveDemodulator this port reads. */
 export interface ActivitySource {
 	getStatus(): LiveDemodStatus
+	getActivityStatus?(): Pick<
+		LiveDemodStatus,
+		"running" | "sourceId" | "config" | "clientCount" | "engine"
+	>
 	isSquelchOpen(): boolean
 	on(event: ChangeEvent, listener: () => void): unknown
 	off(event: ChangeEvent, listener: () => void): unknown
@@ -127,7 +131,7 @@ export function liveDemodOperatorActivity(
 ): OperatorActivityPort {
 	return {
 		current: () => {
-			const status = liveDemod.getStatus()
+			const status = liveDemod.getActivityStatus?.() ?? liveDemod.getStatus()
 			const gated = liveDemodSquelchGates(status.config, status.engine)
 			return {
 				audio:

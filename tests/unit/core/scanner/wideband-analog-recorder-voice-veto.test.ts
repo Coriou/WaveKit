@@ -418,6 +418,50 @@ describe("digital and paging transmissions are never kept as voice", () => {
 })
 
 describe("a joined other signal never discards the voice before it", () => {
+	it.each(["at open", "after a late decode"])(
+		"excludes the eight-second gap before a digital join rejected %s",
+		async when => {
+			let decoded = false
+			const h = low({
+				hangMs: 15_000,
+				liveClock: true,
+				decodedProtocol: id => (id === "d_2" && decoded ? "dmr" : null),
+			})
+			await transmission(h, "o", 5, {}, LOW)
+			await h.feed(7.4, false) // the close was 600 ms after the end
+			const join = h.engine.liveEdge()
+			expect(join).toBe(13 * h.fs)
+			const report = () =>
+				h.rec.track(
+					input("j", snapshot("j", join, h.engine.liveEdge(), LOW), {
+						discoveryId: "d_2",
+						...(when === "at open"
+							? { analogFm: false, nonAnalog: true, digitalClass: true }
+							: {}),
+					}),
+				)
+			await h.feed(0.1, true)
+			report()
+			if (when === "after a late decode") {
+				expect(h.rec.owns("j")).toBe(true)
+				await h.feed(1, true)
+				decoded = true
+				report()
+			}
+			await h.feed(2, false)
+			await h.rec.idle()
+			expect(h.ops).toHaveLength(1)
+			expect(h.ops[0]).toMatchObject({
+				outcome: "finalized",
+				signal: {
+					startedAt: new Date(HARNESS_T0).toISOString(),
+					durationMs: 5000,
+				},
+			})
+		},
+		60_000,
+	)
+
 	const joined = async (
 		extra: Partial<WidebandTrackInput>,
 		decoded?: string,
@@ -452,6 +496,7 @@ describe("a joined other signal never discards the voice before it", () => {
 			expect(h.ops).toHaveLength(1)
 			expect(h.ops[0]!.input.observationId).toBe("o")
 			expect(h.ops[0]!.outcome).toBe("finalized")
+			expect(h.ops[0]!.signal?.durationMs).toBe(5000)
 			// The 5 s over is in it, and nothing of the joined signal (one 25 ms chunk of rounding).
 			expect(h.ops[0]!.frames).toBeGreaterThanOrEqual(5 * 8000)
 			expect(h.ops[0]!.frames).toBeLessThanOrEqual(Math.round(toJoin + 200))
@@ -466,6 +511,7 @@ describe("a joined other signal never discards the voice before it", () => {
 		const { h } = await joined({})
 		expect(h.ops).toHaveLength(1)
 		expect(h.ops[0]!.outcome).toBe("finalized")
+		expect(h.ops[0]!.signal?.durationMs).toBe(8600)
 		expect(h.ops[0]!.frames).toBeGreaterThanOrEqual(8 * 8000)
 	}, 120_000)
 })
@@ -1164,6 +1210,10 @@ describe("minor 1: an own veto keeps only the files overlapping a joined voice",
 		await h.rec.idle()
 		const kept = h.ops.filter(o => o.outcome === "finalized")
 		expect(kept).toHaveLength(1)
+		expect(kept[0]!.signal).toEqual({
+			startedAt: new Date(HARNESS_T0 + 2000).toISOString(),
+			durationMs: 1000,
+		})
 		// From the pre-roll to the reading's end, and at most what was already written when the
 		// decode came (writes trail the edge by 1 s): never the 12 s owner and its hang.
 		// (The pre-roll's static is trimmed to 150 ms before the onset, onset-trim.ts.)

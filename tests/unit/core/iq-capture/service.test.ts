@@ -343,6 +343,7 @@ describe("IqCaptureService capture flow", () => {
 		const near = s.svc.near("src", RF, 1000, { observationId: null, limit: 2 })
 		expect(near.map(v => v.captureId)).toEqual([id])
 		expect(near[0]?.durationMs).toBe(100)
+		expect(s.svc.view(id)?.sampleRange).toEqual({ start: 0, end: FS / 10 })
 		expect(s.svc.claim(id, "job-1")).toBe(true)
 		s.svc.settle(id, "job-1")
 		await flush(10)
@@ -1688,6 +1689,60 @@ describe("IqCaptureService canonical storage root", () => {
 })
 
 describe("IqCaptureService re-proves the anchored chain before commands and spawns", () => {
+	it.each(["busy", "rate-limited"] as const)(
+		"turns capture off immediately even when %s would refuse the retry",
+		async reason => {
+			const busy = reason === "busy"
+			const s = await setup({}, { behaviour: busy ? "silent" : "write" })
+			const child = await running(s)
+			for (let i = 0; i < (busy ? 2 : 6); i++) {
+				expect(s.svc.capture(req())).toHaveProperty("captureId")
+				await flush()
+			}
+			expect(s.svc.captureFor(req(), "job")).toEqual({ refused: reason })
+			const sent = child.commands().filter(c => c["type"] === "capture")
+			const dir = path.join(s.root, "iq-captures")
+			if (busy) {
+				// Replace the root but keep the proven child inode.
+				const old = s.root + "-old"
+				await fsp.rename(s.root, old)
+				await fsp.mkdir(s.root)
+				await fsp.rename(path.join(old, "iq-captures"), dir)
+			} else {
+				await fsp.rename(dir, dir + "-old")
+				await fsp.symlink(dir + "-old", dir)
+			}
+			expect(s.svc.captureFor(req(), "job")).toEqual({ refused: "unavailable" })
+			expect(s.svc.state()).toBe("unavailable")
+			expect(s.svc.counters().refused[reason]).toBe(1)
+			expect(s.svc.counters().refused.unavailable).toBe(1)
+			expect(s.svc.counters().dirRefusals).toBeGreaterThanOrEqual(1)
+			const after = child.commands().filter(c => c["type"] === "capture")
+			expect(after).toEqual(sent)
+			const warnings = logText(s.lines).match(/IQ capture directory changed/g)
+			expect(warnings).toHaveLength(1)
+			await s.svc.stop()
+		},
+	)
+
+	it("rechecks the directory after request preparation before committing a capture", async () => {
+		let dir = ""
+		const s = await setup({
+			randomUUID: () => {
+				fs.renameSync(dir, dir + "-old")
+				fs.mkdirSync(dir, { mode: 0o700 })
+				return "aaaaaaaa-0000-4000-8000-000000000001"
+			},
+		})
+		dir = path.join(s.root, "iq-captures")
+		const child = await running(s)
+		expect(s.svc.captureFor(req(), "job")).toEqual({ refused: "unavailable" })
+		expect(s.svc.state()).toBe("unavailable")
+		expect(s.svc.counters().accepted).toBe(0)
+		expect(child.commands().filter(c => c["type"] === "capture")).toEqual([])
+		await s.svc.stop()
+	})
+
 	it("root swapped for a symlink to the moved root: no capture command is sent, capture off", async () => {
 		const s = await setup({}, { behaviour: "silent" })
 		const child = await running(s)

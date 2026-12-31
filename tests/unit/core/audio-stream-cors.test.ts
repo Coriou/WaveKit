@@ -2,6 +2,7 @@ import { createServer, request } from "node:http"
 import type { IncomingMessage } from "node:http"
 import fc from "fast-check"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { LegacyBrowserPolicy } from "../../../src/access/legacy-browser.js"
 import { ConnectionLeases } from "../../../src/access/connection-leases.js"
 import {
 	digestMachineToken,
@@ -78,11 +79,18 @@ async function freePort(): Promise<number> {
 	return address.port
 }
 
-async function legacy(kind: "live" | "voice" = "live") {
+async function legacy(kind: "live" | "voice" = "live", origins: string[] = []) {
 	const reg = registry()
 	const base = kind === "live" ? liveResolver(reg) : voiceResolver(reg)
 	const resolve = vi.fn(base)
-	const server = new AudioHttpServer(log, "Test audio", resolve, vi.fn())
+	const server = new AudioHttpServer(
+		log,
+		"Test audio",
+		resolve,
+		vi.fn(),
+		undefined,
+		new LegacyBrowserPolicy(origins),
+	)
 	const port = await freePort()
 	await server.start(port, "127.0.0.1")
 	cleanups.push(async () => {
@@ -182,13 +190,65 @@ async function send(
 	})
 }
 
-function expectLegacyCors(reply: Reply): void {
-	expect(reply.headers["access-control-allow-origin"]).toBe("*")
+function expectLegacyCors(reply: Reply, origin?: string): void {
+	expect(reply.headers.vary).toBe("Origin")
+	expect(reply.headers["access-control-allow-origin"]).toBe(origin)
 	expect(reply.headers["access-control-allow-credentials"]).toBeUndefined()
 	expect(reply.headers["access-control-allow-private-network"]).toBeUndefined()
 }
 
 describe("legacy audio CORS (no access adapter)", () => {
+	it("requires an exact local page origin for direct audio from a remote IP", async () => {
+		const page = "http://localhost:3100"
+		const remote = { Host: "192.0.2.10:3300", Origin: page }
+		const closed = await legacy()
+		const allowed = await legacy("live", [page])
+		const denied = await send(closed.port, "/stream", "GET", remote)
+		expect(denied.status).toBe(403)
+		expectLegacyCors(denied)
+		const stream = await send(allowed.port, "/stream", "GET", remote)
+		expect(stream.status).toBe(200)
+		expectLegacyCors(stream, page)
+		const other = await send(allowed.port, "/stream", "GET", {
+			...remote,
+			Origin: "http://localhost:3101",
+		})
+		expect(other.status).toBe(403)
+		expectLegacyCors(other)
+	})
+
+	it.each(["live", "voice"] as const)(
+		"%s checks requests before stream lookup",
+		async kind => {
+			const env = await legacy(kind, ["https://console.example"])
+			for (const headers of [
+				{ Origin: "https://foreign.example" },
+				{ Host: "foreign.example" },
+				{ Host: "foreign.example", Origin: "https://console.example" },
+				{ Origin: "null" },
+			] as const) {
+				for (const method of ["GET", "OPTIONS"]) {
+					const reply = await send(env.port, "/stream", method, headers)
+					expect(reply.status).toBe(403)
+					expect(reply.body.toString()).toContain("api.cors.origins")
+					expectLegacyCors(reply)
+				}
+			}
+			expect(env.resolve).not.toHaveBeenCalled()
+			expect(env.registry.size).toBe(0)
+			const media = await send(env.port, "/stream.wav", "GET", {
+				"Sec-Fetch-Dest": "audio",
+			})
+			expect(media.status).toBe(200)
+			expectLegacyCors(media)
+			const consolePage = await send(env.port, "/stream", "GET", {
+				Origin: "https://console.example",
+			})
+			expect(consolePage.status).toBe(200)
+			expectLegacyCors(consolePage, "https://console.example")
+		},
+	)
+
 	it.each([
 		["live", "/stream"],
 		["live", "/stream.wav"],
@@ -197,14 +257,14 @@ describe("legacy audio CORS (no access adapter)", () => {
 		["voice", "/decoders/dmr1/stream"],
 		["voice", "/decoders/dmr1/stream.wav"],
 	] as const)(
-		"%s %s 200 stream carries * and unchanged expose list",
+		"%s %s 200 stream carries the page origin and unchanged expose list",
 		async (kind, path) => {
 			const env = await legacy(kind)
 			const reply = await send(env.port, path, "GET", {
-				Origin: "http://anything.example",
+				Origin: allowedOrigin,
 			})
 			expect(reply.status).toBe(200)
-			expectLegacyCors(reply)
+			expectLegacyCors(reply, allowedOrigin)
 			expect(reply.headers["access-control-expose-headers"]).toBe(
 				"X-Audio-Format, X-Sample-Rate, X-Channels, Retry-After",
 			)
@@ -233,7 +293,7 @@ describe("legacy audio CORS (no access adapter)", () => {
 		},
 	)
 
-	it("503 after admission stop carries *", async () => {
+	it("503 after admission stop, no Origin", async () => {
 		const env = await legacy()
 		env.server.stopAdmission()
 		const reply = await send(env.port, "/stream")
@@ -252,11 +312,11 @@ describe("legacy audio CORS (no access adapter)", () => {
 		async (kind, path) => {
 			const env = await legacy(kind)
 			const reply = await send(env.port, path, "OPTIONS", {
-				Origin: "http://anything.example",
+				Origin: allowedOrigin,
 				"Access-Control-Request-Method": "GET",
 			})
 			expect(reply.status).toBe(204)
-			expectLegacyCors(reply)
+			expectLegacyCors(reply, allowedOrigin)
 			expect(reply.headers["access-control-allow-methods"]).toBe("GET, OPTIONS")
 			expect(reply.headers["access-control-allow-headers"]).toBe("Range")
 			expect(reply.headers["access-control-max-age"]).toBe("600")
@@ -267,7 +327,7 @@ describe("legacy audio CORS (no access adapter)", () => {
 	)
 
 	it.each(["live", "voice"] as const)(
-		"%s OPTIONS on unknown path is 404 with *",
+		"%s OPTIONS on unknown path is 404 without Origin",
 		async kind => {
 			const env = await legacy(kind)
 			const reply = await send(env.port, "/decoders/zzz/stream", "OPTIONS")
@@ -361,7 +421,7 @@ describe("Property 13", () => {
 	)
 	const authArb = fc.constantFrom("none", "bearer", "cookie")
 
-	it("legacy responses carry * and never credentials", async () => {
+	it("legacy responses echo only trusted origins without credentials", async () => {
 		const env = await legacy("voice")
 		await fc.assert(
 			fc.asyncProperty(
@@ -375,7 +435,9 @@ describe("Property 13", () => {
 						method,
 						origin ? { Origin: origin } : {},
 					)
-					expectLegacyCors(reply)
+					const refused = origin === "null" || origin === "http://evil.example"
+					expect(reply.status === 403).toBe(refused)
+					expectLegacyCors(reply, refused ? undefined : origin)
 				},
 			),
 			{ numRuns: 100 },

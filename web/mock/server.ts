@@ -16,6 +16,7 @@ import type { WebSocket } from "ws"
 import {
 	LIVE_AUDIO_NOISE_QUIETING_DB,
 	LIVE_AUDIO_NOISE_SQUELCH_MODULATIONS,
+	recordingCategory,
 } from "@wavekit/api-types"
 import {
 	channelFacetValue,
@@ -37,12 +38,14 @@ import type {
 	LiveAudioConfig,
 	LiveAudioLevel,
 	LiveAudioStatus,
+	RecordingContent,
 	RecordingInventoryItem,
 	ScanJob,
 	ScannerIdentifyEventData,
 	ScannerIdentifyResult,
 	ScannerIdentifyTrial,
 	ScannerProtocol,
+	SpectrumFrameEventData,
 	SpectrumProfileEventData,
 	TunerState,
 } from "@wavekit/api-types"
@@ -149,6 +152,29 @@ export interface MockServerOptions {
 	 * 300 is what the core measured from a retune to the first frame at the new centre (ROADMAP §8).
 	 */
 	retuneMs?: number
+	/**
+	 * After a frequency write, frames keep the centre and epoch from before it for this long, ms
+	 * (WAVEKIT_MOCK_FRAME_LAG_MS): frames in flight on a slow link. Default 0.
+	 */
+	frameLagMs?: number
+	/**
+	 * Share (0–1) of the frames in the 300 ms after a frequency write that carry the new centre over
+	 * bins from the old one (WAVEKIT_MOCK_CENTRE_ERROR_SHARE): rows drawn at the wrong frequency. The
+	 * frame keeps its trust. Drawn from a seeded generator, so a run repeats. Default 0.
+	 */
+	centreErrorShare?: number
+	/** Log the frames around each write for `takeNavFrames` with centreErrorShare off too. Default false. */
+	frameLog?: boolean
+	/**
+	 * Another client retunes the receiver every `everyMs` by `stepHz`, up and down in turn
+	 * (WAVEKIT_MOCK_SECOND_ACTOR=<everyMs>:<stepHz>). Default none.
+	 */
+	secondActor?: MockSecondActor
+	/**
+	 * The scanner hops the receiver through `frequenciesHz`, one every `dwellMs`, as scanner writes
+	 * (WAVEKIT_MOCK_SCAN_HOPS=<hz>,<hz>,…@<dwellMs>). Default none.
+	 */
+	scanHops?: MockScanHops
 	/** Seeds the band inspection UX discoveries (./band-fixtures.ts; WAVEKIT_MOCK_BAND_FIXTURES=1). */
 	bandFixtures?: boolean
 	/**
@@ -217,6 +243,45 @@ export interface MockServerOptions {
 	takeBackRefusal?: "TUNER_TAKE_BACK_BLOCKED" | "TUNER_NOTHING_HELD"
 }
 
+export interface MockSecondActor {
+	everyMs: number
+	stepHz: number
+}
+
+export interface MockScanHops {
+	frequenciesHz: number[]
+	dwellMs: number
+}
+
+/** The navigation knobs, changeable while the mock runs (`setNavKnobs`): the scenarios of web/src/plot/nav-trace.ts. */
+export interface MockNavKnobs {
+	retuneMs: number
+	frameLagMs: number
+	centreErrorShare: number
+	/** Log the frames around each write (takeNavFrames) even with centreErrorShare off: the ground truth that
+	 * no row was mislabelled. */
+	frameLog: boolean
+	secondActor: MockSecondActor | null
+	scanHops: MockScanHops | null
+}
+
+/** How long after a frequency write a frame may be mislabelled (centreErrorShare), ms. */
+const CENTRE_ERROR_WINDOW_MS = 300
+/** Frames the navigation log keeps at most between two takes. */
+const NAV_FRAME_LOG_MAX = 10_000
+
+/** A small seeded generator (mulberry32), so a mislabelled run repeats. */
+function seededRandom(seed: number): () => number {
+	let a = seed >>> 0
+	return () => {
+		a = (a + 0x6d2b79f5) >>> 0
+		let t = a
+		t = Math.imul(t ^ (t >>> 15), t | 1)
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+	}
+}
+
 /** The core's `tuningUnproven` text for a plain resume's hold (src/core/tuning-ledger-unproven.ts). */
 const PLAIN_RESUME_UNPROVEN = {
 	message:
@@ -252,6 +317,24 @@ export interface MockServer {
 	map: MapMock
 	/** Receiver feed pause / resume (./source-feed.ts). */
 	feed: SourceFeedMock
+	/** Changes the navigation knobs while running (a second actor and scan hops restart their timers). */
+	setNavKnobs(knobs: Partial<MockNavKnobs>): void
+	/**
+	 * The frames logged since the last call, and clears the log: while `centreErrorShare` (or `frameLog`) is on,
+	 * every live frame sent in a write's mislabel window and the first one after it (ground truth for the
+	 * navigation trace's mislabelled metrics). Empty with both off.
+	 */
+	takeNavFrames(): MockNavFrame[]
+}
+
+/** A live frame in the navigation log (`takeNavFrames`). */
+export interface MockNavFrame {
+	/** When it was sent, epoch ms. */
+	atMs: number
+	/** The centre it was labelled with. */
+	centreHz: number
+	/** The new centre over the old centre's bins (centreErrorShare). */
+	mislabelled: boolean
 }
 
 /**
@@ -501,6 +584,18 @@ function queryFromWire(raw: unknown): ActivityQuery {
 	return raw as ActivityQuery
 }
 
+/** The core's title of a scanner recording's row, by what the file holds (src/core/activity/storage/row.ts). */
+const RECORDING_TITLES: Record<RecordingContent, string> = {
+	speech: "FM voice",
+	unknown: "FM transmission",
+	"pager-burst": "Digital signal",
+	"data-burst": "Digital signal",
+	"decoded-data": "Data",
+	pocsag: "POCSAG",
+	flex: "FLEX",
+	aprs: "APRS",
+}
+
 /** The stored record behind a mock summary (GET /api/activity/:eventId). */
 function recordOf(item: ActivitySummary, decoded?: JsonValue): ActivityRecord {
 	const base = {
@@ -558,6 +653,35 @@ function recordOf(item: ActivitySummary, decoded?: JsonValue): ActivityRecord {
 					dtmf: typeof dtmf === "string" ? dtmf : null,
 					dcs: null,
 				},
+			},
+		}
+	}
+	if (item.kind === "recording-change" && item.recording) {
+		const ms = field("durationMs")
+		const signalMs = field("signalDurationMs")
+		const content = field("content")
+		return {
+			...base,
+			kind: "recording-change",
+			payload: {
+				change: "finalized",
+				recordingId: item.recording.id,
+				recordingKind: "scanner-analog",
+				discoveryId: item.channel?.discoveryId ?? "",
+				observationId: `o_${item.eventId}`,
+				sourceId: item.sourceId,
+				frequencyHz: item.frequencyHz,
+				...(item.channel ? { channel: item.channel } : {}),
+				observationStartedAt:
+					typeof signalMs === "number" ? item.producedAt : null,
+				durationMs: typeof ms === "number" ? ms : 0,
+				finalizedAt: item.receivedAt,
+				...(typeof signalMs === "number"
+					? { signal: { startedAt: item.producedAt, durationMs: signalMs } }
+					: {}),
+				...(typeof content === "string"
+					? { content: content as RecordingContent }
+					: {}),
 			},
 		}
 	}
@@ -659,6 +783,77 @@ export async function buildMockServer(
 			: {}
 	/** When the current epoch began (backfill never crosses an epoch). */
 	let epochStartedAt = Date.now()
+	// --- Navigation knobs: frame lag, mislabelled rows, a second actor, scan hops. ---
+	const nav: MockNavKnobs = {
+		retuneMs: options.retuneMs ?? 0,
+		frameLagMs: options.frameLagMs ?? 0,
+		centreErrorShare: options.centreErrorShare ?? 0,
+		frameLog: options.frameLog ?? false,
+		secondActor: options.secondActor ?? null,
+		scanHops: options.scanHops ?? null,
+	}
+	/** While frames still carry the centre from before a write (frameLagMs): that centre and epoch. */
+	let lagged: { centerHz: number; epoch: number } | null = null
+	let lagTimer: ReturnType<typeof setTimeout> | null = null
+	/** After a write: until when a frame may carry the new centre over the old one's bins. */
+	let mislabel: { fromHz: number; until: number } | null = null
+	const mislabelRandom = seededRandom(1)
+	let navFrameLog: MockNavFrame[] = []
+	const logNavFrame = (centreHz: number, mislabelled: boolean) => {
+		if (navFrameLog.length < NAV_FRAME_LOG_MAX)
+			navFrameLog.push({ atMs: Date.now(), centreHz, mislabelled })
+	}
+	/** The centre and epoch a frame carries now. */
+	const framed = (): { centerHz: number; epoch: number } =>
+		lagged ?? { centerHz: tuner.frequency, epoch }
+	/** A frequency write as the knobs see it: start the frame lag and the mislabel window. */
+	const navRetuned = (fromHz: number, fromEpoch: number) => {
+		if (nav.frameLagMs > 0) {
+			lagged ??= { centerHz: fromHz, epoch: fromEpoch }
+			if (lagTimer !== null) clearTimeout(lagTimer)
+			lagTimer = setTimeout(() => {
+				lagged = null
+				lagTimer = null
+			}, nav.frameLagMs)
+		}
+		if (nav.centreErrorShare > 0 || nav.frameLog)
+			mislabel = { fromHz, until: Date.now() + CENTRE_ERROR_WINDOW_MS }
+	}
+	/** A live frame, mislabelled when the knob says so: the old centre's bins under the new centre. */
+	const navFrame = (
+		build: (centerHz: number) => SpectrumFrameEventData,
+	): SpectrumFrameEventData => {
+		const at = framed()
+		const m = mislabel
+		if (m === null) return build(at.centerHz)
+		if (Date.now() >= m.until) {
+			// the window closed: this frame is the first truthful one after it
+			mislabel = null
+			logNavFrame(at.centerHz, false)
+			return build(at.centerHz)
+		}
+		if (
+			m.fromHz === at.centerHz ||
+			!(mislabelRandom() < nav.centreErrorShare)
+		) {
+			logNavFrame(at.centerHz, false)
+			return build(at.centerHz)
+		}
+		logNavFrame(at.centerHz, true)
+		const data = build(m.fromHz)
+		const shift = at.centerHz - m.fromHz
+		return {
+			...data,
+			centerHz: at.centerHz,
+			startHz: data.startHz + shift,
+			masks: { ...data.masks, dcHz: data.masks.dcHz + shift },
+			tracks: data.tracks.map(t => ({
+				...t,
+				startHz: t.startHz + shift,
+				endHz: t.endHz + shift,
+			})),
+		}
+	}
 	const decoderStats = new Map<string, number>()
 	const suspendedSince = new Map<string, string>()
 	/** Set once the routes are registered (./source-feed.ts); until then the feed is live. */
@@ -1299,19 +1494,26 @@ export async function buildMockServer(
 			item.frequencyHz === null
 				? null
 				: { discoveryId: item.discoveryId, frequencyHz: item.frequencyHz }
+		const { content, signal } = recordingsState.recs.get(item.id) ?? {}
 		return {
 			eventId: `evt_${seq.toString(36)}`,
 			commitSeq: String(seq),
 			kind: "recording-change",
-			producedAt: iso,
+			// the start of the signal; the row is received when the file is kept
+			producedAt: signal?.startedAt ?? iso,
 			receivedAt: iso,
 			decoderId: null,
 			sourceId: "rtl-sdr",
 			protocol: "analog",
-			category: "voice",
+			category: recordingCategory(content),
 			frequencyHz: item.frequencyHz,
 			entityKey: null,
-			title: channel === null ? "Scanner recording" : "FM voice",
+			title:
+				content !== undefined
+					? RECORDING_TITLES[content]
+					: channel === null
+						? "Scanner recording"
+						: RECORDING_TITLES.unknown,
 			fields: [
 				{
 					key: "durationMs",
@@ -1319,6 +1521,19 @@ export async function buildMockServer(
 					value: item.durationMs ?? 0,
 					unit: "ms",
 				},
+				...(signal
+					? [
+							{
+								key: "signalDurationMs",
+								label: "Signal duration",
+								value: signal.durationMs,
+								unit: "ms",
+							},
+						]
+					: []),
+				...(content
+					? [{ key: "content", label: "Content", value: content }]
+					: []),
 			],
 			recording,
 			...(channel === null ? {} : { channel }),
@@ -1335,10 +1550,12 @@ export async function buildMockServer(
 				rec.kind === "dv-call" ||
 				rec.kind === "scanner-analog"
 			if (at < now - 45 * 60_000 || !rowed) continue
+			// in the list where its row's producedAt puts it: the start of the signal
+			const signal = recordingsState.recs.get(rec.id)?.signal
 			items.push({
-				at,
-				build: t => {
-					const summary = recordingSummary(rec, t)
+				at: signal ? Date.parse(signal.startedAt) : at,
+				build: () => {
+					const summary = recordingSummary(rec, Math.min(at, now - 1000))
 					if (summary === null) throw new Error("recording row kind changed")
 					linkRecordingActivity(recordingsState, rec.id, summary.eventId)
 					return summary
@@ -1616,17 +1833,19 @@ export async function buildMockServer(
 			send(client, {
 				type: "spectrum:frame",
 				channel: "spectrum",
-				data: synthFrame({
-					sourceId: MOCK_SOURCE_ID,
-					centerHz: tuner.frequency,
-					bins,
-					summaryBins,
-					hz,
-					epoch,
-					nowMs: Date.now(),
-					snapshot,
-					...sweepFrame(),
-				}),
+				data: navFrame(centerHz =>
+					synthFrame({
+						sourceId: MOCK_SOURCE_ID,
+						centerHz,
+						bins,
+						summaryBins,
+						hz,
+						epoch: framed().epoch,
+						nowMs: Date.now(),
+						snapshot,
+						...sweepFrame(),
+					}),
+				),
 			})
 		}
 		frame(true)
@@ -2029,6 +2248,7 @@ export async function buildMockServer(
 		const sourceId = MOCK_SOURCE_ID
 		const before = new Map(decoders().map(d => [d.id, d.suspended]))
 		if (hz !== tuner.frequency) {
+			navRetuned(tuner.frequency, epoch)
 			epoch += 1
 			epochStartedAt = Date.now()
 		}
@@ -2135,7 +2355,7 @@ export async function buildMockServer(
 					code: "TUNER_VALIDATION_ERROR",
 					message: `frequency out of range: ${hz} (expected ${TUNER_MIN_HZ}-${TUNER_MAX_HZ})`,
 				})
-			const delay = options.retuneMs ?? 0
+			const delay = nav.retuneMs
 			if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
 			applyFrequency(hz, "rest")
 			receiver.operatorRetuned(hz)
@@ -2316,6 +2536,42 @@ export async function buildMockServer(
 	)
 	app.addHook("onClose", async () => clearInterval(resourcesTimer))
 	// --- Link advisories. End. ---
+
+	// --- Navigation knobs: a second actor and scan hops retune on their own timers. ---
+	const navTimers: ReturnType<typeof setInterval>[] = []
+	const restartNavTimers = () => {
+		for (const t of navTimers.splice(0)) clearInterval(t)
+		const actor = nav.secondActor
+		if (actor !== null && actor.everyMs > 0) {
+			let up = true
+			navTimers.push(
+				setInterval(() => {
+					applyFrequency(
+						Math.round(tuner.frequency + (up ? actor.stepHz : -actor.stepHz)),
+						"rest",
+					)
+					up = !up
+				}, actor.everyMs),
+			)
+		}
+		const hops = nav.scanHops
+		if (hops !== null && hops.dwellMs > 0 && hops.frequenciesHz.length > 0) {
+			let i = 0
+			navTimers.push(
+				setInterval(() => {
+					const hz = hops.frequenciesHz[i % hops.frequenciesHz.length]
+					i++
+					if (hz !== undefined) applyFrequency(Math.round(hz), "scanner")
+				}, hops.dwellMs),
+			)
+		}
+	}
+	restartNavTimers()
+	app.addHook("onClose", async () => {
+		for (const t of navTimers.splice(0)) clearInterval(t)
+		if (lagTimer !== null) clearTimeout(lagTimer)
+	})
+	// --- Navigation knobs. End. ---
 
 	// --- Retune sweep scenario (./retune-sweep.ts): through the bands, then park. ---
 	let sweepTimer: ReturnType<typeof setTimeout> | null = null
@@ -3183,6 +3439,15 @@ export async function buildMockServer(
 		settings,
 		map,
 		feed,
+		setNavKnobs(knobs) {
+			Object.assign(nav, knobs)
+			if ("secondActor" in knobs || "scanHops" in knobs) restartNavTimers()
+		},
+		takeNavFrames() {
+			const out = navFrameLog
+			navFrameLog = []
+			return out
+		},
 		async listen() {
 			await new Promise<void>((resolve, reject) => {
 				audio.once("error", reject)
@@ -3211,6 +3476,31 @@ export async function buildMockServer(
 	}
 }
 
+/** `<everyMs>:<stepHz>`, e.g. `3000:250000`; null when absent or malformed. */
+export function parseSecondActor(
+	text: string | undefined,
+): MockSecondActor | null {
+	const m = /^(\d+):(-?\d+)$/.exec(text ?? "")
+	if (!m) return null
+	const everyMs = Number(m[1])
+	const stepHz = Number(m[2])
+	return everyMs > 0 && stepHz !== 0 ? { everyMs, stepHz } : null
+}
+
+/** `<hz>,<hz>,…@<dwellMs>`, e.g. `161000000,162000000@1500`; null when absent or malformed. */
+export function parseScanHops(text: string | undefined): MockScanHops | null {
+	const m = /^([\d,]+)@(\d+)$/.exec(text ?? "")
+	if (!m) return null
+	const frequenciesHz = (m[1] ?? "")
+		.split(",")
+		.filter(part => part !== "")
+		.map(Number)
+	const dwellMs = Number(m[2])
+	return frequenciesHz.length > 0 && dwellMs > 0
+		? { frequenciesHz, dwellMs }
+		: null
+}
+
 async function main(): Promise<void> {
 	const env = process.env
 	const port = Number(env["WAVEKIT_MOCK_PORT"] ?? 3101)
@@ -3226,6 +3516,10 @@ async function main(): Promise<void> {
 	const resumeFailuresEnv = env["WAVEKIT_MOCK_RESUME_FAILURES"]
 	const persistFailuresEnv = env["WAVEKIT_MOCK_PERSIST_FAILURES"]
 	const measuredRateEnv = env["WAVEKIT_MOCK_MEASURED_RATE"]
+	const frameLagEnv = env["WAVEKIT_MOCK_FRAME_LAG_MS"]
+	const centreErrorEnv = env["WAVEKIT_MOCK_CENTRE_ERROR_SHARE"]
+	const secondActor = parseSecondActor(env["WAVEKIT_MOCK_SECOND_ACTOR"])
+	const scanHops = parseScanHops(env["WAVEKIT_MOCK_SCAN_HOPS"])
 	const server = await buildMockServer({
 		host: env["WAVEKIT_MOCK_HOST"] ?? "127.0.0.1",
 		port,
@@ -3237,6 +3531,12 @@ async function main(): Promise<void> {
 			? { spectrumBins: Number(spectrumBinsEnv) }
 			: {}),
 		...(retuneEnv !== undefined ? { retuneMs: Number(retuneEnv) } : {}),
+		...(Number(frameLagEnv) > 0 ? { frameLagMs: Number(frameLagEnv) } : {}),
+		...(Number(centreErrorEnv) > 0
+			? { centreErrorShare: Math.min(1, Number(centreErrorEnv)) }
+			: {}),
+		...(secondActor !== null ? { secondActor } : {}),
+		...(scanHops !== null ? { scanHops } : {}),
 		...(env["WAVEKIT_MOCK_BAND_FIXTURES"] === "1"
 			? { bandFixtures: true }
 			: {}),

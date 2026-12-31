@@ -6,10 +6,51 @@
 	.wk-shell-sub[data-breaking] {
 		color: var(--wk-amber);
 	}
-	/* Play anyway sits on the title's line, in place of the subtitle; centred, not on the text baseline */
+	/* Play anyway stands where the subtitle does, as text: a button's box would push the title, the meter and the
+	   options toggle. Its target reaches past the words instead. */
 	.wk-shell-listen-title > .wkf-play-anyway {
+		position: relative;
 		flex: none;
-		align-self: center;
+		height: auto;
+		margin-left: 5px;
+		padding: 0;
+		border: 0;
+		border-radius: var(--wk-r-1);
+		background: none;
+		color: var(--wk-accent);
+		font-size: var(--wk-fs-md);
+		line-height: inherit;
+	}
+	.wk-shell-listen-title > .wkf-play-anyway:hover {
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+	.wk-shell-listen-title > .wkf-play-anyway::after {
+		content: "";
+		position: absolute;
+		inset: -12px -6px;
+	}
+	/* a phone's line holds "Waiting" and Play anyway, clear of the options toggle */
+	.wk-shell-listen-text {
+		container-type: inline-size;
+	}
+	@container (max-width: 210px) {
+		.wkf-title-rest {
+			display: none;
+		}
+	}
+	/* under 360 px wide: the action alone (the title is still read out) */
+	@container (max-width: 144px) {
+		.wk-shell-listen-title:has(> .wkf-play-anyway) > b {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+		}
+		.wk-shell-listen-title > .wkf-play-anyway {
+			margin-left: 0;
+		}
 	}
 
 	/* ---- the panel */

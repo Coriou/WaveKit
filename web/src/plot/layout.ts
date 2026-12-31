@@ -1,6 +1,8 @@
 /** Vertical layout of the plot body: trace, frequency axis, band lanes, waterfall (CSS px). */
 
 export const AXIS_CSS = 30
+/** A pointer that travels further than this from its press drags (pans, moves a handle) instead of clicking (CSS px). */
+export const DRAG_THRESHOLD_PX = 3
 export const LANES_CSS = 24
 /** The discovery tag row under the lanes (Spectrum board), only while the scanner has something to tag. */
 export const DISCOVERY_ROW_CSS = 20

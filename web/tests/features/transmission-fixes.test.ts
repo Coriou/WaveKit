@@ -39,7 +39,7 @@ import {
 } from "../../src/features/transmission/nav.ts"
 import {
 	copyValue,
-	knownRows,
+	detailFacts,
 } from "../../src/features/transmission/TransmissionView.tsx"
 import { startText, toneRow } from "../../src/features/transmission/words.ts"
 import type { DrawerId } from "../../src/shell/store.ts"
@@ -394,7 +394,7 @@ describe("5. a kept recording known only through Activity", () => {
 		)
 		expect(t.kind).toBe("voice-analog")
 		expect(t.tone).toMatchObject({ state: "not-measured", why: "no-recording" })
-		// no file start is known: the observation's start is the transmission's, shown as such (knownRows)
+		// no file start is known: the observation's start is the transmission's, shown as such (detailFacts)
 		expect(t.startedAt).toBeNull()
 		expect(t.channel).toMatchObject({
 			hz: 145_562_500,
@@ -404,7 +404,7 @@ describe("5. a kept recording known only through Activity", () => {
 			recordingKeys: ["scan:d_A~gone.wav"],
 			observationId: "o_A",
 		})
-		expect(knownRows(t).find(r => r.term === "Tone")?.value).toBe(
+		expect(detailFacts(t).find(r => r.term === "Tone")?.value).toBe(
 			"Not measured",
 		)
 	})

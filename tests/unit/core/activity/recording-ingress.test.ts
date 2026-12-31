@@ -26,7 +26,7 @@ function callEnd(
 		type: "call_end",
 		data: {
 			callId: "call-1",
-			protocol: "p25p1",
+			protocol: "ysf",
 			talkgroup: 9,
 			source: 2001,
 			duration: 4200,
@@ -63,6 +63,34 @@ function setup(
 const data = (e: DecodeEnvelope) => e.decodedData as Record<string, unknown>
 
 describe("dsd-fme call recordings in the Activity ingress", () => {
+	it("retains a secondary receiver binding when cleaning the recording name", () => {
+		const rows: DecodeEnvelope[] = []
+		const ingress = createActivityIngress({
+			logger: pino({ level: "silent" }),
+			sink: row => rows.push(row),
+			resolveProvenance: (_id, context) => ({
+				sourceId: context?.sourceId ?? "primary",
+				targetFrequenciesHz: [context?.channelHz ?? 150_000_000],
+				tuningTrust: "unverified",
+			}),
+		})
+		for (const wavFile of [undefined, NAME, "invalid.wav"]) {
+			const output = callEnd({ wavFile })
+			Object.defineProperty(output, "provenanceBinding", {
+				value: { sourceId: "secondary", channelHz: 150_100_000 },
+			})
+			ingress.publish("dsd-a", "dsd-fme", output)
+		}
+		expect(rows).toHaveLength(3)
+		for (const row of rows) {
+			expect(row.provenance).toMatchObject({
+				sourceId: "secondary",
+				frequency: { hz: 150_100_000 },
+			})
+			expect(JSON.stringify(row)).not.toContain("provenanceBinding")
+		}
+	})
+
 	it("links a call_end row to its file and stores the file name, never the path", () => {
 		const { ingress, rows } = setup()
 		const output = callEnd({ wavFile: `/var/lib/wavekit/calls/${NAME}` })
@@ -105,10 +133,13 @@ describe("dsd-fme call recordings in the Activity ingress", () => {
 	it("never links a call whose call_end does not say it clear: P25 without encryptionKnown true and its clearEvidence marker, or encrypted; D-STAR without the field is linked", () => {
 		const { ingress, rows, ops } = setup()
 		const shapes: Record<string, unknown>[] = [
-			{ encryptionKnown: undefined },
-			{ clearEvidence: undefined },
+			{ protocol: "p25p1", encryptionKnown: undefined },
+			{ protocol: "p25p1", clearEvidence: undefined },
 			{ protocol: "nxdn48", clearEvidence: undefined },
 			{ protocol: "p25p2" },
+			{ protocol: "dmr" },
+			{ protocol: "dstar" },
+			{ protocol: "p25p1" },
 			{ protocol: "edacs" },
 			{ protocol: "m17" },
 			{ encryptionKnown: false },
@@ -173,9 +204,12 @@ describe("dsd-fme call recordings in the Activity ingress", () => {
 		const { ingress, rows } = setup()
 		const shapes: Record<string, unknown>[] = [
 			{ encryptionKnown: false },
-			{ clearEvidence: undefined },
+			{ protocol: "p25p1", clearEvidence: undefined },
 			{ encrypted: true, flags: { encrypted: true } },
 			{ protocol: "p25p2" },
+			{ protocol: "dmr" },
+			{ protocol: "dstar" },
+			{ protocol: "p25p1" },
 			{ wavFile: `/calls/${DMR_NAME}`, protocol: "dmr" },
 		]
 		for (const shape of shapes)

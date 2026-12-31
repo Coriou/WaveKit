@@ -32,6 +32,10 @@ rebuild and restart on source changes. The optional terminal dashboard runs
 with `pnpm dashboard`; `WAVEKIT_API_URL=http://127.0.0.1:9001 pnpm dashboard`
 points it at a different API port.
 
+For a custom DNS name such as `receiver.lan`, add the trusted page origin to
+[`api.cors.origins`](API.md#cors) and restart the core. Loopback, IP addresses
+and names such as `receiver.local` work without an extra entry.
+
 ## Protected mode locally
 
 Protected mode stays opt-in. `pnpm start:local` remains legacy mode. To run the
@@ -61,8 +65,8 @@ deletes the directory. A server that
 [loses its private directory](SECURITY.md#when-a-core-loses-its-private-directory)
 exits with code 1, and nothing restarts it outside the image: start it again.
 
-`--keep` leaves the directory in place and prints its path. While that server
-is still running, another terminal can request a new code:
+The optional `--keep` flag on `node scripts/dev-protected.mjs` keeps the directory after exit.
+While the server runs, you can request a new code from another terminal even if you started it without `--keep`.
 
 ```sh
 node scripts/dev-protected.mjs --pair --private-directory /path/printed/by/the/server --api-origin http://127.0.0.1:9473
@@ -88,27 +92,105 @@ not serve a web UI.
 
 ## Use a USB RTL-SDR dongle on macOS or Linux
 
-Use native `rtl_tcp` to access USB. On macOS its Homebrew package is
-[`librtlsdr`](https://formulae.brew.sh/formula/librtlsdr):
+On a Mac with OrbStack, [`make usb`](DOCKER-RUNTIME.md#use-a-directly-connected-usb-dongle)
+keeps the core and decoders in Docker. After `pnpm install --frozen-lockfile`,
+run `pnpm --filter @wavekit/api-types build` once for the web app.
+For a native core on macOS or Linux,
+[run the three services separately](#running-the-three-services-separately).
+Both paths need `rtl_tcp` on your PATH. macOS uses the system tools `ioreg`
+and `lsof`. Linux needs `lsusb` (usbutils), `ss` (iproute2) and USB permissions.
+
+With `make usb`, set the initial centre in Hz, rate in samples/s and gain
+in dB once for both ends. The defaults are 446524920,
+2048000 and 0 (automatic). Manual gain runs from 0.1 to 50 in 0.1 dB steps.
+Use a sample rate in 225001–300000 or 900001–3200000.
 
 ```sh
-brew install librtlsdr
-# Plug in the dongle; then leave this running in one terminal:
-pnpm rtl:serve
-# In another terminal:
+RTL_TCP_FREQUENCY=433920000 RTL_TCP_SAMPLE_RATE=1024000 RTL_TCP_GAIN=30.5 make usb
+```
+
+The launcher also accepts `RTL_TCP_DEVICE`, `RTL_TCP_BIN` and `RTL_TCP_PPM`.
+Leave `RTL_TCP_PORT` unset so each session picks a free random port. A fixed
+port such as 1234 risks connecting the core to another SDR app that starts
+while the receiver is absent. Port 5174 keeps this page's browser settings
+separate from the development server on 5173.
+
+A forced kill can leave processes running. If a fixed port is busy, the launcher
+leaves it alone and reports the program and PID when visible. Stop your old
+session or choose another port, for example `WAVEKIT_WEB_PORT=5175 make usb`.
+
+| Service                 | Default port | Override                           |
+| ----------------------- | -----------: | ---------------------------------- |
+| USB receiver            |  20000–40000 | `RTL_TCP_PORT`                     |
+| Core API                |         9000 | `WAVEKIT_API_PORT`                 |
+| Web app                 |         5174 | `WAVEKIT_WEB_PORT`                 |
+| Raw audio               |         8080 | `WAVEKIT_AUDIO_TCP_PORT`           |
+| Tuner relay             |         4713 | `WAVEKIT_TUNER_RELAY__PORT`        |
+| Live audio when enabled |         8081 | `WAVEKIT_LIVE_DEMOD__HTTP_PORT`    |
+| Digital voice when used |         8082 | `WAVEKIT_DIGITAL_VOICE__HTTP_PORT` |
+
+The supervisor checks USB every two seconds and the core polls status every second. Check
+[`GET /api/sources`](API.md#get-apisources) for `verdict.code`. An unplugged
+receiver gives `receiver-no-device`. If `rtl_tcp` cannot start, look for
+`receiver-not-running` and read the terminal for the cause. A connection
+without IQ for ten seconds gives `no-samples`. After a plug or replug,
+`disconnected` can persist until the next TCP retry (up to 30 seconds).
+A connected source shows `waiting` until the first samples arrive, then `ok`.
+A saved feed pause still needs **Resume**.
+
+### Running the three services separately
+
+For a native core, use a terminal for each command.
+
+```sh
+make rtl-serve
 pnpm start:rtl
-# In a third terminal, the web app:
 WAVEKIT_WEB_API=http://127.0.0.1:9000 pnpm --filter @wavekit/web dev
 ```
 
-The source is `127.0.0.1:1234`, and the API stays on port 9000. WaveKit connects
-to `rtl_tcp` once and fans out IQ internally. `rtl_tcp` itself supports one
-client at a time; if you also want a desktop SDR client such as SDR++ or GQRX,
-point it at WaveKit's RTL-TCP relay on `127.0.0.1:4713` instead. Port 4713 carries binary IQ, not HTTP or WebSocket data.
+`make rtl-serve` runs `pnpm rtl:serve`. It checks USB every five seconds,
+waits quietly when unplugged and starts `rtl_tcp` again when the receiver
+returns. It recognizes Realtek USB IDs `0bda:2838` and `0bda:2832`.
+Both commands report **running** when the operating system shows that the
+`rtl_tcp` process they started owns the listening socket. This check leaves
+the single client slot free. A failed socket check is retried. If the tool
+is missing, restore it and restart. Check the waterfall for samples.
+
+With one supported radio, both commands pass index `0` to `rtl_tcp`. With
+several attached they wait before opening one. Unplug the others or set
+`RTL_TCP_DEVICE`, for example `RTL_TCP_DEVICE=1 make usb`. WaveKit passes
+your index or serial directly to `rtl_tcp`. It does not check the choice
+or remember a particular radio across replugs. Indices can change. For
+predictable results, leave only the intended dongle plugged in.
+
+For a receiver with a different USB ID that your `rtl_tcp` supports, use
+`RTL_TCP_DEVICE=YOUR_SERIAL make rtl-serve`. With an explicit index or serial,
+the standalone launcher lets `rtl_tcp` try it even when the USB check finds
+no recognized radio. Automatic selection and `make usb` still require a
+recognized radio.
+
+If another app holds the receiver, close it. WaveKit retries about every ten
+seconds when the device reports that it is busy. For other startup failures,
+check the terminal, USB permissions and the path to `rtl_tcp` (`RTL_TCP_BIN`).
+A wrapper must use `exec` so the same process owns the socket. If the program
+fails to listen within 15 seconds, fix the reported problem and restart.
+Unexpected exits get two retries at least one USB check apart. A minute of
+continuous running resets that limit. If the selected radio returns after
+those retries, WaveKit tries again even if another radio stayed plugged in.
+Adding a receiver leaves a running one alone. When several receivers were
+present at launch and one disappears, WaveKit restarts `rtl_tcp`, because only
+`rtl_tcp` knows which one it opened: expect a short cut even if the other
+receiver was unplugged. A radio the USB check does not recognize gives no sign
+of its removal. After replugging it, stop and start `make rtl-serve` again.
+
+Standalone `make rtl-serve` uses `127.0.0.1:1234` by default. The API stays on
+port 9000. WaveKit uses the single client slot on `rtl_tcp`. Point a desktop
+SDR client such as SDR++ or GQRX at WaveKit's relay on `127.0.0.1:4713`.
+Port 4713 carries binary IQ.
 
 `pnpm rtl:serve --help` lists settings. For example,
 `RTL_TCP_FREQUENCY=433920000 RTL_TCP_GAIN=30 pnpm rtl:serve` starts on
-433.92 MHz. If you change the sample rate, port, or initial frequency, update
+433.92 MHz. When running separately, if you change the rate, port or centre, update
 the corresponding source fields in your selected config as well. API tuner
 commands can retune a live source. Ctrl-C stops each foreground service.
 
@@ -118,14 +200,6 @@ its catalogue; one whose binary is missing is left out instead of
 stopping startup. Set `decoderPolicy.catalogue: false` to run only listed decoders. For audio,
 install the compatible `csdr` described below, then enable `liveDemod` in a copy
 of the config or through the web app or the live audio API.
-
-Docker Desktop runs Linux in a VM and
-[does not support direct USB passthrough](https://docs.docker.com/desktop/troubleshoot-and-support/faqs/general/).
-[OrbStack supports USB passthrough to Linux machines](https://docs.orbstack.dev/machines/),
-so a supported attached dongle can be served from Linux. Native `rtl_tcp` is
-also an optional bridge; Docker decoders can connect to a reachable source via
-`host.docker.internal`. See [Docker runtime](DOCKER-RUNTIME.md) for the normal
-container flow.
 
 ## Connect to a Raspberry Pi
 

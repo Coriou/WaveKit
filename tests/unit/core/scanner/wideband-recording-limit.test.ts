@@ -14,6 +14,7 @@ import {
 	widebandRecordingRoomCores,
 	widebandSessionCores,
 	type RecordingCpuReading,
+	WIDEBAND_EVICT_MIN_HEARD_FRAMES,
 	type WidebandTrackInput,
 } from "../../../../src/core/scanner/channel/wideband-analog-recorder.js"
 import {
@@ -27,6 +28,9 @@ import {
 import {
 	CENTRE,
 	FS,
+	LOW,
+	LOW_FS,
+	LOW_OFFSET,
 	harness,
 	input,
 	snapshot,
@@ -687,6 +691,102 @@ describe("the recorder's limit under a shrink, a shared reading and the store's 
 		at(h, "c0", 0)
 		expect(h.rec.owns("c0")).toBe(true)
 		expect(counts(h)["refused:slots"]).toBe(1)
+	})
+
+	it("a full store leaves a local shadow to record when eviction cannot admit the newcomer", async () => {
+		let elsewhere = MAX_ACTIVE_ANALOG_OPERATIONS
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			analogActive: () => elsewhere,
+		})
+		await h.feed(0.1, true)
+		at(h, "voice", 1, "rtl", SHADOW)
+		at(h, "other", -1, "rtl", SHADOW)
+		at(h, "relay", 0)
+		expect(h.rec.owns("relay")).toBe(false)
+		expect(counts(h)["refused:slots"]).toBe(1)
+		expect(h.rec.owns("voice")).toBe(true)
+		await h.feed(2.9, true, () =>
+			h.rec.track(
+				input("voice", snapshot("voice", 0, h.engine.liveEdge(), LOW)),
+			),
+		)
+		const end = h.engine.liveEdge()
+		await h.feed(0.6, false)
+		for (const [id, i] of [
+			["voice", 1],
+			["other", -1],
+			["relay", 0],
+		] as const)
+			h.rec.closed(
+				id,
+				snapshot(id, 0, end, { centreHz: CENTRE + i * LOW_OFFSET }),
+				null,
+			)
+		await h.feed(3, false)
+		expect(h.ops).toHaveLength(0)
+		elsewhere--
+		h.rec.closed("tick", snapshot("tick", end, end), null)
+		await h.pump()
+		await h.fire()
+		await h.rec.idle()
+		expect(h.ops.map(o => [o.input.observationId, o.outcome])).toEqual([
+			["voice", "finalized"],
+		])
+	}, 60_000)
+
+	it("counts a classed call still without an operation: no local shadow is evicted for nothing", () => {
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			analogActive: () => MAX_ACTIVE_ANALOG_OPERATIONS - 1,
+		})
+		at(h, "pending", 0, "b")
+		expect(h.rec.owns("pending")).toBe(true)
+		at(h, "voice", 1, "rtl", SHADOW)
+		at(h, "other", -1, "rtl", SHADOW)
+		at(h, "relay", 0)
+		expect(h.rec.owns("relay")).toBe(false)
+		expect(h.rec.owns("voice")).toBe(true)
+		expect(h.rec.owns("other")).toBe(true)
+	})
+
+	it("a call classed beside a full store keeps its slot: giving it up would not admit the newcomer", async () => {
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			source: { voice: false, ctcssHz: null, noiseSigma: 0 },
+			analogActive: () => MAX_ACTIVE_ANALOG_OPERATIONS,
+		})
+		at(h, "promoted", 1, "rtl", SHADOW)
+		at(h, "other", -1, "rtl", SHADOW)
+		const report = (extra: Partial<WidebandTrackInput>) =>
+			h.rec.track(
+				input(
+					"promoted",
+					snapshot("promoted", 0, h.engine.liveEdge(), LOW),
+					extra,
+				),
+			)
+		await h.feed(4, true, () => report(SHADOW))
+		// Classed after over 2 s of audio judged without voice, still before its first word.
+		report({ discoveryId: "d_1" })
+		const [promoted] = [
+			...(
+				h.rec as unknown as {
+					sessions: Map<string, { qualified: boolean; heard: number }>
+				}
+			).sessions.values(),
+		]
+		expect(promoted!.qualified).toBe(false)
+		expect(promoted!.heard).toBeGreaterThanOrEqual(
+			WIDEBAND_EVICT_MIN_HEARD_FRAMES,
+		)
+		at(h, "relay", 0)
+		expect(h.rec.owns("relay")).toBe(false)
+		expect(h.rec.owns("promoted")).toBe(true)
+		expect(h.rec.owns("other")).toBe(true)
 	})
 
 	it("one source at its ceiling of 6 and another at 2: a third voice on the second waits refused:slots", () => {

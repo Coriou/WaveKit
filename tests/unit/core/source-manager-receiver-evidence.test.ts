@@ -490,14 +490,19 @@ describe("actual SourceManager receiver evidence", () => {
 			const sample = evidence(m, "z").delivery.lastSampleAt
 			expect(sample).not.toBeNull()
 			expect(evidence(m, "z").delivery.state).toBe("paused")
-			vi.setSystemTime(Date.now() + 10001)
+			vi.setSystemTime(Date.now() + 30_000)
+			if (s) expect(m.getStatus("z")!.activity.state).toBe("paused")
 			state.stream.emit("drain")
+			expect(m.getStatus("z")!.activity).toMatchObject({
+				state: "waiting",
+				lastSampleAt: new Date(sample!).toISOString(),
+			})
 			const waiting = evidence(m, "z")
 			expect(waiting.delivery).toMatchObject({
 				state: "waiting",
 				lastSampleAt: sample,
 			})
-			expect(waiting.delivery.sampleAgeMs).toBeGreaterThanOrEqual(10001)
+			expect(waiting.delivery.sampleAgeMs).toBeGreaterThanOrEqual(30_000)
 			const p = provider(m)
 			expect(p.get("z")).toMatchObject({
 				ok: true,
@@ -520,7 +525,8 @@ describe("actual SourceManager receiver evidence", () => {
 					},
 				})
 			else expect(waiting.header.capture).toBe("not-applicable")
-			vi.setSystemTime(Date.now() + 10000)
+			vi.setSystemTime(Date.now() + 10_000)
+			expect(m.getStatus("z")!.activity.state).toBe("stale")
 			expect(evidence(m, "z").delivery.state).toBe("stale")
 			expect(p.get("z")).toMatchObject({
 				ok: true,

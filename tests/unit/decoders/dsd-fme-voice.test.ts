@@ -18,16 +18,14 @@ import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as fc from "fast-check"
 import pino from "pino"
+import { parse } from "yaml"
 import {
 	DsdFmeDecoder,
 	dsdFmeUdpChannels,
 	dsdFmeVoiceSlotArg,
 	type DsdFmeVoiceCallState,
 } from "../../../src/decoders/builtin/dsd-fme.js"
-import {
-	DMR_RECORDING_LINK_ENABLED,
-	pruneCallRecordings,
-} from "../../../src/decoders/builtin/call-recordings.js"
+import { pruneCallRecordings } from "../../../src/decoders/builtin/call-recordings.js"
 import type {
 	DecoderConfig,
 	DecoderOutput,
@@ -95,6 +93,35 @@ function replay(
 }
 
 describe("dsd-fme voice output arguments", () => {
+	it("enables native recording in the starter WAV example only", () => {
+		const yaml = readFileSync("config/default.yaml", "utf8")
+		const examples = yaml.match(/^#   - id: "dsd-main"\n(?:# .+\n)+/gm) ?? []
+		expect(examples).toHaveLength(2)
+		const options = examples.map(block => {
+			const [decoder] = parse(block.replace(/^# /gm, "")) as DecoderConfig[]
+			return decoder!.options
+		})
+		expect(examples[0]).toContain("explicit non-DMR mode")
+		const iqSource =
+			/^#   - id: "rtl-pi"\n(?:# .+\n)+?#       kind: "iq"\n(?:# .+\n)*?#       format: "U8_IQ"$/gm
+		expect(yaml.match(iqSource)).toHaveLength(2)
+		for (const block of examples) expect(block).toContain('sourceId: "rtl-pi"')
+		expect(args({ ...options[0], enablePerCallRecording: true })).not.toContain(
+			"-P",
+		)
+		expect(options[1]).toMatchObject({ output: "wav", mode: "ysf" })
+		expect(args(options[1]!)).toEqual([
+			"-i",
+			"/dev/stdin",
+			"-7",
+			path.resolve("./decoded_calls"),
+			"-P",
+			"-fy",
+			"-o",
+			"null",
+		])
+	})
+
 	it("streams voice with -o udp:<host>:<port>", () => {
 		const out = args({ output: "udp", udpHost: "127.0.0.1", udpPort: 40123 })
 		expect(out).toContain("udp:127.0.0.1:40123")
@@ -126,6 +153,7 @@ describe("dsd-fme voice output arguments", () => {
 
 	it("resolves a relative recording dir once, so cd + -7 cannot nest it", () => {
 		const decoder = createDecoder({
+			mode: "ysf",
 			enablePerCallRecording: true,
 			perCallRecordingDir: "./decoded_calls",
 		}) as unknown as Internals
@@ -169,6 +197,7 @@ describe("dsd-fme voice output arguments", () => {
 			output: "udp",
 			udpHost: "127.0.0.1",
 			udpPort: 40000,
+			mode: "p25",
 			enablePerCallRecording: true,
 			perCallRecordingDir: "/data/calls",
 		})
@@ -178,26 +207,62 @@ describe("dsd-fme voice output arguments", () => {
 		expect(out).toContain("udp:127.0.0.1:40000")
 	})
 
-	it("asks a DMR-only decoder for no per-call files while DMR recordings are off", () => {
+	it("writes native files only in explicit non-DMR modes for either recording option", () => {
 		for (const opts of [
 			{ enablePerCallRecording: true, perCallRecordingDir: "/data/calls" },
 			{ output: "wav", wavDir: "/data/wav" },
 		]) {
-			const dmr = args({ mode: "dmr", ...opts })
-			expect(dmr).toContain("-fs")
-			if (DMR_RECORDING_LINK_ENABLED) expect(dmr).toContain("-P")
-			else {
-				expect(dmr).not.toContain("-P")
-				expect(dmr).not.toContain("-7")
+			for (const mode of ["auto", "dmr", undefined, "invalid"]) {
+				const out = args({ mode, ...opts })
+				expect(out).toContain(mode === "dmr" ? "-fs" : "-fa")
+				expect(out).not.toContain("-7")
+				expect(out).not.toContain("-P")
 			}
-			// Auto and every non-DMR mode still record per call.
-			for (const mode of ["auto", "p25", "nxdn", "ysf", "dstar", "dpmr"])
+			for (const mode of ["p25", "nxdn", "ysf", "dstar", "dpmr"])
 				expect(args({ mode, ...opts })).toContain("-P")
 		}
 	})
 
+	it.each(["auto", "dmr", "p25", "ysf"])(
+		"filters grouped extraArgs for %s without scanning their values",
+		mode => {
+			const safe = ["-g7", "-Gprofiles.csv", "-GParis.csv", "-qg7"]
+			const direct = ["-7", "dir", "-P", "-fa", "-7dir", "-f", "a"]
+			const grouped = ["-q7", "other", "-qf", "a", "-qP", "-qfa"]
+			const extraArgs = [...direct, ...grouped, ...safe]
+			const expected = [...args({ mode }), "-q", "-q", "-q", "-q", ...safe]
+			expect(args({ mode, extraArgs })).toEqual(expected)
+			// "--" as a value of -g does not end the options; a real terminator does
+			expect(args({ mode, extraArgs: ["-g", "--", "-P"] })).toEqual([
+				...args({ mode }),
+				"-g",
+				"--",
+			])
+			expect(args({ mode, extraArgs: ["--", "-P"] })).toEqual([
+				...args({ mode }),
+				"--",
+				"-P",
+			])
+		},
+	)
+
+	it.each(["auto", "dmr"])(
+		"%s still creates and runs in the recording directory, without the per-call flags",
+		mode => {
+			const command = (
+				createDecoder({
+					mode,
+					enablePerCallRecording: true,
+					perCallRecordingDir: "/data/calls",
+				}) as unknown as Internals
+			).buildPipelineCommand()
+			expect(command).toContain("mkdir -p /data/calls && cd /data/calls")
+			expect(command).not.toContain("-P")
+		},
+	)
+
 	it('maps the legacy output "wav" to per-call files in wavDir with no live audio', () => {
-		const out = args({ output: "wav", wavDir: "/data/wav" })
+		const out = args({ mode: "ysf", output: "wav", wavDir: "/data/wav" })
 		const at = out.indexOf("-7")
 		expect(out.slice(at, at + 3)).toEqual(["-7", "/data/wav", "-P"])
 		expect(out[out.indexOf("-o") + 1]).toBe("null")
@@ -205,6 +270,7 @@ describe("dsd-fme voice output arguments", () => {
 		expect(
 			(
 				createDecoder({
+					mode: "ysf",
 					output: "wav",
 					wavDir: "/data/wav",
 				}) as unknown as Internals

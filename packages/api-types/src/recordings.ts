@@ -1,3 +1,4 @@
+import type { RecordingChangePayload } from "./activity.js"
 import { DISCOVERY_NEAR_MAX_TOLERANCE_HZ } from "./scanner.js"
 
 /**
@@ -108,8 +109,18 @@ export const RECORDING_SPEECH: readonly RecordingSpeech[] = Object.freeze([
 	"unchecked",
 ])
 
+/** From the linked Activity record, only when measured and still available. */
+export type RecordingMeasurements = Pick<
+	RecordingChangePayload,
+	"content" | "signal"
+> & {
+	/** From an exactly bound digital call's clear end row. */
+	frequencyHz?: number | null
+	startedAt?: string | null
+}
+
 /** WG8 req 4.3: one recording. Every field is derived; nothing is guessed. */
-export interface RecordingInventoryItem {
+export interface RecordingInventoryItem extends RecordingMeasurements {
 	id: string
 	kind: RecordingInventoryKind
 	/**
@@ -131,7 +142,7 @@ export interface RecordingInventoryItem {
 	talkgroup: string | null
 	/** Decimal digits only, else null. */
 	source: string | null
-	/** Known only for scanner recordings (the discovery's centre); never guessed. */
+	/** Scanner discovery centre or bound digital call's channel at start. Null when unknown. */
 	frequencyHz: number | null
 	/**
 	 * WG9 req 2.2: the recording is kept (protected from every deletion owner). Absent from cores
@@ -170,8 +181,8 @@ export interface RecordingInventoryItem {
 	/** The number of listed files of that observation (null with `part`). */
 	parts?: number | null
 	/**
-	 * When the file's audio starts (ISO-8601 UTC): a scanner analog file's first sample, from its
-	 * receipt. Null when unknown (other kinds, older files). Absent from older cores.
+	 * UTC start (ISO-8601) of a bound digital call or a scanner analog file's first sample.
+	 * Null when unknown. Absent from older cores.
 	 */
 	startedAt?: string | null
 	/**
@@ -290,11 +301,36 @@ export interface RecordingFacts {
 	moreTxIds?: string[] | undefined
 }
 
+export type RecordingSort = "date" | "frequency" | "duration"
+export type RecordingGroupSort = "latest" | "count" | "frequency"
+
+/** All matching recordings on one channel, including a separate null-frequency group. */
+export interface RecordingFrequencyGroup {
+	frequencyHz: number | null
+	name: string | null
+	count: number
+	analog: number
+	digital: number
+	data: number
+	kept: number
+	/** Sum of known lengths. */
+	durationMs: number
+	unknownDurations: number
+	/** Latest modifiedAt. */
+	latest: string
+}
+
 /**
  * WG8 req 4.4: GET /api/recordings query (query-string values arrive as strings). Every filter
  * narrows the listing and `matched`; none changes `counts`.
  */
 export interface RecordingInventoryQuery {
+	/** Request a page of groups instead of individual recordings. */
+	groupBy?: "frequency"
+	/** One group from a frequency summary, or "unknown" for its null group. */
+	groupHz?: number | string
+	/** Rows default to date, groups to latest. */
+	sort?: RecordingSort | RecordingGroupSort
 	limit?: number
 	cursor?: string
 	kind?: RecordingInventoryKind
@@ -316,7 +352,7 @@ export interface RecordingInventoryQuery {
 	minHz?: number | string
 	maxHz?: number | string
 	/**
-	 * Recordings of this channel: `frequencyHz` (the owning discovery's, the channel frequency)
+	 * Recordings of this channel with `frequencyHz`
 	 * equal to it, integer Hz. Not with `nearHz`.
 	 */
 	channelHz?: number | string
@@ -347,8 +383,12 @@ export interface RecordingInventoryCounts {
 	copiesTotal?: number
 }
 
-/** WG8 req 4.4: GET /api/recordings 200 body. Newest `modifiedAt` first, ties by id. */
+/** WG8 req 4.4: GET /api/recordings 200 body. By default newest `modifiedAt` first, ties by id. */
 export interface RecordingInventoryPage {
+	/** Only with groupBy=frequency. items is empty and nextCursor pages through groups. */
+	groups?: RecordingFrequencyGroup[]
+	/** Total matching groups across pages. matched still counts recordings. */
+	matchedGroups?: number
 	items: RecordingInventoryItem[]
 	nextCursor: string | null
 	/** Files in the catalogue this page comes from (at most RECORDINGS_CATALOGUE_MAX). */

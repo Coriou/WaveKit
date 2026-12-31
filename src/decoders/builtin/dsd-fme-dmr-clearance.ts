@@ -512,6 +512,12 @@ export class DmrClearance {
 			if (lane.call?.callId === callId) lane.call = undefined
 	}
 
+	/** A provisional end can lose clearance, never gain it. */
+	restrictEnd(callId: string, trust: "unknown" | "encrypted"): void {
+		const closing = this.closing.get(callId)
+		if (closing?.trust === "clear") closing.trust = trust
+	}
+
 	/** Release a suppressed call, an emitted end, or a finished recording lookup. */
 	ended(callId: string): void {
 		const closing = this.closing.get(callId)

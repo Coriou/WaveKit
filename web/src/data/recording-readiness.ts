@@ -20,7 +20,7 @@ import { RECORDINGS_IN_PROGRESS_MS } from "@wavekit/api-types"
 
 import { Store } from "./store.ts"
 
-/** From the row's end to a served file: the core's quiet time plus its catalogue's pass. */
+/** From the call end or scanner keep to a served file. */
 export const RECORDING_SETTLE_MS = RECORDINGS_IN_PROGRESS_MS + 2_000
 /** How long past its settle time a just-linked file's refused fetch is tried again. */
 export const RECORDING_SETTLE_GRACE_MS = 20_000
@@ -51,12 +51,12 @@ interface Sighting {
 }
 
 /**
- * How long until a link on a row produced at `producedAt` can be served, seen at `now`: 0 when already
+ * How long until a link created at `linkedAt` can be served, seen at `now`: 0 when already
  * past (or the time is unreadable), never more than RECORDING_SETTLE_MS (a core clock ahead of this one
  * cannot hold it longer).
  */
-export function settleDelay(producedAt: string, now: number): number {
-	const at = Date.parse(producedAt)
+export function settleDelay(linkedAt: string, now: number): number {
+	const at = Date.parse(linkedAt)
 	if (!Number.isFinite(at)) return 0
 	const age = Math.max(0, now - at)
 	return Math.max(0, RECORDING_SETTLE_MS - age)
@@ -95,7 +95,10 @@ export class RecordingReadiness {
 			// a link added to a row seen before without one: found just now
 			const late = this.unlinked.delete(item.eventId)
 			if (this.seen.has(id)) continue
-			const delay = settleDelay(item.producedAt, now)
+			// A scanner row dates the signal onset. Its file was kept at receipt.
+			const linkedAt =
+				item.kind === "recording-change" ? item.receivedAt : item.producedAt
+			const delay = settleDelay(linkedAt, now)
 			const readyAt = now + delay
 			const fresh = live || late
 			this.remember(id, {

@@ -10,7 +10,11 @@ import type {
 	DecodeField,
 } from "@wavekit/api-types"
 
-import { fieldText, rowView } from "../activity/rows.ts"
+import {
+	evidenceOfRow,
+	knownRecordingName,
+} from "../../data/recording-names.ts"
+import { analogText, fieldText, rowView } from "../activity/rows.ts"
 import { clockText } from "../display.ts"
 import { formatMHz } from "../format.ts"
 import { messageView } from "../messages/card.ts"
@@ -34,7 +38,7 @@ export interface EarlierRow {
 
 export interface NowView {
 	kind: NowKind
-	/** Header protocol ("POCSAG 1200", "NFM voice"); null keeps the card's own. */
+	/** Header protocol ("POCSAG 1200", "NFM"); null keeps the card's own. */
 	protocol: string | null
 	/** Small label over the block ("Last transmission", "Vessels in range"). */
 	eyebrow: string | null
@@ -158,7 +162,9 @@ function fieldOf(s: ActivitySummary, keys: readonly string[]) {
 }
 
 function durationMs(s: ActivitySummary): number | null {
-	const ms = fieldOf(s, ["durationMs"])?.value
+	// a recording: the detected signal's length before the file's
+	const ms =
+		fieldOf(s, ["signalDurationMs"])?.value ?? fieldOf(s, ["durationMs"])?.value
 	if (typeof ms === "number") return ms
 	const secs = fieldOf(s, ["duration", "durationS"])?.value
 	return typeof secs === "number" ? secs * 1000 : null
@@ -201,6 +207,13 @@ function said(value: string, text: string): boolean {
 	return value === "" || text.toLowerCase().includes(value.toLowerCase())
 }
 
+/** What a transmission's recording is known to hold ("FM voice", "Digital signal"); null when nothing says. */
+function heldText(s: ActivitySummary): string | null {
+	return s.recording
+		? knownRecordingName(s.recording.id, evidenceOfRow(s))
+		: null
+}
+
 function earlierRow(s: ActivitySummary): EarlierRow {
 	const row = rowView(s)
 	const ms = durationMs(s)
@@ -210,7 +223,7 @@ function earlierRow(s: ActivitySummary): EarlierRow {
 				? clock(ms)
 				: ""
 			: (row.readings ?? row.message ?? "")
-	const a = isTransmission(s) ? "Transmission" : row.title
+	const a = isTransmission(s) ? (heldText(s) ?? "Transmission") : row.title
 	const first = b.split(" · ")[0] ?? ""
 	return {
 		id: s.eventId,
@@ -282,7 +295,7 @@ function sameChannel(a: number | null, b: number | null): boolean {
 interface Part {
 	row: ActivitySummary
 	link: ActivityRecordingLink
-	/** When the file was kept (the row's producedAt). */
+	/** Activity receives the row when the scanner keeps the file. */
 	kept: number
 	/** The file's audio length. */
 	len: number
@@ -303,7 +316,7 @@ function partOf(row: ActivitySummary, link: ActivityRecordingLink): Part {
 	return {
 		row,
 		link,
-		kept: Date.parse(row.producedAt),
+		kept: Date.parse(row.receivedAt),
 		len: link.durationMs ?? durationMs(row) ?? 0,
 		start: Number.isFinite(start) ? start : null,
 	}
@@ -535,7 +548,8 @@ export function nowView(input: NowInput): NowView {
 		const ms = durationMs(latest)
 		const transcript = transcriptOf(latest)
 		const tone = toneChip(latest)
-		const big = input.channelName ?? "Analog voice"
+		const what = analogText(latest)
+		const big = input.channelName ?? what ?? "Transmission"
 		return {
 			...EMPTY,
 			...base,
@@ -550,7 +564,7 @@ export function nowView(input: NowInput): NowView {
 			quote: transcript !== null,
 			chips: tone ? [tone] : [],
 			quiet: `Quiet · last heard ${ago}`,
-			shortId: `${view.protocol} · ${big}`,
+			shortId: view.protocol === big ? big : `${view.protocol} · ${big}`,
 		}
 	}
 

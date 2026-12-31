@@ -16,6 +16,10 @@
 import { EventEmitter } from "node:events"
 import type * as http from "node:http"
 import { createServer } from "node:http"
+import {
+	LegacyBrowserPolicy,
+	LEGACY_BROWSER_DENIAL,
+} from "../access/legacy-browser.js"
 import { WaveKitError } from "../utils/errors.js"
 import { NodeHttpAccessAdapter } from "../access/node-http-adapter.js"
 import type { NodeHttpAccessOptions } from "../access/node-http-adapter.js"
@@ -394,6 +398,7 @@ export class AudioHttpServer {
 		resolve: (req: http.IncomingMessage) => AudioRoute | null,
 		onError: (err: Error) => void,
 		access?: NodeHttpAccessOptions,
+		private readonly legacyPolicy = new LegacyBrowserPolicy(),
 	) {
 		this.log = log
 		this.label = label
@@ -473,9 +478,17 @@ export class AudioHttpServer {
 	private handle(req: http.IncomingMessage, res: http.ServerResponse): void {
 		if (this.access)
 			res.setHeader("Access-Control-Expose-Headers", "Retry-After")
-		// Legacy (no access adapter) only: credential-free wildcard CORS on every
-		// response. Protected listeners never reach this branch (fail closed).
-		else res.setHeader("Access-Control-Allow-Origin", "*")
+		else {
+			res.setHeader("Vary", "Origin")
+			const origin = this.legacyPolicy.allowedOrigin(req.rawHeaders)
+			if (origin === null) {
+				res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" })
+				res.end(LEGACY_BROWSER_DENIAL)
+				return
+			}
+			if (origin !== undefined)
+				res.setHeader("Access-Control-Allow-Origin", origin)
+		}
 		const context = this.access?.admit(req, res)
 		if (this.access && !context) return
 		if (this.admissionStopped) {

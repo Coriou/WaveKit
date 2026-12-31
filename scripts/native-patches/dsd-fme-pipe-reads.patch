@@ -1,0 +1,72 @@
+diff --git a/include/dsd.h b/include/dsd.h
+--- a/include/dsd.h
++++ b/include/dsd.h
+@@ -291,6 +291,9 @@
+   int audio_in_fd;
+   SNDFILE *audio_in_file;
+   SF_INFO *audio_in_file_info;
++  int stdin_pipe;
++  short stdin_samples[128];
++  int stdin_next, stdin_count;
+
+   uint32_t rtlsdr_center_freq;
+   int rtlsdr_ppm_error;
+diff --git a/src/dsd_audio.c b/src/dsd_audio.c
+--- a/src/dsd_audio.c
++++ b/src/dsd_audio.c
+@@ -846,6 +846,13 @@
+ void
+ openAudioInDevice (dsd_opts * opts)
+ {
++  // WaveKit is the only reader of this pipe. Leave interactive inputs alone.
++  struct stat st;
++  opts->stdin_pipe = !opts->use_ncurses_terminal &&
++    strcmp(opts->audio_in_dev, "/dev/stdin") == 0 &&
++    fstat(STDIN_FILENO, &st) == 0 && S_ISFIFO(st.st_mode);
++  opts->stdin_next = opts->stdin_count = 0;
++
+   char * extension;
+   const char ch = '.';
+   extension = strrchr(opts->audio_in_dev, ch); //return extension if this is a .wav or .bin file
+diff --git a/src/dsd_symbol.c b/src/dsd_symbol.c
+--- a/src/dsd_symbol.c
++++ b/src/dsd_symbol.c
+@@ -17,6 +17,29 @@
+
+ #include "dsd.h"
+
++// libsndfile waits for the requested number of shorts. Ask only for
++// complete samples already queued, or the original one on empty/split input.
++static sf_count_t
++readPipeSample (dsd_opts *opts, short *sample)
++{
++  if (opts->stdin_next == opts->stdin_count)
++  {
++    int bytes = 0;
++    if (ioctl(STDIN_FILENO, FIONREAD, &bytes) < 0 || bytes < 2)
++      return sf_read_short(opts->audio_in_file, sample, 1);
++
++    const int capacity = sizeof(opts->stdin_samples) / sizeof(short);
++    int n = bytes / 2;
++    if (n > capacity) n = capacity;
++    sf_count_t got = sf_read_short(opts->audio_in_file, opts->stdin_samples, n);
++    if (got <= 0) return got;
++    opts->stdin_next = 0;
++    opts->stdin_count = got;
++  }
++  *sample = opts->stdin_samples[opts->stdin_next++];
++  return 1;
++}
++
+ int
+ getSymbol (dsd_opts * opts, dsd_state * state, int have_sync)
+ {
+@@ -106,6 +129,7 @@
+       //since we can not worry about getch/stdin conflict
+       else if (opts->audio_in_type == 2)
+       {
+-        result = sf_read_short(opts->audio_in_file, &sample, 1);
++        result = opts->stdin_pipe ? readPipeSample(opts, &sample) :
++          sf_read_short(opts->audio_in_file, &sample, 1);
+         if(result == 0)
+         {

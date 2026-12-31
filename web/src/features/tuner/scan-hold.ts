@@ -323,14 +323,16 @@ export async function resumeWithConsent({
 }
 
 /**
- * Whether Resume can do anything. Two waits have no button: another scan holds the receiver (preempted-job, which
- * carries on when that scan ends) or the source is gone (source-down, which waits for it: a dropout's return carries on,
+ * Whether Resume can do anything. Two waits have no button: another scan holds the receiver (preempted-job with a
+ * preemptedBy: it carries on when that scan ends, unless someone tuned meanwhile, and then has a button) or the source is gone (source-down, which waits for it: a dropout's return carries on,
  * and a feed resumed plainly by hand moves it to resumed-without-retune, which has a button).
  */
-export function scanResumable(job: Pick<ScanJob, "state" | "reason">): boolean {
+export function scanResumable(
+	job: Pick<ScanJob, "state" | "reason" | "preemptedBy">,
+): boolean {
 	return (
 		job.state === "paused" &&
-		job.reason !== "preempted-job" &&
+		!(job.reason === "preempted-job" && job.preemptedBy) &&
 		job.reason !== "source-down"
 	)
 }
@@ -468,7 +470,9 @@ export function holdRowModel(input: HoldRowInput): HoldRowModel {
 				]
 				break
 			}
-			switch (job.reason) {
+			// The scan that held the receiver is gone and this one was not handed it: an ordinary paused scan.
+			const released = job.reason === "preempted-job" && !job.preemptedBy
+			switch (released ? null : job.reason) {
 				case "preempted-operator":
 				case "preempted-relay": {
 					// "Scan paused · you tuned · resumes in 42 s": Stay here keeps it paused, Resume now takes it back.

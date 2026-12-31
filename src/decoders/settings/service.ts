@@ -70,6 +70,7 @@ function optionValue(
 export async function openDecoderSettingsService(
 	// The frozen service options type lacks the live applyDecoderMode dependency.
 	options: DecoderSettingsServiceOptions & {
+		readOnly?: boolean
 		applyDecoderMode?: (id: string, mode: DecoderMode) => Promise<void>
 	},
 ): Promise<OpenedDecoderSettingsService> {
@@ -77,6 +78,7 @@ export async function openDecoderSettingsService(
 	const now = options.now ?? Date.now
 	const store = await openDecoderSettingsStore({
 		stateDir: options.stateDir,
+		readOnly: options.readOnly === true,
 		logger: options.logger,
 		now,
 	})
@@ -151,6 +153,9 @@ export async function openDecoderSettingsService(
 	): DecoderSettingsView =>
 		buildDecoderSettingsView({
 			config,
+			channelListPatchable: manager?.channelListRefusal
+				? manager.channelListRefusal(id) === null
+				: undefined,
 			override: applied.get(id),
 			overrideIgnored: storedRetyped(id, config),
 			revision: store.revision(),

@@ -48,7 +48,7 @@ export interface AccessStoreState {
 	session: AccessSessionDto | null
 	/**
 	 * This browser was paired and its session ended without a sign-out here: it expired, or was
-	 * signed out from another device. The pairing prompt then says "Session expired, pair again".
+	 * signed out from another device. The pairing page then says "Pair this browser again".
 	 */
 	sessionExpired?: boolean
 }
@@ -62,8 +62,7 @@ export function refreshDelayMs(expiresAt: number, now: number): number {
 export const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000
 /**
  * Launch and focus refresh the session once less than this is left: the lifetime less one day, so 29 days.
- * A refresh gives a full 30 days again, so a browser used daily refreshes at most once a day of use and its
- * session never runs out (the timer below only fires while the page stays open for half the time left).
+ * The timer also asks halfway through the remaining lifetime while the page stays open.
  */
 export const SESSION_REFRESH_BELOW_MS =
 	SESSION_LIFETIME_MS - 24 * 60 * 60 * 1000
@@ -144,23 +143,27 @@ export interface DataLayer {
 	 * page's address) it asks again with a growing wait (up to START_RETRY_MAX_MS) and loads the
 	 * stores once it answers, so a page opened during a core restart does not stay empty.
 	 */
-	start(): Promise<void>
-	/** Pairs this browser with a one-time code, then reconnects and reloads. Rejects with an ApiError. */
+	start(load?: () => Promise<void>): Promise<void>
+	/** Redeems a one-time code and reloads the page. Rejects with an ApiError. */
 	pair(input: {
 		code: string
 		name?: string
 		kind?: AccessDeviceKind
 	}): Promise<void>
-	/** Ends this browser's session (read-only until paired again). */
+	/** Ends this browser's session. */
 	logout(): Promise<void>
 	/** Settings › Devices: the remembered devices (a browser session only); loads on first load(). */
 	devices: AccessDevicesStore
-	/** Signs out every remembered device, this browser too (read-only until paired again). */
+	/** Signs out every remembered device, this browser too. */
 	revokeAllDevices(): Promise<void>
 	dispose(): void
 }
 
 export interface DataLayerOptions {
+	/** Close local audio before clearing access. True if the browser was handed a download. */
+	onSessionEnd?: () => boolean
+	/** Leave this document once, after a confirmed change of session. */
+	reload?: (paired: boolean) => void
 	baseUrl?: string
 	wsUrl?: string
 	fetch?: FetchLike
@@ -234,6 +237,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 				: document
 			: options.visibilityTarget
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null
+	let pairTimer: ReturnType<typeof setInterval> | undefined
 	// bumped on every session change: a refresh answer for an older session (signed out, replaced) is dropped
 	let generation = 0
 	let startTimer: ReturnType<typeof setTimeout> | null = null
@@ -255,37 +259,40 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 			return false
 		}
 	}
-	/** `ended`: the session ended by itself (expired, or signed out elsewhere), not by a sign-out here. */
-	const setSession = (session: AccessSessionDto | null, ended = false) => {
-		if (refreshTimer) clearTimeout(refreshTimer)
-		refreshTimer = null
-		generation += 1
-		// an answer that arrives after dispose() must not arm a refresh on a layer nobody holds
-		if (disposed) return
-		access.set({
-			...access.get(),
-			session,
-			sessionExpired: session === null && ended,
-		})
-		if (session === null) {
+	let leaving = false
+	const reload = (paired: boolean) => {
+		if (disposed || leaving) return
+		leaving = true
+		if (!paired) {
+			const saving = options.onSessionEnd?.()
+			if (refreshTimer) clearTimeout(refreshTimer)
+			events.disconnect()
 			devices.clear()
-			// what this browser saw as just linked belongs to the session that ended
 			recordingReadiness.reset()
-			if (!ended) remember(null)
-			return
+			access.set({ access: null, session: null, error: "Retrying" })
+			// A download link has no completion event. Give the browser time to take the blob.
+			if (saving) {
+				startTimer = setTimeout(() => options.reload?.(false), 2_000)
+				return
+			}
 		}
+		options.reload?.(paired)
+	}
+	const setSession = (session: AccessSessionDto) => {
+		if (disposed || leaving) return
+		if (refreshTimer) clearTimeout(refreshTimer)
+		if (access.get().session !== session)
+			access.update(s => ({ ...s, session }))
 		remember(session)
-		const armed = generation
+		const armed = ++generation
 		refreshTimer = setTimeout(
 			() => {
 				api.refreshSession().then(
 					next => {
 						if (generation === armed) setSession(next)
 					},
-					(error: unknown) => {
-						// 401 already cleared the session (onSessionLost); a network error retries later
-						if (isApiError(error) && error.status === 401) return
-						if (generation === armed) setSession(access.get().session)
+					() => {
+						if (generation === armed) setSession(session)
 					},
 				)
 			},
@@ -295,7 +302,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 	/** Launch, focus and the tab shown again: refresh a session with less than 29 days left, at most once an hour. */
 	const refreshIfDue = () => {
 		const session = access.get().session
-		if (disposed || refreshing || session === null) return
+		if (disposed || leaving || refreshing || session === null) return
 		if (!shouldRefreshSession(session.expiresAt, now(), lastRefreshAt)) return
 		lastRefreshAt = now()
 		refreshing = true
@@ -306,20 +313,54 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 				if (generation === asked) setSession(next)
 			},
 			() => {
-				// 401 already cleared the session (onSessionLost); otherwise the old one stands, asked again in an hour
+				// A 401 triggers a session check. Otherwise try again in an hour.
 				refreshing = false
 			},
 		)
 	}
-	const onFocus = () => refreshIfDue()
+	// A refused read or a closed socket alone cannot tell us whether the cookie still works.
+	// Only a change from the session state established at startup calls for a new document.
+	let checking = false
+	const checkSession = async () => {
+		const { access: state, session } = access.get()
+		if (disposed || leaving || checking || state?.mode !== "protected") return
+		if (startTimer) clearTimeout(startTimer)
+		checking = true
+		try {
+			const current = await api.getSession()
+			if ((current === null) !== (session === null)) reload(current !== null)
+		} catch (error) {
+			if (isApiError(error) && error.status === 404) {
+				const next = await api.bootstrap().catch(() => null)
+				if (next?.mode === "legacy") {
+					// Leave Pair directly, but close a paired tab's audio and socket first.
+					api.setCsrfToken(null)
+					reload(session === null)
+					return
+				}
+			}
+			// A refused request may have cleared the token. Check again even if the socket stays open.
+			if (session && !disposed && !leaving)
+				startTimer = setTimeout(() => void checkSession(), START_RETRY_MAX_MS)
+		} finally {
+			checking = false
+		}
+	}
+	const onFocus = () => {
+		void checkSession()
+		refreshIfDue()
+	}
 	const onVisibility = () => {
-		if (visibilityTarget?.visibilityState === "visible") refreshIfDue()
+		if (visibilityTarget?.visibilityState === "visible") onFocus()
 	}
 	focusTarget?.addEventListener("focus", onFocus)
 	visibilityTarget?.addEventListener("visibilitychange", onVisibility)
-	const offSessionLost = api.onSessionLost(() => setSession(null, true))
+	const offSessionLost = api.onSessionLost(() => void checkSession())
 	const connection = new Store<ConnectionState>(events.state)
-	const offState = events.onState(state => connection.set(state))
+	const offState = events.onState(state => {
+		connection.set(state)
+		if (state === "closed") void checkSession()
+	})
 	const tuner = new TunerStore(api, events)
 	const receiver = new ReceiverStore(api, events, {
 		tunerState: id => tuner.get().bySource[id],
@@ -358,36 +399,19 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 		fleets: createFleets(api, events),
 		coverage: new CoverageStore(api),
 		trailHistory: new TrailHistoryStore(api, events),
-		async start() {
-			const answered = await readAccess()
-			events.connect()
-			// before the stores load: against a core that is down their requests can take long to fail
-			if (!answered) retryStart(0)
-			await loadAll()
-		},
+		start,
 		async pair(input) {
-			setSession(await api.pair(input))
-			// a new pairing starts from what its reload reads
-			recordingReadiness.reset()
-			// the socket opened before pairing had no cookie: reopen it, then reload with the session
-			events.disconnect()
-			events.connect()
-			await loadAll()
+			await api.pair(input)
+			reload(true)
 		},
 		async logout() {
-			try {
-				await api.logout()
-			} finally {
-				setSession(null)
-			}
+			await api.logout()
+			signedOut()
 		},
 		devices,
 		async revokeAllDevices() {
-			try {
-				await api.revokeAllDevices()
-			} finally {
-				setSession(null)
-			}
+			await api.revokeAllDevices()
+			signedOut()
 		},
 		dispose() {
 			disposed = true
@@ -396,6 +420,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 			focusTarget?.removeEventListener("focus", onFocus)
 			visibilityTarget?.removeEventListener("visibilitychange", onVisibility)
 			if (refreshTimer) clearTimeout(refreshTimer)
+			clearInterval(pairTimer)
 			if (startTimer) clearTimeout(startTimer)
 			layer.sources.dispose()
 			layer.tuner.dispose()
@@ -415,56 +440,51 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 			events.disconnect()
 		},
 	}
-	/** Reads the access mode and this browser's session; false when the core gave no usable answer. */
-	async function readAccess(): Promise<boolean> {
+	function signedOut() {
+		remember(null)
+		reload(false)
+	}
+
+	async function start(load?: () => Promise<void>, attempt = 0): Promise<void> {
 		try {
 			const state = await api.bootstrap()
-			access.set({ access: state, error: null, code: null, session: null })
-			if (
-				state.mode === "protected" &&
-				state.bootstrap.access.sessionAvailable
-			) {
-				const session = await api.getSession()
-				// no session, yet this browser was paired: it expired (or was signed out from another device)
-				setSession(session, session === null && wasPaired())
+			const session = state.mode === "protected" ? await api.getSession() : null
+			if (disposed) return
+			access.set({
+				access: state,
+				error: null,
+				code: null,
+				session,
+				sessionExpired: state.mode === "protected" && !session && wasPaired(),
+			})
+			if (state.mode === "protected" && !session) {
+				pairTimer = setInterval(() => void checkSession(), 30_000)
+				return
+			}
+			if (session) {
+				setSession(session)
 				refreshIfDue()
 			}
-			return true
 		} catch (error) {
+			if (disposed) return
 			access.set({
 				access: null,
 				error: errorMessage(error),
 				code: isApiError(error) && error.status !== 0 ? error.code : null,
 				session: null,
 			})
-			return false
+			startTimer = setTimeout(
+				() => void start(load, attempt + 1),
+				backoffDelay(
+					attempt,
+					START_RETRY_BASE_MS,
+					START_RETRY_MAX_MS,
+					Math.random,
+				),
+			)
+			return
 		}
-	}
-	/** Asks again after the backoff; once the core answers, the stores load as at a first start. */
-	function retryStart(attempt: number): void {
-		if (disposed) return
-		startTimer = setTimeout(
-			() => {
-				startTimer = null
-				void readAccess().then(answered => {
-					if (disposed) return
-					if (!answered) {
-						retryStart(attempt + 1)
-						return
-					}
-					// the event socket has been retrying by itself all along: only the stores are due
-					void loadAll()
-				})
-			},
-			backoffDelay(
-				attempt,
-				START_RETRY_BASE_MS,
-				START_RETRY_MAX_MS,
-				Math.random,
-			),
-		)
-	}
-	async function loadAll(): Promise<void> {
+		events.connect()
 		await Promise.all([
 			layer.sources.load(),
 			layer.tuner.load(),
@@ -477,6 +497,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 			layer.station.load(),
 			layer.decoderSettings.loadTypes(),
 			layer.spectrumLimits.load(),
+			load?.(),
 		])
 	}
 	return layer

@@ -41,7 +41,20 @@ export function followDisplay(
 }
 
 export function createServices(options: DataLayerOptions = {}): AppServices {
-	const data = createDataLayer(options)
+	const data = createDataLayer({
+		...options,
+		onSessionEnd(): boolean {
+			try {
+				return listen.endRecording()
+			} catch {
+				// Even a blocked download must let the protected page close.
+				return false
+			} finally {
+				listen.dispose()
+				playback.dispose()
+			}
+		},
+	})
 	// before the first source rows, so every feed they carry is remembered whatever renders first
 	feedControllerFor(data)
 	// the plotted source (also the island's, palette's and P key's receiver) follows the rows from the start
@@ -68,9 +81,7 @@ export function createServices(options: DataLayerOptions = {}): AppServices {
 		decoders,
 		activity,
 		tuned,
-		async start() {
-			await Promise.all([data.start(), decoders.load()])
-		},
+		start: () => data.start(() => decoders.load()),
 		dispose() {
 			offDisplay()
 			playback.dispose()
@@ -80,5 +91,21 @@ export function createServices(options: DataLayerOptions = {}): AppServices {
 			decoders.dispose()
 			data.dispose()
 		},
+	}
+}
+
+/** Bound automatic navigation even if session answers alternate across documents.
+ * Preserve the tab's history state, which survives a reload without site storage. */
+export function reloadForSession(paired: boolean): boolean {
+	try {
+		const state = history.state as { sessionReloads?: boolean[] } | null
+		const seen = navigator.userActivation?.hasBeenActive
+			? []
+			: (state?.sessionReloads ?? [])
+		if (seen.includes(paired)) return false
+		history.replaceState({ ...state, sessionReloads: [...seen, paired] }, "")
+		return true
+	} catch {
+		return false
 	}
 }

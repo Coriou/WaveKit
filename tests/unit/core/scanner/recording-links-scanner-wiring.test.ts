@@ -90,6 +90,7 @@ async function scene(discardDuringHold: boolean) {
 		// A file is listed once quiet for 10 s (wall clock): read the catalogue a minute ahead.
 		now: () => Date.now() + 60_000,
 		activityEventId: key => links?.activityEventId(key) ?? null,
+		recordingMeasurements: key => links?.recordingMeasurements(key),
 	})
 	stops.push(() => inventory.close?.())
 	const unwire = wireRecordingCatalogue({ inventory, scanner: w.service })
@@ -111,10 +112,15 @@ async function scene(discardDuringHold: boolean) {
 		class: "fsk4-12k5",
 		analogVoice: () => false,
 	})
+	const reportWaits: number[] = []
 	const graces: number[] = []
 	const timer = rec.deps.timer
 	if (timer === undefined) throw new Error("the settled harness sets the timer")
 	rec.deps.timer = (ms, run) => {
+		if (ms <= 2000) {
+			reportWaits.push(ms)
+			return timer(ms, run)
+		}
 		graces.push(ms)
 		if (discardDuringHold) {
 			// While the file is held, a pager decode of its own signal lands (it cites no
@@ -139,6 +145,12 @@ async function scene(discardDuringHold: boolean) {
 		resume: { autoAfterIdleMs: null },
 	} as never)
 	await w.advance(END_MS + SETTLED_MS)
+	expect(reportWaits).toEqual([500])
+	// The last report covers 500 ms beyond the cut. At 9 s the
+	// remaining wait still has the hop's 50 ms settle left to run.
+	expect(graces).toEqual([])
+	expect(rec.held.size).toBe(0)
+	await w.advance(50)
 	expect(graces).toEqual([LATE_VERDICT_GRACE_MS])
 	expect(rec.held.size).toBe(1)
 	// Held: nothing kept, nothing in Activity.
@@ -196,7 +208,10 @@ describe("a scanner analog recording to a playable recording and back", () => {
 		const owner = w.service.recordingFolderDiscovery(folder)
 		expect(owner).toBeDefined()
 		const channelHz = Math.round(owner?.frequencyHz ?? 0)
-		expect(row.title).toBe("FM voice")
+		// The fixture is a bank of modulated tones. Its keep alone proves no speech.
+		const content = row.fields.find(f => f.key === "content")?.value
+		expect(["speech", "unknown"]).toContain(content)
+		expect(row.title).toBe(content === "speech" ? "FM voice" : "FM transmission")
 		expect(row.channel).toEqual({
 			discoveryId: owner?.id,
 			frequencyHz: channelHz,
@@ -209,6 +224,20 @@ describe("a scanner analog recording to a playable recording and back", () => {
 		// The measured centre stays in the record.
 		expect(payload?.frequencyHz).toBeTypeOf("number")
 		expect(payload?.channel).toEqual(row.channel)
+		expect(payload?.content).toBe(content)
+		expect(item.content).toBe(payload?.content)
+		expect(item.signal).toEqual(payload?.signal)
+		expect(payload?.signal?.startedAt).toBe(row.producedAt)
+		expect(Date.parse(row.producedAt)).toBeLessThan(
+			Date.parse(payload!.finalizedAt),
+		)
+		expect(payload?.signal?.durationMs).toBeGreaterThan(0)
+		expect(row.fields).toContainEqual(
+			expect.objectContaining({
+				key: "signalDurationMs",
+				value: payload?.signal?.durationMs,
+			}),
+		)
 		const onChannel = await runtime.service.search({ query: { channelHz } })
 		expect(onChannel.items.map(i => i.eventId)).toEqual([row.eventId])
 		expect(onChannel.channelMatch).toBe("exact")

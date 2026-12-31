@@ -26,6 +26,16 @@ import { modeSpec, type Modulation } from "../../tuner/modes.ts"
 
 // ---- pure
 
+/**
+ * What a failed edit says. The core answers SCANNER_DISCOVERY_WRITE_UNCERTAIN when it made the
+ * change but could not confirm it on disk: the page already shows it, so "could not" would be wrong.
+ */
+export function editFailedText(what: string, error: unknown): string {
+	return isApiError(error) && error.code === "SCANNER_DISCOVERY_WRITE_UNCERTAIN"
+		? "Changed, but it may not be saved. Check it after a restart"
+		: `${what}: ${errorMessage(error)}`
+}
+
 /** The mode a discovery is heard in: AM for AM voice, else narrow FM (digital voice decodes from it). */
 export function discoveryMode(d: Pick<Discovery, "protocol">): Modulation {
 	return d.protocol === "analog-am" ? "am" : "nfm"
@@ -224,7 +234,7 @@ export async function setKeep(
 				: `${f3(d.frequencyHz)} ages out like the rest`,
 		)
 	} catch (error) {
-		showToast(`Could not change it: ${errorMessage(error)}`, { tone: "warn" })
+		showToast(editFailedText("Could not change it", error), { tone: "warn" })
 	}
 }
 
@@ -248,7 +258,7 @@ export async function setIgnored(
 			)
 		else showToast(`${f3(d.frequencyHz)} is back in probes and scans`)
 	} catch (error) {
-		showToast(`Could not change it: ${errorMessage(error)}`, { tone: "warn" })
+		showToast(editFailedText("Could not change it", error), { tone: "warn" })
 	}
 }
 
@@ -323,10 +333,11 @@ export async function saveOperatorText(
 		await services.data.scanner.patchDiscovery(d.id, { [field]: value.trim() })
 	} catch (error) {
 		showToast(
-			`Could not save the ${field === "label" ? "label" : "note"}: ${errorMessage(error)}`,
-			{
-				tone: "warn",
-			},
+			editFailedText(
+				`Could not save the ${field === "label" ? "label" : "note"}`,
+				error,
+			),
+			{ tone: "warn" },
 		)
 	}
 }

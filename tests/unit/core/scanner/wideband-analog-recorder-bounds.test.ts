@@ -20,6 +20,7 @@ import {
 	OFFSET,
 	harness,
 	input,
+	shortRoll,
 	snapshot,
 	transmission,
 } from "./wideband-recorder-harness.js"
@@ -28,7 +29,7 @@ type Harness = ReturnType<typeof harness>
 
 interface SessionView {
 	activity: Map<string, { open: boolean }>
-	file: { queue: { length: number } } | null
+	file: { queue: { length: number }; spans: Map<string, unknown> | null } | null
 }
 
 function sessions(h: Harness): SessionView[] {
@@ -51,20 +52,22 @@ describe("WidebandAnalogRecorder shutdown and discards", () => {
 	it("stop() lets a file waiting for its slot begin and finish as a shutdown cut", async () => {
 		const { hold, release } = held()
 		const h = harness({ fs: LOW_FS, offset: LOW_OFFSET, hold })
-		await h.feed(0.5, false)
-		await transmission(h, "a", 1, {}, LOW)
-		// 2.5 s after a's last sample: a new file of the same session, waiting for a's slot.
-		await h.feed(1.9, false)
-		await transmission(h, "b", 1, {}, LOW)
-		await h.feed(0.3, false)
+		const report = () =>
+			h.rec.track(input("a", snapshot("a", 0, h.engine.liveEdge(), LOW)))
+		await h.feed(0.1, true, report)
+		shortRoll(h, 3)
+		await h.feed(5.4, true, report)
+		// The second part is voiced but still waits for the first operation.
+		expect(h.ops[0]?.cut).toBe("duration-limit")
 		expect(h.ops.map(o => o.input.binding.channelGeneration)).toEqual([1])
+		h.rec.reportsThrough("rtl", h.engine.epoch, Infinity)
 		const stopping = h.rec.stop()
 		release()
 		await stopping
 		expect(
 			h.ops.map(o => [o.input.binding.channelGeneration, o.cut, o.outcome]),
 		).toEqual([
-			[1, "completed", "finalized"],
+			[1, "duration-limit", "finalized"],
 			[2, "shutdown", "finalized"],
 		])
 		expect(h.ops[1]!.frames).toBeGreaterThan(8 * 1000)
@@ -201,10 +204,12 @@ describe("WidebandAnalogRecorder bounds", () => {
 			h.rec.track(input(`j${i}`, snapshot(`j${i}`, at + i, at + i + 10)))
 		const [s] = sessions(h)
 		expect(s!.activity.size).toBe(WIDEBAND_MAX_ACTIVITY)
+		expect(s!.file?.spans?.size).toBe(WIDEBAND_MAX_ACTIVITY)
 		// Past the bound with every span open: the newest is not kept (an older open one covers it).
 		h.rec.track(input("new", snapshot("new", at + 100, at + 110)))
 		expect(s!.activity.size).toBe(WIDEBAND_MAX_ACTIVITY)
 		expect(s!.activity.has("new")).toBe(false)
+		expect(s!.file?.spans).toBeNull()
 		expect(h.rec.owns("new")).toBe(true)
 		// With a closed span, that one goes instead.
 		h.rec.closed("j1", snapshot("j1", at + 1, at + 11), null)
@@ -221,14 +226,14 @@ describe("WidebandAnalogRecorder bounds", () => {
 		] as const) {
 			const { hold, release } = held()
 			const h = harness({ fs: LOW_FS, offset: LOW_OFFSET, hold })
-			await h.feed(0.5, false)
-			await transmission(h, "a", 1, {}, LOW)
-			await h.feed(1.9, false)
 			const onset = h.engine.liveEdge()
 			const report = () =>
 				h.rec.track(input("b", snapshot("b", onset, h.engine.liveEdge(), LOW)))
-			// b waits for a's slot (a's finish is held) once a's file has ended.
-			await h.feed(1.5, true, report)
+			await h.feed(0.1, true, report)
+			shortRoll(h, 7)
+			// Part two waits on the held first part throughout the gaps.
+			await h.feed(9.4, true, report)
+			expect(h.ops[0]?.cut).toBe("duration-limit")
 			expect(h.ops).toHaveLength(1)
 			for (let i = 0; i < gaps; i++) {
 				// 1 ms missing before each 25 ms chunk: a short gap, written as silence.
@@ -239,7 +244,7 @@ describe("WidebandAnalogRecorder bounds", () => {
 			const end = h.engine.liveEdge()
 			await h.feed(0.6, false)
 			h.rec.closed("b", snapshot("b", onset, end, LOW), null)
-			// Past b's hang and holdback: b is finishing, still waiting for a's slot.
+			// Past the hang and holdback, part two is finishing, still waiting.
 			await h.feed(3.5, false)
 			expect(h.ops).toHaveLength(1)
 			release()

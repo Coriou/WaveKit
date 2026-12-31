@@ -497,6 +497,8 @@ export function dmrPlanDibits(
 		)
 		const first = Math.round(over.startMs / DMR_FRAME_MS)
 		const lc = dmrGroupVoiceLc(over)
+		// Mark the full and embedded LC as private. Voice bits remain seeded noise.
+		if (over.privacy) lc[2] = 0x40
 		const fragments = embeddedLcFragments(lc)
 		const bursts = []
 		for (let i = 0; i < headers; i++)

@@ -17,6 +17,10 @@ import {
 } from "@wavekit/api-types"
 import { CTCSS_HZ } from "./core/audio-tones/ctcss.js"
 import { BandGainConfigSchema } from "./core/band-gain-schema.js"
+import {
+	dvCallRecordingDir,
+	recordingDirsOverlap,
+} from "./core/dv-recorder/directories.js"
 import { readFileSync, existsSync } from "node:fs"
 import { parse as parseYaml } from "yaml"
 import { z } from "zod"
@@ -604,7 +608,7 @@ export const DIGITAL_VOICE_ENABLED_DEFAULT = true
 /**
  * The digital-voice call recorder: one WAV per clear call, from the service's call tap. Audio is
  * 8 000 samples/s × 2 B = 16 000 B/s.
- * - minVoiceMs: non-zero audio a call needs to be kept; 1 000 ms = 8 000 samples = 16 000 B.
+ * - minVoiceMs: non-zero audio a call needs to be kept; 200 ms = 1 600 samples = 3 200 B.
  * - maxCallMs: a file is cut here; 300 000 ms = 4 800 000 B (+ 44 B header). At most
  *   3 600 000 ms = 57 600 000 B, and never below minVoiceMs.
  * - retentionBytes: directory total; 2 GiB = 2 147 483 648 B ≈ 37.3 h of voice. At least
@@ -617,7 +621,7 @@ export const DvRecordCallsConfigSchema = z
 		enabled: z.boolean().default(true),
 		/** Flat directory; default `<stateDir>/recordings/dv-calls`. */
 		dir: z.string().min(1).optional(),
-		minVoiceMs: z.number().int().min(0).max(60_000).default(1000),
+		minVoiceMs: z.number().int().min(0).max(60_000).default(200),
 		maxCallMs: z.number().int().min(1000).max(3_600_000).default(300_000),
 		retentionBytes: z
 			.number()
@@ -663,6 +667,24 @@ export const DigitalVoiceConfigSchema = z
  * Schema for API server configuration.
  */
 export const ApiConfigSchema = z.object({
+	cors: z
+		.object({
+			origins: z
+				.array(
+					z
+						.string()
+						.refine(
+							value =>
+								normalizeOrigin(value) === value &&
+								URL.canParse(value) &&
+								new URL(value).origin === value,
+							"Expected a canonical HTTP(S) origin without a path",
+						),
+				)
+				.default([]),
+		})
+		.strict()
+		.default({}),
 	host: z.string().default("0.0.0.0"),
 	port: z.number().int().min(1).max(65535).default(9000),
 })
@@ -1082,7 +1104,7 @@ export const ActivityConfigSchema = z
 	.strict()
 
 /** Main configuration schema (Requirements: 12.5, 15.4, 17.1–17.4). */
-export const ConfigSchema = z
+const coreConfigSchema = z
 	.object({
 		sources: z.array(SourceConfigSchema).default([]),
 		decoders: z.array(DecoderConfigSchema).default([]),
@@ -1185,6 +1207,22 @@ export const ConfigSchema = z
 		stateDir: z.string().min(1).default("data"),
 	})
 	.superRefine((config, ctx) => {
+		const appDir = dvCallRecordingDir(
+			config.digitalVoice?.recordCalls ?? {},
+			config.stateDir,
+		)
+		for (const decoder of config.decoders) {
+			if (
+				decoder.type === "dsd-fme" &&
+				recordingDirsOverlap(appDir, decoder.options)
+			) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["digitalVoice", "recordCalls", "dir"],
+					message: `digitalVoice.recordCalls.dir must not overlap decoder ${decoder.id}'s wavDir or perCallRecordingDir`,
+				})
+			}
+		}
 		if (config.access.mode === "protected") {
 			try {
 				validateProtectedRuntimeMapping(config.access, config.api, {
@@ -1249,6 +1287,23 @@ export const ConfigSchema = z
 			message: `Every source is scanner.role "dedicated", but decoders ${unsourced.map(d => d.id).join(", ")} have no sourceId; give them a sourceId or make one source shared`,
 		})
 	})
+
+function configObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+// Protected configurations used to ignore api.cors, including old wildcards.
+export const ConfigSchema = z.preprocess(input => {
+	if (!configObject(input)) return input
+	const { access, api } = input
+	if (
+		configObject(access) &&
+		access["mode"] === "protected" &&
+		configObject(api)
+	)
+		return { ...input, api: { ...api, cors: undefined } }
+	return input
+}, coreConfigSchema)
 
 // ============================================================================
 // Type Exports
@@ -1482,7 +1537,17 @@ export function parseEnvironmentVariables(): Record<string, unknown> {
 		if (key.startsWith(ENV_PREFIX) && value !== undefined && value !== "") {
 			// Check if this is a legacy mapping first
 			const legacyMapping = LEGACY_ENV_MAPPINGS[key]
-			if (legacyMapping) {
+			if (key === "WAVEKIT_API__CORS__ORIGINS") {
+				// Replace the entire list even when the YAML has no entries.
+				let origins: unknown
+				try {
+					const parsed: unknown = JSON.parse(value)
+					origins = Array.isArray(parsed) ? parsed : value
+				} catch {
+					origins = value // report invalid input through the schema
+				}
+				setNestedValue(result, ["api", "cors", "origins"], origins)
+			} else if (legacyMapping) {
 				try {
 					const parsedValue = parseEnvValue(value, legacyMapping.type)
 					setNestedValue(result, legacyMapping.path, parsedValue)

@@ -1,7 +1,7 @@
 /**
  * Default-on analog voice recorder fed from the scanner's own wideband IQ ring. It needs no
  * channelizer and no channel tier. A clean narrow track (or a peaked one a neighbouring line
- * widens within a channel, startsWide) starts one session per channel, which
+ * widens within a channel, startsWide) starts a session for the call, which
  * reads the engine ring from `hold.preRollMs` before the onset, demodulates NFM
  * (`WidebandNfmChain`) and writes 8 kHz WAV files through the evidence store's analog
  * operations (`recordings/analog/<discoveryId>/`, storage cap, disk-low and retention apply).
@@ -109,6 +109,8 @@ import type {
 	ScannerRecorderFlagSource,
 	ScannerRecorderSession,
 	ScannerRecorderStatus,
+	ScannerRecorderVoiceProofStatus,
+	VoiceProofRefusal,
 } from "@wavekit/api-types"
 import {
 	VOICE_BLOCK_FRAMES,
@@ -116,7 +118,6 @@ import {
 	VOICE_WINDOW_BLOCKS,
 } from "./voice-activity.js"
 import { PcmQueue } from "./pcm-queue.js"
-import { DiscoveryNoiseRate, NoiseEvidenceBudget } from "./noise-evidence.js"
 import {
 	fadeIn,
 	ONSET_FADE_SAMPLES,
@@ -136,16 +137,20 @@ import type { DecodedLabel } from "./voice-veto.js"
 import {
 	admissionVerdict,
 	decodeDuring,
+	decodedSince,
 	DigitalClassLedger,
 	fileDecodedOwn,
+	fileAdmission,
+	recordedAudio,
 	finishPath,
 	graceTimer,
 	joinedVoiceOf,
+	joinedOtherKnownVoice,
 	keptLog,
 	LATE_VERDICT_GRACE_MS,
 	noiseFacts,
 	noiseLog,
-	noiseRateLog,
+	voiceLikeQuieting,
 	notVoiceDecode,
 	noteJoinedVoice,
 	provisionalRoom,
@@ -160,14 +165,17 @@ import {
 	SPEECH_WINDOW_FRAMES,
 	SpeechContentMeter,
 	speechReadings,
-	ADMISSION_PROVEN_VOICE,
+	ADMISSION_PARTIAL,
+	ADMISSION_PARTIAL_MIN_FRAMES,
 	admissionNoise,
 	strongSpeech,
+	type SpeechContent,
 } from "./speech-content.js"
 import type { CopyDetector, CopyFingerprint } from "./copy-detector.js"
 import { COPY_FRAME_SAMPLES, excludeGapFrames } from "./copy-fingerprint.js"
 import {
 	intermodEvidenceOf,
+	intermodTiedTo,
 	medianHz,
 	sampleHz,
 	TrackSpans,
@@ -175,6 +183,12 @@ import {
 	type IntermodEvidence,
 	type RasterFit,
 } from "./copy-intermod.js"
+import {
+	InputPositions,
+	RecordingPrivacy,
+	WIDEBAND_JOIN_TOLERANCE_HZ,
+	type Visit,
+} from "./recording-privacy.js"
 import type { RecordingActivity, VoiceOnAir } from "../scheduler.js"
 
 export { rememberWaiver, trustedRunEnd } from "./recorder-memory.js"
@@ -182,7 +196,7 @@ export { rememberWaiver, trustedRunEnd } from "./recorder-memory.js"
 /** Same bound as the channel-tier trigger: a 25 kHz NFM channel's occupied bandwidth. */
 export const WIDEBAND_MAX_OBW_HZ = 16_000
 /** A track this close to a recording channel joins it (under half a 12.5 kHz raster step). */
-export const WIDEBAND_JOIN_TOLERANCE_HZ = 5_000
+export { WIDEBAND_JOIN_TOLERANCE_HZ }
 /**
  * Slack (ms) before a transmission's pre-roll start within which a decode still counts as its
  * own (decodeVeto): the live edge's wall time lags the clock by the source's buffering. A decode
@@ -219,9 +233,9 @@ export function wallIso(ms: number): string | null {
 /**
  * Audio one session holds in memory, over all its files not written yet: a shadow waiting for
  * its class, a file waiting for its slot or for the writer. 60 s (the default hold.maxHoldMs)
- * · 8000 frames/s = 480 000 frames · 2 B = 960 KB per session; at most
- * MAX_ACTIVE_ANALOG_PER_SOURCE (6) sessions per source, shadows included: 6 × 960 KB =
- * 5.76 MB per source. The bound is per source: a shadow holds no store operation, so the
+ * · 8000 frames/s = 480 000 frames · 4 B (PCM and tone) = 1.92 MB per session; at most
+ * MAX_ACTIVE_ANALOG_PER_SOURCE (6) sessions per source, shadows included: 6 × 1.92 MB =
+ * 11.52 MB per source. The bound is per source: a shadow holds no store operation, so the
  * operations' overall limit (MAX_ACTIVE_ANALOG_OPERATIONS) does not bound the sessions over all
  * sources. Past it the session is dropped
  * (no file): a transmission still unclassed after a minute is not kept, and a store that does
@@ -492,6 +506,9 @@ const PUSH_FRAMES = 4_096
  * of main-thread work at 1.024 Msps and 25 · 71 / 1000 ≈ 1.8 ms at 2.4 Msps (the 2 ms rule).
  */
 export const WIDEBAND_SLICE_MS = 25
+/** At the last close only, catch up at most half a second of unread IQ. */
+const CLOSE_TAIL_MS = 500
+const CLOSE_BUDGET_MS = 15
 /**
  * Main-thread time one drain turn may spend on slices (at least one slice runs): 2 ms, the
  * PERFORMANCE rule 2 budget, so one turn takes one or two slices (25 to 50 ms of IQ at the
@@ -506,7 +523,7 @@ export const WIDEBAND_TURN_BUDGET_MS = 2
  * not the recording.
  *
  * This is an explicit exception to the 2 ms main-thread rule (docs/PERFORMANCE.md rule 2,
- * docs/SCANNER.md "Analog voice recordings"): losing the recording is worse than one long turn.
+ * docs/engineering/scanner-rules.md#limits): losing the recording is worse than one long turn.
  * It is bounded per turn across all sessions: one catch-up grant a turn, to the session with
  * the least ring headroom (ring − backlog, in ms), of at most its margin of demodulated IQ
  * (the readable IQ past maxBacklog is at most the margin). Every other session stops at the
@@ -520,8 +537,8 @@ export const WIDEBAND_RING_MARGIN_MS = 1_000
 export const WIDEBAND_DEFAULT_RING_SECONDS = 3
 /**
  * Measured chain cost per recording, CPU ms per second of IQ: 59 at 1.024 Msps and 71 at
- * 2.4 Msps on a shared Mac at load average 56 (33 and 49 at load average 7.5; docs/SCANNER.md
- * "Analog voice recordings"). The cap uses the loaded run, a linear fit:
+ * 2.4 Msps on a shared Mac at load average 56 (33 and 49 at load average 7.5;
+ * docs/engineering/scanner-rules.md#limits). The cap uses the loaded run, a linear fit:
  * fixed + slope · Msps = 50 + 9 · Msps (59.2 and 71.6).
  */
 export const WIDEBAND_CPU_FIXED_MS = 50
@@ -571,13 +588,13 @@ export const WIDEBAND_REOPEN_GAP_MS = 50
 /**
  * Activity intervals kept per session (open tracks and closed ones not yet judged). Past it the
  * oldest closed span goes; when every one is open the new span is not kept (an older open span
- * covers it up to now). At most 64 entries of 3 numbers per session.
+ * covers it up to now). Each file also holds at most 64 references for signal timing.
  */
 export const WIDEBAND_MAX_ACTIVITY = 64
 /** Gaps held for a file not admitted yet (the analog operation keeps 64 too). */
 export const WIDEBAND_MAX_PENDING_GAPS = 64
 /**
- * Files of one session waiting for a slot: a roll-over or a new transmission while the previous
+ * Files of one session waiting for a slot: a roll-over while the previous
  * file still settles, and one more behind it. Their audio counts in WIDEBAND_MAX_BUFFERED_FRAMES.
  */
 export const MAX_WAITING_FILES = 2
@@ -585,13 +602,12 @@ export const MAX_WAITING_FILES = 2
  * New store waiters (storeWaiters: sessions holding no operation whose first voiced file waits
  * for a free store operation) at once: the store's overall limit, MAX_ACTIVE_ANALOG_OPERATIONS
  * (8). A ninth is dropped (`discarded:store-backlog`) rather than wait behind them. Continuations
- * (a recording's own next file waiting behind its settled operation: a roll-over, a new
- * transmission while the previous file still settled) are not counted here and never dropped for
+ * (roll-overs waiting behind the previous settled operation) are not counted here and never dropped for
  * it: each comes from a session that held an operation, and a new waiter begins only while this
  * recorder's operations plus its waiting continuations are under MAX_ACTIVE_ANALOG_OPERATIONS,
  * so at most 8 continuations wait. At most 8 + 8 = 16 sessions wait in all, each holding at most
- * MAX_WAITING_FILES files within WIDEBAND_MAX_BUFFERED_FRAMES (480 000 frames · 2 B = 960 KB):
- * 16 · 960 KB = 15.36 MB at most. Each waiting file is dropped once it waited longer than
+ * MAX_WAITING_FILES files within WIDEBAND_MAX_BUFFERED_FRAMES (480 000 frames · 4 B = 1.92 MB):
+ * 16 · 1.92 MB = 30.72 MB at most. Each waiting file is dropped once it waited longer than
  * WIDEBAND_MAX_BUFFERED_MS (60 s) on the recorder's monotonic clock. The store's freed
  * operations go to continuations first, then to the new waiter that waited longest; how fast
  * they free is the store's (other producers hold operations too), so no turnover bound is
@@ -634,7 +650,7 @@ export function cutWasActive(
 }
 /**
  * Retune-ended sessions waiting for their close per manager; past it the oldest is discarded.
- * Each holds at most WIDEBAND_MAX_BUFFERED_FRAMES (960 KB): 4 · 960 KB = 3.84 MB at most.
+ * Each holds at most WIDEBAND_MAX_BUFFERED_FRAMES (1.92 MB): 4 · 1.92 MB = 7.68 MB at most.
  */
 export const WIDEBAND_MAX_PARKED = 4
 /**
@@ -758,7 +774,7 @@ export interface RecordingCpuReading {
  * (widebandSessionCores) plus WIDEBAND_RECORDING_OVERHEAD_CORES. Higher than the chain estimate
  * the budget reserves, because the room is measured CPU and a recording measured 0.06 to 0.10
  * cores whole (its track, demodulator, voice checks and WAV write) at 1.024 Msps
- * (docs/SCANNER.md "Analog voice recordings"): the top of that, 0.10, at 1.024 Msps, and
+ * (docs/engineering/scanner-rules.md#limits): the top of that, 0.10, at 1.024 Msps, and
  * 0.1124 at 2.4 Msps (the overhead does not scale with the rate; the chain does).
  */
 export function widebandRecordingRoomCores(inputRateHz: number): number {
@@ -1083,6 +1099,217 @@ export interface WidebandAnalogDeps {
 	 * evidence). Absent: unknown.
 	 */
 	rasterOf?(sourceId: string, hz: number, obwHz?: number | null): RasterFit
+	/**
+	 * Voice proof: a classed, voiced session with no discovery asks the store for one created from
+	 * its owner observation (ScannerService.proveVoice, DiscoveryStore IngestOptions.voiceProof),
+	 * once per finished file it would otherwise lose as `discarded:no-discovery` (completeFinish)
+	 * and once at a parked session's promotion (updateParked), only after the recorder's own
+	 * checks (voiceProofBlock). Synchronous; the discovery id, or the closed reason it refused.
+	 * Absent: no proof (such files are discarded as before).
+	 */
+	proveVoice?(request: VoiceProofRequest): VoiceProofAnswer
+}
+
+/**
+ * Why a voice proof was not asked (the recorder's checks) or not given (the service's and the
+ * store's): the closed codes of @wavekit/api-types VOICE_PROOF_REFUSALS, the only values its log
+ * lines and counts carry. The recorder's: `artefact`, `noise` and `not-speech` (the file's own
+ * verdict on an unproven channel, finishPath with no prior and the admission on, would discard it,
+ * or proofContentVerdict reads its 47 to 93 frames as noise), `short` (under 47 level frames with
+ * no positive evidence, proofContentVerdict), `off-raster`, `intermod`, `mirror` and `error` (the
+ * call threw). The service's and the store's: ScannerService.proveVoice and DiscoveryStore
+ * VoiceProofStoreRefusal.
+ */
+export { VOICE_PROOF_REFUSALS } from "@wavekit/api-types"
+export type { VoiceProofRefusal } from "@wavekit/api-types"
+
+/** A voice proof's request (WidebandAnalogDeps.proveVoice): the session's owner and tuning. */
+export interface VoiceProofRequest {
+	readonly observationId: string
+	readonly sourceId: string
+	/** The session's stream and epoch: the owner's last snapshot must be of them. */
+	readonly stream: number
+	readonly epoch: number
+	/** The session's capture tuning (its epoch's centre and rate): the DC check reads it. */
+	readonly tunedCentreHz: number
+	readonly tunedSampleRateHz: number
+	/**
+	 * The session's joined observations other than the owner, newest first (at most
+	 * WIDEBAND_JOINS_KEPT): proved from when the owner aged out of the service's recent ones.
+	 */
+	readonly joinedIds?: readonly string[]
+	/** The session's current discovery (a proved one asked again at a file's begin); null: none. */
+	readonly discoveryId?: string | null
+}
+
+/**
+ * A voice proof's answer: the owner's discovery (`created` false: it already had one), or the
+ * reason it was refused.
+ */
+export type VoiceProofAnswer =
+	| { readonly discoveryId: string; readonly created: boolean }
+	| { readonly refused: VoiceProofRefusal }
+
+/**
+ * A voice proof's content check past finishPath. A proof needs a measured verdict. `c`
+ * null (a file classed by its own tone): null (ask). Positive evidence asks whatever the length:
+ * its own CTCSS or DCS tone (`ownTone`), a tone decoded over it (`decodedTone`), a voice-like
+ * quieting reading (a quieted run, or a quieted periodic share of 0.10 or more:
+ * recording-verdict.ts voiceLikeQuieting) or strong speech (strongSpeech). Otherwise a file of
+ * ADMISSION_PARTIAL_MIN_FRAMES (47) level frames or more is judged on its partial or whole
+ * window: `noise` when it reads noise, else null; one
+ * under 47 frames (about 1.5 s) is `short`, never proved (such an over without positive evidence
+ * may be lost).
+ */
+export function proofContentVerdict(
+	c: SpeechContent | null,
+	evidence: {
+		readonly ownTone: boolean
+		readonly decodedTone: boolean
+		readonly quieting: {
+			readonly quietedPeriodicShare: number | null
+			readonly quietedRun: boolean
+		} | null
+	},
+): "noise" | "short" | null {
+	if (c === null) return null
+	if (
+		evidence.ownTone ||
+		evidence.decodedTone ||
+		voiceLikeQuieting(evidence.quieting) ||
+		strongSpeech(c)
+	)
+		return null
+	if (c.levelFrames < ADMISSION_PARTIAL_MIN_FRAMES) return "short"
+	return admissionNoise(c, ADMISSION_PARTIAL) === true ? "noise" : null
+}
+
+/** The recorder's voice-proof counters since it started (diagnostics().voiceProof). */
+export type VoiceProofCounts = ScannerRecorderVoiceProofStatus
+
+/**
+ * A concurrent discovered session at a proof's IQ mirror (2·captureCentre − target) is its
+ * image's parent when at least this much stronger (dB, the sessions' strongest track SNR): an
+ * image is weaker than its parent by the receiver's image rejection, while a real voice at the
+ * mirror frequency of another is not systematically weaker.
+ */
+export const WIDEBAND_MIRROR_MARGIN_DB = 6
+/** The mirror tolerance's floor (Hz): four 1 kHz bins of centroid error, as copy-intermod's. */
+export const WIDEBAND_MIRROR_MIN_TOL_HZ = 4_000
+
+/**
+ * The mirror tolerance (Hz) of a file of occupied bandwidth `obwHz`: half of it (its centroid may
+ * sit anywhere inside the parent's band), at least WIDEBAND_MIRROR_MIN_TOL_HZ. An 11 kHz NFM over:
+ * 5 500 Hz; an unknown or narrow one: 4 000 Hz.
+ */
+export function mirrorToleranceHz(obwHz: number | null): number {
+	const half =
+		obwHz !== null && Number.isFinite(obwHz) && obwHz > 0 ? obwHz / 2 : 0
+	return Math.max(WIDEBAND_MIRROR_MIN_TOL_HZ, half)
+}
+
+/** `v` when finite, else null. */
+function finiteOrNull(v: number | undefined): number | null {
+	return v !== undefined && Number.isFinite(v) ? v : null
+}
+
+/**
+ * The numbers an `Analog voice proof refused` line carries (finite only, no decoded content):
+ * the session's centre (whole Hz), its longest asked file (ms of audio), its strongest snapshot
+ * SNR and its latest local SNR (dB, two decimals).
+ */
+export function proofRefusalNumbers(
+	s: {
+		readonly targetHz: number
+		readonly peakSnrDb: number
+		readonly localSnrDb: number | null
+	},
+	files: readonly { readonly frames: number }[],
+): Partial<
+	Record<"frequencyHz" | "durationMs" | "snrDb" | "localSnrDb", number>
+> {
+	const out: Partial<
+		Record<"frequencyHz" | "durationMs" | "snrDb" | "localSnrDb", number>
+	> = {}
+	if (Number.isFinite(s.targetHz)) out.frequencyHz = Math.round(s.targetHz)
+	let frames = 0
+	for (const f of files)
+		if (Number.isFinite(f.frames) && f.frames > frames) frames = f.frames
+	if (frames > 0)
+		out.durationMs = Math.round((frames * 1000) / ANALOG_AUDIO_RATE_HZ)
+	if (Number.isFinite(s.peakSnrDb))
+		out.snrDb = Math.round(s.peakSnrDb * 100) / 100
+	if (s.localSnrDb !== null && Number.isFinite(s.localSnrDb))
+		out.localSnrDb = Math.round(s.localSnrDb * 100) / 100
+	return out
+}
+
+/** A discovered session that ended (the mirror and intermod checks of a later proof). */
+export interface RecentVoice {
+	readonly sourceId: string
+	readonly stream: number
+	readonly epoch: number
+	readonly hz: number
+	/** Its span on the source's sample clock, and that clock's rate (Hz) in its epoch. */
+	readonly from: number
+	readonly to: number
+	readonly fs: number
+	readonly peakSnrDb: number
+}
+
+/**
+ * How long an ended discovered session can still be concurrent with a file a later proof checks:
+ * 64 s. A proof only reads a file nothing of which was written (a file without a discovery past
+ * WIDEBAND_MAX_BUFFERED_MS, pre-roll included, is discarded `buffer-full`), asked at most
+ * WIDEBAND_HOLDBACK_MS after its end (its finish) or WIDEBAND_PARK_MS after it (a parked
+ * promotion), so its span starts no earlier than 60 + 1 + 2 s before the proving session's
+ * newest sample; WIDEBAND_RING_MARGIN_MS more covers the scheduling slack. An image or intermod
+ * parent that ended before that window cannot overlap any file still to be proved.
+ */
+export const WIDEBAND_RECENT_VOICE_MS =
+	WIDEBAND_MAX_BUFFERED_MS +
+	WIDEBAND_HOLDBACK_MS +
+	WIDEBAND_PARK_MS +
+	WIDEBAND_RING_MARGIN_MS
+/**
+ * A memory guard on one source's remembered voices (oldest dropped past it): 512 =
+ * MAX_ACTIVE_ANALOG_OPERATIONS (8) recordings at once, each 1 s long, ending back to back over the
+ * 64 s window (WIDEBAND_RECENT_VOICE_MS). A proof scans at most this many per source.
+ */
+export const WIDEBAND_RECENT_VOICES = 512
+
+/**
+ * Drops `ring`'s voices that ended before `edge` (a sample of their source's clock) less
+ * WIDEBAND_RECENT_VOICE_MS: kept while `to` ≥ edge − 64 s × fs (at the bound kept, one sample
+ * past it dropped). The ring holds one source's voices, oldest first.
+ */
+export function pruneRecentVoices(ring: RecentVoice[], edge: number): void {
+	let drop = 0
+	while (drop < ring.length) {
+		const v = ring[drop]!
+		if (v.to >= edge - (WIDEBAND_RECENT_VOICE_MS * v.fs) / 1000) break
+		drop++
+	}
+	if (drop > 0) ring.splice(0, drop)
+}
+
+/**
+ * Adds `v` to its source's ring (`rings`): the ring first pruned to `v.to`'s window
+ * (pruneRecentVoices), then the oldest dropped past WIDEBAND_RECENT_VOICES.
+ */
+export function noteRecentVoice(
+	rings: Map<string, RecentVoice[]>,
+	v: RecentVoice,
+): void {
+	let ring = rings.get(v.sourceId)
+	if (ring === undefined) {
+		ring = []
+		rings.set(v.sourceId, ring)
+	}
+	pruneRecentVoices(ring, v.to)
+	ring.push(v)
+	if (ring.length > WIDEBAND_RECENT_VOICES)
+		ring.splice(0, ring.length - WIDEBAND_RECENT_VOICES)
 }
 
 /**
@@ -1164,6 +1391,7 @@ export interface WidebandArtefactInfo {
 
 /** What the closing snapshot says about the observation (its class may arrive only there). */
 export interface WidebandCloseInfo {
+	readonly spectralDigital?: boolean
 	readonly analogFm: boolean
 	readonly nonAnalog?: boolean
 	readonly digitalClass?: boolean
@@ -1180,11 +1408,62 @@ export interface WidebandCloseInfo {
  */
 interface Frames {
 	readonly pcm: Int16Array
-	readonly tone: Int16Array | null
+	tone: Int16Array | null
 	readonly gap?: boolean
+	/** After judging, the first in-track tone frame, relative to the untrimmed opening. */
+	toneAt?: number
+}
+
+/** One time span's tone detectors. Only the writer's reading can become a file fact. */
+class FileTones {
+	readonly bank = new CtcssBank(RECORDER_TONE_QUIET)
+	readonly dcs = new DcsDecoder()
+
+	push(
+		tone: Int16Array,
+		from: number,
+		to: number,
+		gap: boolean,
+		evidence: ToneClassEvidence | null,
+	): void {
+		for (let i = from; i < to; i++) {
+			const t = tone[i]!
+			if (gap) this.bank.pushGapSample(t / 32_768)
+			else this.bank.pushSample(t / 32_768)
+			this.dcs.pushSample(t / 32_768)
+			evidence?.tone(this.bank, t)
+		}
+	}
+
+	coverage(ownTone: boolean): ToneCoverage {
+		return {
+			ctcssBlocks: this.bank.blockCount(),
+			votedBlocks: this.bank.votedBlockCount(),
+			partialBlocks: this.bank.partialBlockCount(),
+			quietBlocks: this.bank.quietBlockCount(),
+			gapSamples: this.bank.gapSampleCount(),
+			dcsSamples: this.dcs.sampleCount(),
+			dcsChain: this.dcs.longestChain(),
+			dcsLoneHits: this.dcs.loneHitCount(),
+			dcsAnyChain: this.dcs.anyValidChain(),
+			dcs: this.dcs.result(),
+			ownTone,
+		}
+	}
+}
+
+interface TrackActivity {
+	/** Gate start may carry over from a predecessor. The onset belongs to this track. */
+	readonly start: number
+	readonly onset: number
+	last: number
+	open: boolean
+	rejected?: boolean
 }
 
 interface FileState {
+	/** Indexed at hold time. The observation can leave the store before release. */
+	heldJoin?: ReturnType<typeof joinedVoiceOf>
 	readonly generation: number
 	/**
 	 * The transmissions open while the file was (at most ANALOG_FILE_TX_MAX): the one open at its
@@ -1200,13 +1479,13 @@ interface FileState {
 	gapFrom: number
 	/** Voice/activity check over the judged audio: a file that never qualifies is not written. */
 	readonly gate: VoiceActivityGate
-	/** This file's CTCSS input (inside the activity only); null once its tone was taken. */
-	ctcss: CtcssBank | null
-	/** This file's DCS input, the same frames as `ctcss`; null once its tone was taken. */
-	dcs: DcsDecoder | null
-	/** The tone heard over this file (taken when it finished), reported once it is finalized. */
+	/** Before a writer exists, only a shadow class or a discovery proof needs detectors. */
+	provisionalTones: FileTones | null
+	/** Judged in-track twins awaiting the corresponding write, in opening-frame order. */
+	readonly toneRuns: Frames[]
+	writtenTones: FileTones | null
+	/** Frozen at the last write, before any late verdict or observation update. */
 	toneHz: number | null
-	/** What its CTCSS bank and DCS decoder analysed when the file finished (with `toneHz`); null before. */
 	toneCoverage: ToneCoverage | null
 	/** The stricter evidence classByTone needs (tone-class.ts); null once the file finished. */
 	toneClass: ToneClassEvidence | null
@@ -1223,7 +1502,7 @@ interface FileState {
 	 * What it wrote, measured for speech (speech-content.ts; finishVerdict's `notSpeech`); with
 	 * copy detection on, also the file's copy fingerprint envelope.
 	 */
-	readonly speech: SpeechContentMeter
+	speech: SpeechContentMeter
 	/** The strongest joined-track SNR and peak while the file was open (copy ranking, intermod). */
 	peakSnrDb: number
 	peakDbfs: number
@@ -1250,12 +1529,33 @@ interface FileState {
 	 */
 	judgedSpeech: SpeechContentMeter | null
 	/**
+	 * The judged audio measured for a voice proof's own verdict (unprovenVerdict), fed while the
+	 * session has no discovery so the verdict at the finish costs one read, not a pass over up to
+	 * WIDEBAND_MAX_BUFFERED_FRAMES. Options as `speech`'s, so a proved file's write adopts it
+	 * (`speechFed`). Null without a proof dep, or from the first judging step with a discovery (a
+	 * session's discovery never goes back to null).
+	 */
+	proofSpeech: SpeechContentMeter | null
+	/** unprovenVerdict's answer, once the file finished (undefined: not read yet). */
+	proofVerdict: "noise" | "not-speech" | "short" | null | undefined
+	/**
+	 * `speech` already heard every frame of the file (a proved file adopted `proofSpeech`): the
+	 * trim and the writes push nothing more to it.
+	 */
+	speechFed: boolean
+	/**
 	 * classBySpeech reads the prior again only once `judged` reaches this
 	 * (WIDEBAND_SPEECH_PRIOR_RETRY_FRAMES after a refusal; 0: never refused).
 	 */
 	speechPriorAt: number
 	/** The start the segmenter planned (onset − preRoll, clamped): the head-cut reference. */
-	readonly planned: number
+	planned: number
+	/** Sample clock at open, before any missing head or trim shifts the first write. */
+	readonly openedSample: number
+	readonly openedMs: number
+	/** References survive gate pruning. Omit timing if the part exceeds the activity bound. */
+	spans: Map<string, TrackActivity> | null
+	positions: InputPositions
 	startSample: number
 	endSample: number | null
 	cut: AnalogCut
@@ -1293,13 +1593,6 @@ interface FileState {
 	finishAsked: boolean
 	/** A push of it was rejected: its receipt's decision is `discarded:write-failed`. */
 	pushFailed: boolean
-	/**
-	 * Noise-read files of its discovery in the hour before its first verdict (DiscoveryNoiseRate),
-	 * read and noted once: a held file released later keeps it. Null: not judged yet.
-	 */
-	noiseReadsBefore: number | null
-	/** Its discovery's noise gate was latched closed at that verdict (DiscoveryNoiseRate.latched). */
-	noiseLatchedBefore: boolean
 	/** This file's terminal decision was noted (each file gets exactly one; endFile). */
 	decided: boolean
 	/** Order it began waiting in (Session.waiting): the store's freed operations go oldest first. */
@@ -1318,6 +1611,7 @@ interface FileState {
 }
 
 interface Session {
+	readonly privacy: RecordingPrivacy
 	readonly id: string
 	readonly sourceId: string
 	readonly engine: WidebandEngineView
@@ -1393,6 +1687,16 @@ interface Session {
 	unclean: ScannerRecorderFlagDetail | null
 	/** Some file of this session sounded like voice. */
 	qualified: boolean
+	/** The strongest snapshot SNR (dB) of its joined observations (a voice proof's mirror check). */
+	peakSnrDb: number
+	/** The latest finite OBW (Hz) of its joined observations; null: none (the mirror tolerance). */
+	obwHz: number | null
+	/** The latest finite local SNR (dB) of its joined observations; null: none (a refused proof's log). */
+	localSnrDb: number | null
+	/** Some joined snapshot was flagged spur or IQ image (a voice proof is never asked). */
+	artefactSeen: boolean
+	/** Its discovery came from a voice proof (WidebandAnalogDeps.proveVoice): each file's begin checks it again. */
+	voiceProved: boolean
 	/** In-track frames the gate heard over the session's files. */
 	heard: number
 	/**
@@ -1455,9 +1759,12 @@ interface Session {
 	admitted: boolean
 	readonly observations: Set<string>
 	/** Track spans per observation (open: still active), the voice gate's input window. */
-	readonly activity: Map<string, { start: number; last: number; open: boolean }>
+	readonly activity: Map<string, TrackActivity>
+	/** A span was evicted before the gate finished with it. Continuations may lack it. */
+	activityOverflow?: boolean
 	readonly seg: TransmissionSegmenter
-	readonly chain: WidebandNfmChain
+	chain: WidebandNfmChain
+	chainEnd: number | null
 	readonly onset: number
 	/**
 	 * Input sample where the session's audio may start (the owner's onset less the pre-roll): a
@@ -1531,8 +1838,12 @@ interface Session {
 	readonly files: Set<FileState>
 	/** Operations of this session not settled yet. */
 	ops: number
-	/** A start event waiting for the current file to finish (roll-over or a new transmission). */
+	/** A later onset fixed this end. Even a delayed report can no longer join. */
+	sealedAt?: number
+	hasSuccessor?: boolean
+	/** A roll-over waiting for the current file to finish. */
 	pendingStart: number | null
+	pendingEnd?: SegmentEvent
 	generation: number
 	untap: () => void
 	releaseCores: () => void
@@ -1689,6 +2000,20 @@ function isContinuation(s: Session): boolean {
 	return s.waiting[0]?.continuation === true
 }
 
+/** Within one eviction tier, break simultaneous shadow starts by voice, then peak SNR. */
+function shadowVictim(first: Session | undefined, next: Session): Session {
+	if (!first) return next
+	if (first.classed || next.classed || first.onset !== next.onset) return first
+	if (
+		first.engine !== next.engine ||
+		first.stream !== next.stream ||
+		first.epoch !== next.epoch
+	)
+		return first
+	if (first.qualified !== next.qualified) return first.qualified ? next : first
+	return next.peakSnrDb < first.peakSnrDb ? next : first
+}
+
 function hopeless(s: Session): boolean {
 	if (s.classed) return false
 	if (s.stale) return true
@@ -1718,7 +2043,7 @@ export class WidebandAnalogRecorder {
 	 * own operation settles, so a finishing file keeps its binding while its continuation runs.
 	 */
 	private readonly bindings = new Set<string>()
-	private readonly settling = new Set<Promise<unknown>>()
+	private readonly settling = new Map<Promise<unknown>, Session>()
 	/** Operations not settled yet per source (a finishing file still holds an analog slot). */
 	private readonly unsettled = new Map<string, number>()
 	/**
@@ -1733,7 +2058,7 @@ export class WidebandAnalogRecorder {
 	 * was admitted beside a full store. Its audio stays buffered (WIDEBAND_MAX_BUFFERED_FRAMES)
 	 * and its operation begins once one ends (drainStoreWaiters) instead of the store refusing it
 	 * (refused:store) and its opening audio being lost. A session whose own operation settled with
-	 * a next file waiting (a roll-over, a new transmission) joins them as a continuation: freed
+	 * a roll-over waiting joins them as a continuation: freed
 	 * operations go to continuations first (a recording is kept whole), then to the new waiter
 	 * that waited longest. The session may have ended (its file finished while waiting): it is
 	 * kept here only. At most MAX_STORE_WAITERS new waiters plus at most
@@ -1743,13 +2068,22 @@ export class WidebandAnalogRecorder {
 	private readonly storeWaiters = new Set<Session>()
 	/** Orders the files that wait (FileState.waitSeq). */
 	private waitSeq = 0
+	private readonly privacy = new WeakMap<
+		WidebandEngineView,
+		RecordingPrivacy[]
+	>()
+	private readonly checking = new Map<
+		FileState,
+		{
+			s: Session
+			until: number
+			deadline: number
+			cancel: () => void
+		}
+	>()
 	private readonly refused = new Set<string>()
 	/** Decode- or channel-tier-backed digital classes seen per live discovery (bounded). */
 	private readonly digitalSeen = new DigitalClassLedger()
-	/** Noise files kept as evidence per discovery on proven-voice channels (noise-evidence.ts). */
-	private readonly noiseEvidence = new NoiseEvidenceBudget()
-	/** Noise-read files per discovery in the rolling hour and its 24 h latch: the proven-channel noise gate (noise-evidence.ts). */
-	private readonly noiseRate = new DiscoveryNoiseRate()
 	/** Provisional files (finishOrHold), oldest first, with their session and grace cancel. */
 	private readonly held = new Map<
 		FileState,
@@ -1819,6 +2153,7 @@ export class WidebandAnalogRecorder {
 	private readonly joinRestarts: RestartEntry[] = []
 	private readonly recentEnds: {
 		sourceId: string
+		engineId: string
 		stream: number
 		epoch: number
 		hz: number
@@ -1829,6 +2164,8 @@ export class WidebandAnalogRecorder {
 	/** Sessions woken for the next turn, in wake order: one scheduled turn drains them all. */
 	private readonly pending = new Set<Session>()
 	private turnScheduled = false
+	/** One deadline for all synchronous shadow closes until the next turn. */
+	private closeDeadline = Infinity
 	/** The sessions the running turn drains (null between turns). */
 	private turnDue: readonly Session[] | null = null
 	/** The running turn's one catch-up grant (WIDEBAND_RING_MARGIN_MS); null until asked. */
@@ -1838,6 +2175,13 @@ export class WidebandAnalogRecorder {
 	/** noteStoreRefusal: when each refusal code and class was last logged (at most STORE_REFUSAL_CODES). */
 	private readonly storeRefusedAt = new Map<string, number>()
 	private readonly decisions: RecorderDecisions
+	/** Ended discovered sessions per source (WIDEBAND_RECENT_VOICE_MS): a voice proof's mirror and intermod checks. */
+	private readonly recentVoices = new Map<string, RecentVoice[]>()
+	private readonly proofCounts: VoiceProofCounts = {
+		voiceProofCreated: 0,
+		voiceProofBound: 0,
+		voiceProofRefused: {},
+	}
 	/** Recent track spans per source and epoch (copy detection's intermod parents). */
 	private readonly spans = new TrackSpans()
 	/**
@@ -2313,7 +2657,7 @@ export class WidebandAnalogRecorder {
 	}
 
 	/** Status block (ScannerStatus.recorder): live sessions, parked ones and the decision log. */
-	diagnostics(): ScannerRecorderStatus {
+	diagnostics(): ScannerRecorderStatus & { voiceProof: VoiceProofCounts } {
 		const sessions: ScannerRecorderSession[] = []
 		for (const s of this.sessions.values()) {
 			if (s.done) continue
@@ -2337,6 +2681,7 @@ export class WidebandAnalogRecorder {
 			sessions,
 			parked: this.parked.size,
 			...this.decisions.status(),
+			voiceProof: this.voiceProofCounts(),
 			...(this.deps.copies === undefined
 				? {}
 				: {
@@ -2345,6 +2690,15 @@ export class WidebandAnalogRecorder {
 							copyTrackSpansDropped: this.spans.overflow,
 						},
 					}),
+		}
+	}
+
+	/** The voice-proof counters since the recorder started (a copy). */
+	voiceProofCounts(): VoiceProofCounts {
+		return {
+			voiceProofCreated: this.proofCounts.voiceProofCreated,
+			voiceProofBound: this.proofCounts.voiceProofBound,
+			voiceProofRefused: { ...this.proofCounts.voiceProofRefused },
 		}
 	}
 
@@ -2367,9 +2721,126 @@ export class WidebandAnalogRecorder {
 		return this.bindings.has(bindingKey(parsed.data))
 	}
 
+	// Only the current visit and visits with outstanding files need history.
+	// Retunes and stream resets can leave old files queued behind another writer.
+	private privacyFor(
+		engine: WidebandEngineView,
+		source: string,
+		v: Visit,
+	): RecordingPrivacy {
+		const visits = this.privacy.get(engine) ?? []
+		const found = visits.find(
+			p =>
+				p.sourceId === source && p.stream === v.stream && p.epoch === v.epoch,
+		)
+		if (found) return found
+		const current = engine.currentEpoch()
+		const pending = new Set(
+			[
+				...this.sessions.values(),
+				...this.parked.values(),
+				...this.storeWaiters,
+			].map(s => s.privacy),
+		)
+		const keep = visits.filter(
+			p =>
+				p.writers > 0 ||
+				pending.has(p) ||
+				(p.stream === current.stream && p.epoch === current.epoch),
+		)
+		const next = new RecordingPrivacy(source, v.stream, v.epoch)
+		keep.push(next)
+		this.privacy.set(engine, keep)
+		return next
+	}
+
+	/** Also receives gated tracks and encryption arriving between snapshots. */
+	notePrivacy(
+		track: TrackSnapshot,
+		encrypted: boolean,
+		allowed: boolean,
+		closed: boolean | "synthetic" = false,
+	): (() => void) | undefined {
+		const engine = this.deps.engine(track.sourceId)
+		if (!engine || this.stopped) return
+		return this.privacyFor(engine, track.sourceId, track).note(
+			track,
+			encrypted,
+			allowed,
+			closed,
+		)
+	}
+
+	/** The pipeline emits the previous trackers' closes before its next epoch start. */
+	epochStarted(source: string, visit: Visit): void {
+		const engine = this.deps.engine(source)
+		if (!engine) return
+		for (const p of this.privacy.get(engine) ?? [])
+			if (
+				p.sourceId === source &&
+				(p.stream < visit.stream ||
+					(p.stream === visit.stream && p.epoch < visit.epoch))
+			) {
+				if (p.drainFailed || p.drainedAt !== null) continue
+				p.drainedAt = this.clock()
+				// Independent evidence can still arrive after the trackers drain.
+				for (const [file, w] of [...this.checking])
+					if (w.s.privacy === p) this.resume(file)
+			}
+	}
+
+	/** A closed track can still be in its hang, with no more IQ to wake it. */
+	endStream(engine: WidebandEngineView): void {
+		for (const s of [...this.sessions.values()])
+			if (s.engine === engine) this.endSession(s, "stream-changed")
+		for (const s of [...this.parked.values()])
+			if (s.engine === engine)
+				this.dropParked(s, false, "discarded:park-expired")
+	}
+
+	engineRemoved(engine: WidebandEngineView): void {
+		this.endStream(engine)
+		for (const [file, w] of [...this.checking])
+			if (w.s.engine === engine) this.resume(file)
+	}
+
+	/** A replacement worker can never finish the old worker's outstanding reports. */
+	reportsIncomplete(engine: WidebandEngineView): void {
+		for (const p of this.privacy.get(engine) ?? [])
+			if (p.drainedAt === null) p.drainFailed = true
+		for (const [file, w] of [...this.checking])
+			if (w.s.engine === engine && w.s.privacy.drainFailed) this.resume(file)
+	}
+
+	/** At shutdown only, after both independent evidence and final tracker reports. */
+	reportsDrained(engine: WidebandEngineView): void {
+		for (const p of this.privacy.get(engine) ?? [])
+			if (!p.drainFailed) p.evidenceDrained = true
+		for (const [file, w] of [...this.checking])
+			if (w.s.engine === engine) this.resume(file)
+	}
+
+	/** Called after the block's reports. */
+	reportsThrough(
+		source: string,
+		visit: Visit,
+		sample: number,
+		from?: number,
+		blockStart?: number,
+	): void {
+		const engine = this.deps.engine(source)
+		if (!engine || this.stopped) return
+		const p = this.privacyFor(engine, source, visit)
+		if (p.drainFailed) return
+		p.complete(from ?? p.through, sample, blockStart)
+		for (const [file, w] of this.checking)
+			if (w.s.privacy === p && p.through >= w.until) this.resume(file)
+	}
+
 	/** A non-closing snapshot of a live observation. */
 	track(input: WidebandTrackInput): void {
 		if (this.stopped) return
+		this.notePrivacy(input.track, input.encrypted, input.recordAllowed)
 		this.noteCopyTrack(input.observationId, input.sourceId, input.track)
 		try {
 			// Another producer's operation may have ended since: a file waiting for the store begins.
@@ -2385,7 +2856,7 @@ export class WidebandAnalogRecorder {
 	 * (`epoch-changed`, a sweep hop) keeps the hang but never past the new epoch's start; any other
 	 * cut (stream change, job end) ends the file at the track's last sample. `info` is what the
 	 * closing snapshot says: its class may be the first analog-fm one; encrypted evidence or a
-	 * lost record.analog discards every file of the session before any promotion. A shadow file a
+	 * lost record.analog vetoes overlapping files before publication. A shadow file a
 	 * retune already ended waits (parked) for this call up to WIDEBAND_PARK_MS.
 	 */
 	closed(
@@ -2393,7 +2864,13 @@ export class WidebandAnalogRecorder {
 		track: TrackSnapshot,
 		cut: AnalogCut | null,
 		info?: WidebandCloseInfo,
-	): void {
+		final = true,
+	): (() => void) | undefined {
+		const encrypted = info?.encrypted === true
+		const allowed = info?.recordAllowed !== false
+		const close = final || "synthetic"
+		const veto = this.notePrivacy(track, encrypted, allowed, close)
+		const barred = barredSnapshot(encrypted, allowed, cleanTrack(track))
 		if (!this.stopped) this.noteCopyTrack(observationId, track.sourceId, track)
 		// Its closing ingest came first: the observation asks for no waiver any more.
 		this.waived.delete(observationId)
@@ -2414,7 +2891,7 @@ export class WidebandAnalogRecorder {
 					observationId,
 					discoveryId: info.discoveryId,
 				})
-			return
+			return veto
 		}
 		this.byObservation.delete(observationId)
 		const parked = this.parked.get(id)
@@ -2431,22 +2908,13 @@ export class WidebandAnalogRecorder {
 				parked,
 				observationId,
 				info,
-				this.snapshotBar(
-					parked,
-					track,
-					barredSnapshot(
-						info?.encrypted === true,
-						info?.recordAllowed !== false,
-						cleanTrack(track),
-					),
-					"close",
-				),
+				this.snapshotBar(parked, track, barred, "close"),
 				true,
 			)
-			return
+			return veto
 		}
 		const s = this.sessions.get(id)
-		if (!s || s.done) return
+		if (!s || s.done) return veto
 		s.lastActive = Math.max(s.lastActive, track.lastSample)
 		const span = s.activity.get(observationId)
 		if (span) {
@@ -2466,58 +2934,76 @@ export class WidebandAnalogRecorder {
 			}
 			s.voiceTx = null
 		}
-		const bar = this.snapshotBar(
-			s,
-			track,
-			barredSnapshot(
-				info?.encrypted === true,
-				info?.recordAllowed !== false,
-				cleanTrack(track),
-			),
-			"close",
-		)
+		const bar = this.snapshotBar(s, track, barred, "close")
 		if (bar !== null) {
 			// Any contributing track turning edge, spur, unverified or encrypted (evidence that may
 			// arrive after its last update), or losing record.analog, discards the recording; a
 			// late minority spur or image flag or a wide reading on a classed, voiced one does not
 			// (snapshotBar).
 			this.refuse(s, bar, true)
-			return
+			return veto
 		}
-		if (info !== undefined && !this.classify(s, observationId, info)) return
+		// Only the last close needs a fallback when no spectral reading arrived.
+		if (
+			info !== undefined &&
+			!this.classify(s, observationId, {
+				spectralDigital: s.observations.size === 1 && s.digital,
+				...info,
+			})
+		)
+			return veto
 		s.observations.delete(observationId)
-		if (s.observations.size === 0 && !s.classed) {
-			// No class can arrive any more: a shadow is never written.
-			this.discard(s, unclassedCode(s))
-			return
-		}
 		if (cut !== null) s.endCut ??= cut
 		s.seg.close(
 			observationId,
 			track.lastSample,
 			cut === null || cut === "epoch-changed",
 		)
+		// Resolve a shadow before another track can join it or compete for its slot.
+		if (!s.classed && s.observations.size === 0) {
+			try {
+				if (s.lastActive - s.next <= (s.fs * CLOSE_TAIL_MS) / 1000)
+					this.drain(s, s.lastActive)
+			} catch (err) {
+				this.warn(err)
+				this.discard(s, "discarded:error")
+			}
+			if (!s.done && !s.classed) this.discard(s, unclassedCode(s))
+		}
 		this.wake(s)
+		return veto
 	}
 
-	/**
-	 * Shutdown: finish open files (kept as cut when classed and voiced), let files waiting for a
-	 * slot begin and finish, then wait for every operation to settle.
-	 */
+	/** Settle outstanding operations. Files still missing reports are refused. */
 	async stop(): Promise<void> {
 		this.stopped = true
 		this.unrecorded.clear()
 		for (const s of [...this.parked.values()])
 			this.dropParked(s, false, "discarded:park-expired")
 		for (const s of [...this.sessions.values()]) this.endSession(s, "shutdown")
+		for (const file of this.checking.keys()) this.resume(file)
 		for (const file of [...this.held.keys()]) this.release(file)
 		this.drainStoreWaiters()
 		await this.idle()
 	}
 
+	/** publishTones writes only to the session owner, after the last operation.
+	 * A joined observation alone never has to wait on its own file. */
+	tonePending(observationId: string): boolean {
+		for (const group of [
+			this.sessions.values(),
+			this.parked.values(),
+			this.storeWaiters,
+			this.settling.values(),
+		])
+			for (const session of group)
+				if (session.owner === observationId) return true
+		return false
+	}
+
 	/** Resolves once every operation begun so far (and any continuation it admits) settled. */
 	async idle(): Promise<void> {
-		while (this.settling.size > 0) await Promise.all([...this.settling])
+		while (this.settling.size > 0) await Promise.all(this.settling.keys())
 	}
 
 	// === internals ===
@@ -2752,7 +3238,7 @@ export class WidebandAnalogRecorder {
 			discoveryId: s.discoveryId,
 		})
 		const file = s.file
-		const written = this.writtenTo(s, file)
+		const written = this.writtenTo(file)
 		this.endSession(s, "cancelled", until)
 		this.rememberEnd(s, Math.max(until, written))
 	}
@@ -2761,12 +3247,29 @@ export class WidebandAnalogRecorder {
 	 * Input sample past the last frame of `file` already pushed to its operation (−∞: none, or no
 	 * file): a file ended earlier than that still holds those frames.
 	 */
-	private writtenTo(s: Session, file: FileState | null): number {
+	private writtenTo(file: FileState | null): number {
 		if (file === null || file.failed || file.handle === null)
 			return Number.NEGATIVE_INFINITY
 		const written = file.frames - file.queue.length
 		if (written <= 0) return Number.NEGATIVE_INFINITY
-		return file.startSample + (written * s.fs) / ANALOG_AUDIO_RATE_HZ
+		return file.positions.to(written)
+	}
+
+	private coverage(s: Session, file: FileState) {
+		const to = Math.ceil(
+			Math.max(file.endSample ?? file.startSample, this.writtenTo(file)),
+		)
+		const bar = s.privacy.conflict(
+			s.targetHz,
+			Math.floor(file.positions.from),
+			to,
+		)
+		return {
+			bar,
+			to,
+			covered: s.privacy.covers(file.positions.from, to),
+			until: to + s.fs,
+		}
 	}
 
 	/** The channel's next file starts no earlier than `end` (recentEnds, the pre-roll floor). */
@@ -2774,6 +3277,7 @@ export class WidebandAnalogRecorder {
 		if (!Number.isFinite(end)) return
 		this.recentEnds.push({
 			sourceId: s.sourceId,
+			engineId: recordingEngineInstanceId(s.engine),
 			stream: s.stream,
 			epoch: s.epoch,
 			hz: s.targetHz,
@@ -2863,6 +3367,10 @@ export class WidebandAnalogRecorder {
 	): boolean {
 		if (this.refused.has(observationId)) return false
 		remember(this.refused, observationId)
+		// Even when the restart limit keeps the audio, the rejected join cannot date it.
+		const rejected =
+			s.file?.spans?.get(observationId) ?? s.activity.get(observationId)
+		if (rejected) rejected.rejected = true
 		this.decisions.note("refused:not-analog", {
 			sourceId: s.sourceId,
 			observationId,
@@ -2895,7 +3403,7 @@ export class WidebandAnalogRecorder {
 					? Number.POSITIVE_INFINITY
 					: span.last
 		const file = s.file
-		const written = this.writtenTo(s, file)
+		const written = this.writtenTo(file)
 		this.endSession(s, "cancelled", joinedAt, joinedLast)
 		// A continuation never repeats the kept file's audio (what it ends with, or what was already
 		// written past that), nor a joined signal that has ended. A dropped file (empty, or opened
@@ -3028,7 +3536,9 @@ export class WidebandAnalogRecorder {
 			this.deps.tuningRefused?.(input.sourceId)
 			return
 		}
-		// A continuation of a channel already recording joins whatever its classification.
+		let previousEnd = -Infinity
+		let predecessor: Session | undefined
+		let coresReturned = false
 		for (const s of this.sessions.values()) {
 			if (
 				s.done ||
@@ -3041,6 +3551,25 @@ export class WidebandAnalogRecorder {
 				Math.abs(s.targetHz - track.centreHz) > WIDEBAND_JOIN_TOLERANCE_HZ
 			)
 				continue
+			// A new call (even a barred one) seals the old hang while its audio drains.
+			const end = s.seg.endTarget
+			if (s.seg.fileStart === null) s.sealedAt ??= s.seg.previousEnd
+			else if (end !== null && track.startSample >= end) s.sealedAt ??= end
+			if (s.sealedAt !== undefined) {
+				if (s.sealedAt >= previousEnd) predecessor = s
+				if (s.next >= s.sealedAt) {
+					s.releaseCores()
+					coresReturned = true
+				}
+				previousEnd = Math.max(previousEnd, s.sealedAt)
+				continue
+			}
+			if (
+				(input.encrypted || !input.recordAllowed) &&
+				s.file &&
+				track.lastSample <= s.file.planned
+			)
+				continue
 			const bar = this.snapshotBar(s, track, barred, "joined")
 			if (bar !== null) {
 				// Its audio would land in this file (or its hang): discard the recording, as when a
@@ -3049,12 +3578,7 @@ export class WidebandAnalogRecorder {
 				this.refuse(s, bar, true)
 				return
 			}
-			// Never back-dated: a file it opens starts no earlier than the trusted run.
-			const events = s.seg.open(
-				observationId,
-				track.startSample,
-				epoch.trustedFromSample ?? Number.NEGATIVE_INFINITY,
-			)
+			s.seg.open(observationId, track.startSample)
 			s.observations.add(observationId)
 			if (observationId !== s.owner) {
 				if (admissionVerdict(...this.priorOf(s.discoveryId)) !== null)
@@ -3069,8 +3593,16 @@ export class WidebandAnalogRecorder {
 			s.lastActive = Math.max(s.lastActive, track.lastSample)
 			this.noteActivity(s, observationId, track)
 			this.byObservation.set(observationId, s.id)
-			this.applyEvents(s, events)
-			if (this.classify(s, observationId, input)) this.wake(s)
+			if (!this.classify(s, observationId, input)) return
+			// noteCopyTrack ran before this observation joined the file. A refused join is not in it.
+			if (
+				s.file &&
+				!s.file.finishing &&
+				!this.refused.has(observationId) &&
+				Number.isFinite(track.snrDb)
+			)
+				s.file.peakSnrDb = Math.max(s.file.peakSnrDb, track.snrDb)
+			this.wake(s)
 			return
 		}
 		const wide = barred === "refused:unclean" && startsWide(track)
@@ -3147,7 +3679,10 @@ export class WidebandAnalogRecorder {
 		// only when that brings the source under its limit. Over it (a limit that shrank under the
 		// running sessions) releasing every held file still starts nothing: they keep their grace.
 		const activeNow = this.activeOn(input.sourceId)
-		if (!toneOnly && activeNow >= cap) {
+		// Only the same channel's reply can take the draining call's place.
+		// Keep counting the overlap so even a chain of replies adds at most one.
+		const handoff = previousEnd > -Infinity && activeNow <= cap
+		if (!handoff && !toneOnly && activeNow >= cap) {
 			const heldHere = [...this.held].filter(
 				([, h]) => h.s.sourceId === input.sourceId,
 			)
@@ -3173,7 +3708,7 @@ export class WidebandAnalogRecorder {
 		// priority) or a tone-only session's past its window; a digital candidate only the latter.
 		// Only when one eviction makes room (the source exactly at its limit): over it, an
 		// eviction would stop a recording and still start nothing.
-		if (this.activeOn(input.sourceId) === cap)
+		if (!handoff && this.activeOn(input.sourceId) === cap)
 			this.evict(
 				input.sourceId,
 				analog
@@ -3188,10 +3723,11 @@ export class WidebandAnalogRecorder {
 						engine.liveEdge() +
 						Math.round((WIDEBAND_YIELD_RESERVE_MS * epoch.sampleRateHz) / 1000),
 				},
+				input.analogFm,
 			)
 		// Still full: not refused, the next snapshot tries again.
 		const before = this.activeOn(input.sourceId)
-		if (before >= cap) {
+		if (!handoff && before >= cap) {
 			this.decisions.note(full, ref)
 			return
 		}
@@ -3200,14 +3736,18 @@ export class WidebandAnalogRecorder {
 		// so it waits for one to end like a full source (not refused, retried next snapshot). A
 		// shadow takes no operation until it is classed, so it is not held back here: classed
 		// beside a full store, its voiced file waits for an operation (storeWaiters).
-		if (input.analogFm && this.analogHeld() >= MAX_ACTIVE_ANALOG_OPERATIONS) {
+		if (
+			!handoff &&
+			input.analogFm &&
+			this.analogHeld() >= MAX_ACTIVE_ANALOG_OPERATIONS
+		) {
 			this.decisions.note("refused:slots", ref)
 			return
 		}
 		// A shadow beside a full store while MAX_STORE_WAITERS files already wait for it: once
 		// classed and voiced it could only be dropped (admit), so it waits like a full source.
 		if (
-			!input.analogFm &&
+			(!input.analogFm || handoff) &&
 			this.storeWaiting() >= MAX_STORE_WAITERS &&
 			this.storeFull(input.sourceId)
 		) {
@@ -3217,7 +3757,7 @@ export class WidebandAnalogRecorder {
 		const reserve = this.deps.reserveCores
 		const cores = widebandSessionCores(epoch.sampleRateHz)
 		let release: (() => void) | null = () => undefined
-		if (reserve && before >= bound.cap) {
+		if (reserve && before - Number(handoff && coresReturned) >= bound.cap) {
 			// Above the budget's slots (a calm reading's room): only while the shared budget keeps
 			// a probe's room free beside it (WIDEBAND_PROBE_ROOM_CORES), asked as one reservation
 			// given back at once, then its own cores.
@@ -3244,7 +3784,10 @@ export class WidebandAnalogRecorder {
 			this.startSession(input, engine, epoch, settings, releaseOnce, [
 				wide,
 				toneOnly,
+				previousEnd,
 			])
+			if (predecessor && this.owns(observationId))
+				predecessor.hasSuccessor = true
 			// Started above the floor under a calm reading: it spends that reading's room, on
 			// every source (the reading does not hold its cost yet).
 			if (
@@ -3291,7 +3834,17 @@ export class WidebandAnalogRecorder {
 		by: "analog" | "shadow" | "none",
 		cap: number,
 		candidate: { observationId: string; until: number },
+		classed: boolean,
 	): void {
+		// A classed candidate starts only below the store's overall limit (track), so a session
+		// gives its slot up only when what it counts for in analogHeld then leaves room: nothing
+		// for a shadow, nor for a tone-only session whose ended file would still wait.
+		const held = classed ? this.analogHeld() : 0
+		const makesRoom = (s: Session): boolean => {
+			const waits = s.toneOnly && s.ops === 0 && s.waiting.length > 0
+			const frees = !s.classed || waits ? 0 : Math.max(1, s.ops)
+			return held - frees < MAX_ACTIVE_ANALOG_OPERATIONS
+		}
 		// A yielding session's file is still finishing: its slot frees when it settles.
 		for (const y of this.yielding) if (y.sourceId === sourceId) return
 		let spent: Session | undefined
@@ -3300,29 +3853,33 @@ export class WidebandAnalogRecorder {
 		let other: Session | undefined
 		let shields = Math.max(0, cap - 1)
 		for (const s of this.sessions.values()) {
-			if (s.done || s.sourceId !== sourceId) continue
+			if (s.done || s.sealedAt !== undefined || s.sourceId !== sourceId)
+				continue
 			if (s.classed && s.toneOnly) {
 				// Oldest first (sessions keep their start order).
 				const onAir = voicedSpan(s).voiced !== null
 				const shielded = onAir && shields > 0
 				if (shielded) shields--
-				if (tone === undefined && toneOnlyYields(by, s.inTrack, shielded))
+				if (
+					tone === undefined &&
+					toneOnlyYields(by, s.inTrack, shielded) &&
+					makesRoom(s)
+				)
 					tone = s
 				continue
 			}
-			if (s.ops !== 0) continue
-			if (spent === undefined && hopeless(s)) spent = s
+			if (s.ops !== 0 || !makesRoom(s)) continue
+			if (hopeless(s)) spent = shadowVictim(spent, s)
 			if (s.digital && !s.classed) {
-				digital ??= s
+				digital = shadowVictim(digital, s)
 				continue
 			}
 			if (
 				by === "analog" &&
-				other === undefined &&
 				(!s.classed ||
 					(!s.qualified && s.heard >= WIDEBAND_EVICT_MIN_HEARD_FRAMES))
 			)
-				other = s
+				other = shadowVictim(other, s)
 		}
 		if (spent) this.expireDigital(spent, "evicted")
 		else if (by !== "none" && digital) this.refuse(digital, "evicted", true)
@@ -3410,7 +3967,7 @@ export class WidebandAnalogRecorder {
 		epoch: ReturnType<WidebandEngineView["currentEpoch"]>,
 		settings: { preRollMs: number; hangMs: number; ringSeconds?: number },
 		releaseCores: () => void,
-		[wide, toneRequired]: [boolean, boolean],
+		[wide, toneRequired, previousEnd]: [boolean, boolean, number],
 	): void {
 		const { track } = input
 		const trust = epoch.tuningTrust
@@ -3432,16 +3989,20 @@ export class WidebandAnalogRecorder {
 		})
 		// Never back-dated: nothing before the trusted run's start (its pre-roll included) is in
 		// a file labelled with its trust.
+		const privacy = this.privacyFor(engine, input.sourceId, epoch)
 		const floor = Math.max(
+			privacy.afterBar(track.centreHz, track.startSample),
 			epoch.startSample ?? 0,
 			epoch.trustedFromSample ?? 0,
 			this.recentEnd(input.sourceId, track),
+			previousEnd,
 		)
 		const ringSeconds = settings.ringSeconds ?? WIDEBAND_DEFAULT_RING_SECONDS
 		const ring = Math.max(0, ringSeconds) * fs
 		const margin = Math.min(WIDEBAND_RING_MARGIN_MS * perMs, ring / 2)
 		const maxBacklog = Math.max(0, Math.floor(ring - margin))
 		const s: Session = {
+			privacy,
 			id: ulid(this.deps.now()).toLowerCase(),
 			sourceId: input.sourceId,
 			engine,
@@ -3484,6 +4045,14 @@ export class WidebandAnalogRecorder {
 					}
 				: null,
 			qualified: false,
+			peakSnrDb: Number.isFinite(track.snrDb)
+				? track.snrDb
+				: Number.NEGATIVE_INFINITY,
+			obwHz:
+				Number.isFinite(track.obwHz) && track.obwHz > 0 ? track.obwHz : null,
+			localSnrDb: finiteOrNull(track.localSnrDb),
+			artefactSeen: artefactFlag(track),
+			voiceProved: false,
 			heard: 0,
 			meter: new VoiceOnAirMeter(),
 			mask: new Uint8Array(0),
@@ -3499,11 +4068,17 @@ export class WidebandAnalogRecorder {
 			activity: new Map([
 				[
 					input.observationId,
-					{ start: track.startSample, last: track.lastSample, open: true },
+					{
+						start: track.startSample,
+						onset: track.startSample,
+						last: track.lastSample,
+						open: true,
+					},
 				],
 			]),
 			seg,
 			chain,
+			chainEnd: null,
 			onset: track.startSample,
 			vetoFrom:
 				track.startSample - Math.round(Math.max(0, settings.preRollMs) * perMs),
@@ -3543,16 +4118,22 @@ export class WidebandAnalogRecorder {
 			this.dispose(s)
 			return
 		}
+		// Only the first file shares the session's opening SNR.
+		s.file.peakSnrDb = s.peakSnrDb
 		s.next = s.file.startSample
 		s.untap = engine.tap(() => this.wake(s))
 		this.wake(s)
 	}
 
 	private recentEnd(sourceId: string, track: TrackSnapshot): number {
+		// A replacement engine can reuse both visit numbers with a fresh sample clock.
+		const engine = this.deps.engine(sourceId)
+		const engineId = engine && recordingEngineInstanceId(engine)
 		let end = Number.NEGATIVE_INFINITY
 		for (const r of this.recentEnds)
 			if (
 				r.sourceId === sourceId &&
+				r.engineId === engineId &&
 				r.stream === track.stream &&
 				r.epoch === track.epoch &&
 				Math.abs(r.hz - track.centreHz) <= WIDEBAND_JOIN_TOLERANCE_HZ
@@ -3567,9 +4148,10 @@ export class WidebandAnalogRecorder {
 				if (s.file && s.file.endSample === null) {
 					s.file.endSample = ev.sample
 					s.file.cut = this.cutOf(s, ev.cut ?? "completed")
-				}
+				} else if (s.pendingStart !== null) s.pendingEnd = ev
 				continue
 			}
+			delete s.pendingEnd
 			if (s.file) s.pendingStart = ev.sample
 			else this.openFile(s, ev.sample)
 		}
@@ -3713,14 +4295,19 @@ export class WidebandAnalogRecorder {
 			gapRun: 0,
 			gapFrom: 0,
 			gate: new VoiceActivityGate(),
-			ctcss: new CtcssBank(RECORDER_TONE_QUIET),
-			dcs: new DcsDecoder(),
+			provisionalTones:
+				!s.classed || s.toneOnly || s.discoveryId === null
+					? new FileTones()
+					: null,
+			toneRuns: [],
+			writtenTones: null,
 			toneHz: null,
 			toneCoverage: null,
 			toneClass: new ToneClassEvidence(),
 			speech: new SpeechContentMeter({
 				envelope: this.deps.copies !== undefined,
 				quieting: true,
+				symbolClock: true,
 			}),
 			peakSnrDb: Number.NEGATIVE_INFINITY,
 			peakDbfs: Number.NEGATIVE_INFINITY,
@@ -3732,11 +4319,25 @@ export class WidebandAnalogRecorder {
 			copyEnd: null,
 			judgedSpeech:
 				s.classed || s.toneRequired ? null : new SpeechContentMeter(),
+			proofSpeech:
+				this.deps.proveVoice === undefined || s.discoveryId !== null
+					? null
+					: new SpeechContentMeter({
+							envelope: this.deps.copies !== undefined,
+							quieting: true,
+							symbolClock: true,
+						}),
+			proofVerdict: undefined,
+			speechFed: false,
 			speechPriorAt: 0,
 			classTone: null,
 			toneCarried: false,
 			rollOver: false,
 			planned: startSample,
+			openedSample: startSample,
+			openedMs: this.wallAt(s.engine, s.fs, startSample),
+			spans: s.activityOverflow ? null : new Map(s.activity),
+			positions: new InputPositions(startSample),
 			startSample,
 			endSample: null,
 			cut: "completed",
@@ -3760,8 +4361,6 @@ export class WidebandAnalogRecorder {
 			waitSeq: 0,
 			continuation: false,
 			storeSince: null,
-			noiseReadsBefore: null,
-			noiseLatchedBefore: false,
 		}
 		s.file = file
 		s.files.add(file)
@@ -3830,6 +4429,9 @@ export class WidebandAnalogRecorder {
 		// A file that waited for a slot begins even during stop(): the store stays open until the
 		// recorder's shutdown resolved, which waits for it (at most MAX_WAITING_FILES per session).
 		if (file.failed || file.handle !== null || s.discoveryId === null) return
+		// A proved discovery may have been retracted or evicted since (a file that waited): asked
+		// again once per file (the owner's discovery, or one more proof), else the file is lost.
+		if (s.voiceProved && !this.proofHolds(s, file)) return
 		const binding: RecordingBinding = Object.freeze({
 			sourceId: s.sourceId,
 			engineInstanceId: recordingEngineInstanceId(s.engine),
@@ -3868,6 +4470,7 @@ export class WidebandAnalogRecorder {
 		file.handle = handle
 		for (const gap of file.gaps.splice(0)) handle.addGap(gap)
 		s.ops++
+		s.privacy.writers++
 		this.unsettled.set(s.sourceId, (this.unsettled.get(s.sourceId) ?? 0) + 1)
 		const settled = handle.settled
 			.then(receipt => this.onSettled(s, file, receipt))
@@ -3877,8 +4480,11 @@ export class WidebandAnalogRecorder {
 				const left = (this.unsettled.get(s.sourceId) ?? 1) - 1
 				if (left > 0) this.unsettled.set(s.sourceId, left)
 				else this.unsettled.delete(s.sourceId)
-				this.settling.delete(settled)
 				s.files.delete(file)
+				s.privacy.writers--
+				s.privacy.recalls.delete(file)
+				this.checking.get(file)?.cancel()
+				this.checking.delete(file)
 				s.ops--
 				// One at a time: this session's next waiting file may begin now it holds no slot. It
 				// joins the store waiters as a continuation, served before new waiters
@@ -3888,11 +4494,15 @@ export class WidebandAnalogRecorder {
 					for (const f of s.waiting) f.continuation = true
 					this.addStoreWaiter(s)
 				}
-				this.drainStoreWaiters()
-				if (s.ops === 0 || !s.done) this.yielding.delete(s)
-				this.publishTones(s)
+				try {
+					this.drainStoreWaiters()
+					if (s.ops === 0 || !s.done) this.yielding.delete(s)
+					this.publishTones(s)
+				} finally {
+					this.settling.delete(settled)
+				}
 			})
-		this.settling.add(settled)
+		this.settling.set(settled, s)
 		handle.ready.then(
 			() => {
 				file.ready = true
@@ -3977,13 +4587,21 @@ export class WidebandAnalogRecorder {
 			}
 		}
 		s.lastClose = null
-		s.activity.set(observationId, {
+		const activity = {
 			start,
+			onset: track.startSample,
 			last: track.lastSample,
 			open: true,
-		})
+		}
+		s.activity.set(observationId, activity)
+		const file = s.file
+		if (file?.spans) {
+			file.spans.set(observationId, activity)
+			if (file.spans.size > WIDEBAND_MAX_ACTIVITY) file.spans = null
+		}
 		this.noteFileTx(s, observationId)
 		if (s.activity.size <= WIDEBAND_MAX_ACTIVITY) return
+		s.activityOverflow = true
 		for (const [id, a] of s.activity)
 			if (!a.open) {
 				s.activity.delete(id)
@@ -4052,7 +4670,7 @@ export class WidebandAnalogRecorder {
 
 	/**
 	 * Refused: drop the session and do not try its observations again. `everyFile` (an
-	 * observation turned encrypted, opted out, unclean or not analog) also cancels the session's
+	 * observation turned unclean or not analog) also cancels the session's
 	 * earlier files still finishing or waiting, a roll-over's first file among them; otherwise only
 	 * the current file goes and an earlier complete file is still written.
 	 */
@@ -4062,6 +4680,10 @@ export class WidebandAnalogRecorder {
 		everyFile = false,
 	): void {
 		for (const id of s.observations) remember(this.refused, id)
+		if (code === "refused:encrypted" || code === "refused:record-disabled") {
+			// Earlier waiters have their own gate, finishing files their own recall.
+			everyFile = false
+		}
 		this.terminate(s, this.cancelSession(s, "cancelled", everyFile), code)
 	}
 
@@ -4252,6 +4874,7 @@ export class WidebandAnalogRecorder {
 				sourceId: s.sourceId,
 				observationId: s.owner,
 				discoveryId: s.discoveryId,
+				...(s.voiceProved ? { discoveryVia: "voice-proof" as const } : {}),
 			},
 			true,
 			s.unclean === null
@@ -4273,6 +4896,12 @@ export class WidebandAnalogRecorder {
 		barred: ScannerRecorderDecision | null,
 		via: ScannerRecorderFlagSource,
 	): ScannerRecorderDecision | null {
+		if (Number.isFinite(track.snrDb) && track.snrDb > s.peakSnrDb)
+			s.peakSnrDb = track.snrDb
+		if (Number.isFinite(track.obwHz) && track.obwHz > 0) s.obwHz = track.obwHz
+		const local = finiteOrNull(track.localSnrDb)
+		if (local !== null) s.localSnrDb = local
+		if (artefactFlag(track)) s.artefactSeen = true
 		const c = countSnapshot(s, track, barred)
 		s.snapshots = c.snapshots
 		if (c.flag === null) return c.bar
@@ -4416,8 +5045,18 @@ export class WidebandAnalogRecorder {
 		return this.grant.session === s ? this.grant.left : 0
 	}
 
-	private drain(s: Session): void {
+	private drain(s: Session, through = Infinity): void {
 		if (s.done) return
+		if (through !== Infinity) {
+			const now = this.clock()
+			if (this.closeDeadline === Infinity) {
+				this.closeDeadline = now + CLOSE_BUDGET_MS
+				this.schedule(() => {
+					this.closeDeadline = Infinity
+				})
+			}
+			if (now >= this.closeDeadline) return
+		}
 		const engine = this.deps.engine(s.sourceId)
 		if (engine !== s.engine) {
 			this.endSession(s, "stream-changed")
@@ -4503,26 +5142,42 @@ export class WidebandAnalogRecorder {
 				s.file.cut = cut
 			}
 		}
-		const edge = readableEdge(s, liveEdge)
+		const edge = readableEdge(s, Math.min(liveEdge, through))
 		this.applyEvents(s, s.seg.advance(edge))
 		const file = s.file
 		if (!file) {
 			this.dispose(s)
 			return
 		}
+		// The opening track can precede its own block summary. Clamp before
+		// the first ring read so no filter history comes from a missing block.
+		if (s.chainEnd === null && file.frames === 0) {
+			const run = s.privacy.runAt(s.onset)
+			if (run && run.from > s.next) {
+				s.next = run.from
+				file.planned = run.from
+				file.startSample = run.from
+				file.positions = new InputPositions(run.from)
+			}
+		}
 		// The target moves when a long input gap ends the file (gapTo).
 		const target = (): number =>
-			Math.min(edge, file.endSample ?? Number.POSITIVE_INFINITY)
+			Math.min(edge, file.endSample ?? Infinity, s.sealedAt ?? Infinity)
 		// Slices until caught up, for WIDEBAND_TURN_BUDGET_MS (at least one), and past it while
 		// the backlog is within WIDEBAND_RING_MARGIN_MS of the ring's oldest end, if this
 		// session holds the turn's catch-up grant (catchUp; the documented exception).
 		const started = this.clock()
 		let catching = false
+		// A close also bounds fragmented reads and never takes a catch-up grant.
+		let slices = 0
 		while (s.next < target()) {
+			if (through !== Infinity && ++slices > CLOSE_TAIL_MS / WIDEBAND_SLICE_MS)
+				return
 			const demodulated = this.readSlice(s, file, engine, target())
 			if (s.done || s.file !== file) return
-			// A slice that read nothing cost no DSP: it spends neither the budget nor the grant.
-			if (demodulated === 0) continue
+			if (through !== Infinity && this.clock() >= this.closeDeadline) return
+			// An empty read spends no normal drain budget or catch-up grant.
+			if (through !== Infinity || demodulated === 0) continue
 			if (catching && this.grant !== null)
 				this.grant.left = Math.max(0, this.grant.left - demodulated)
 			if (this.clock() - started < WIDEBAND_TURN_BUDGET_MS) continue
@@ -4579,14 +5234,23 @@ export class WidebandAnalogRecorder {
 		}
 		if (r.startSample > s.next) this.gapTo(s, file, r.startSample)
 		if (s.done || s.file !== file) return 0
+		// Silence bypasses the DSP. Never carry delay lines across missing IQ,
+		// even when the gap was shorter than one output frame or crossed a roll.
+		if (s.chainEnd !== null && s.chainEnd !== r.startSample)
+			s.chain = createWidebandNfmChain({
+				inputRateHz: s.fs,
+				offsetHz: s.targetHz - s.captureCentreHz,
+			})
 		for (let o = 0; o < r.bytes.length; o += MAX_SLICE_SAMPLES * 2) {
-			const pcm = s.chain.process(
-				r.bytes.subarray(
-					o,
-					Math.min(r.bytes.length, o + MAX_SLICE_SAMPLES * 2),
-				),
+			const end = Math.min(r.bytes.length, o + MAX_SLICE_SAMPLES * 2)
+			const pcm = s.chain.process(r.bytes.subarray(o, end))
+			s.chainEnd = r.startSample + end / 2
+			this.enqueue(
+				s,
+				file,
+				{ pcm, tone: s.chain.toneAudio().slice() },
+				s.chainEnd,
 			)
-			this.enqueue(s, file, { pcm, tone: s.chain.toneAudio().slice() })
 			if (s.done || s.file !== file) return r.bytes.length / 2
 		}
 		s.next = r.startSample + r.bytes.length / 2
@@ -4602,6 +5266,7 @@ export class WidebandAnalogRecorder {
 			// Nothing produced yet: the pre-roll simply starts later (the ring did not reach). Past
 			// one engine block the file lost audio it should hold: it is kept as cut.
 			file.startSample = to
+			file.positions = new InputPositions(to)
 			s.next = to
 			if (to - file.planned > (WIDEBAND_HEAD_CUT_TOLERANCE_MS * s.fs) / 1000)
 				file.headCut = true
@@ -4643,7 +5308,7 @@ export class WidebandAnalogRecorder {
 		// The tone detectors and the class evidence hear the fill as before (every keep, class and
 		// admission decision counts it), marked as gap: a block holding it is never quiet and a
 		// file with any reads no "No tone heard" (gapSamples, toneFactOf).
-		this.enqueue(s, file, { pcm: silence, tone: silence, gap: true })
+		this.enqueue(s, file, { pcm: silence, tone: silence, gap: true }, to)
 		s.next = to
 	}
 
@@ -4661,7 +5326,7 @@ export class WidebandAnalogRecorder {
 		return n
 	}
 
-	private enqueue(s: Session, file: FileState, f: Frames): void {
+	private enqueue(s: Session, file: FileState, f: Frames, to?: number): void {
 		if (f.pcm.length === 0) return
 		if (this.buffered(s) + f.pcm.length > WIDEBAND_MAX_BUFFERED_FRAMES) {
 			// Unclassed for a minute, or the writer is not keeping up: this file is lost.
@@ -4671,6 +5336,7 @@ export class WidebandAnalogRecorder {
 		file.queue.push(f.pcm)
 		file.unjudged.push(f)
 		file.frames += f.pcm.length
+		if (to !== undefined) file.positions.add(file.frames, to)
 	}
 
 	/**
@@ -4680,6 +5346,16 @@ export class WidebandAnalogRecorder {
 	 * audio in a file without it ends and is refused.
 	 */
 	private judge(s: Session, file: FileState, until: number): void {
+		// A cut can reach the final judgment through finishFile as well as drain.
+		if (
+			this.closeDeadline !== Infinity &&
+			!s.classed &&
+			s.observations.size === 0 &&
+			this.clock() >= this.closeDeadline
+		) {
+			this.discard(s, unclassedCode(s))
+			return
+		}
 		while (file.judged < until && file.unjudged.length > 0) {
 			const head = file.unjudged[0]!
 			const n = Math.min(head.pcm.length, until - file.judged)
@@ -4690,16 +5366,11 @@ export class WidebandAnalogRecorder {
 					tone: head.tone?.subarray(n) ?? null,
 					gap: head.gap === true,
 				}
-			if (head.tone !== null)
-				this.toneFrames(
-					s,
-					file,
-					file.judged,
-					head.tone.subarray(0, n),
-					head.gap === true,
-				)
+			if (head.tone !== null) this.toneFrames(s, file, head, n)
 			if (s.classed) file.judgedSpeech = null
 			else file.judgedSpeech?.push(head.pcm.subarray(0, n))
+			if (s.discoveryId !== null) file.proofSpeech = null
+			else file.proofSpeech?.push(head.pcm.subarray(0, n))
 			this.gateFrames(s, file, file.judged, head.pcm.subarray(0, n))
 			file.judged += n
 		}
@@ -4767,7 +5438,7 @@ export class WidebandAnalogRecorder {
 	}
 
 	/**
-	 * The second own-audio class, next to the tone (docs/SCANNER.md, "Own-audio class"): a voiced
+	 * The second own-audio class, next to the tone (docs/engineering/scanner-rules.md#own-audio-class): a voiced
 	 * shadow with no tone is classed analog-fm (`toneOnly` and `speechOnly`) when, in this order
 	 * (cheapest first, the prior read last): its owner's latest snapshot has no digital spectral
 	 * class (`digital` false: carrier, unknown or analog-fm), it was not admitted under a strong
@@ -4814,30 +5485,66 @@ export class WidebandAnalogRecorder {
 	}
 
 	/**
-	 * CTCSS and DCS input: only frames inside the observed activity (no pre-roll, no hang noise).
-	 * `gap`: a source gap's fill, which the bank takes as gap samples (CtcssBank.pushGapSample).
+	 * Freeze the activity bounds when judged. Reuse the consumed queue entry for its
+	 * in-track twin. A later write may drop either end, even after the session closed.
 	 */
 	private toneFrames(
 		s: Session,
 		file: FileState,
-		first: number,
-		tone: Int16Array,
-		gap: boolean,
+		head: Frames,
+		n: number,
 	): void {
-		const bank = file.ctcss
-		if (bank === null) return
-		const evidence = file.toneClass
-		const dcs = file.dcs
 		const perFrame = s.fs / ANALOG_AUDIO_RATE_HZ
-		for (let i = 0; i < tone.length; i++) {
-			const sample = file.startSample + (first + i) * perFrame
-			if (sample >= s.onset && sample <= s.lastActive) {
-				const t = tone[i]!
-				if (gap) bank.pushGapSample(t / 32_768)
-				else bank.pushSample(t / 32_768)
-				dcs?.pushSample(t / 32_768)
-				evidence?.tone(bank, t)
-			}
+		const from = Math.max(
+			0,
+			Math.ceil((s.onset - file.startSample) / perFrame) - file.judged,
+		)
+		const to = Math.min(
+			n,
+			Math.floor((s.lastActive - file.startSample) / perFrame) +
+				1 -
+				file.judged,
+		)
+		if (from >= to) return
+		const tone = head.tone!
+		file.provisionalTones?.push(
+			tone,
+			from,
+			to,
+			head.gap === true,
+			file.toneClass,
+		)
+		head.toneAt =
+			file.judged + from + Math.round(file.headTrimSamples / perFrame)
+		if (from !== 0 || to !== tone.length) head.tone = tone.subarray(from, to)
+		file.toneRuns.push(head)
+	}
+
+	/** Consume only the in-track part of this bounded write. Never replay a file at finish. */
+	private writtenToneFrames(
+		s: Session,
+		file: FileState,
+		written: number,
+		count: number,
+	): void {
+		const from =
+			written + Math.round((file.headTrimSamples * ANALOG_AUDIO_RATE_HZ) / s.fs)
+		const to = from + count
+		const detectors = (file.writtenTones ??= new FileTones())
+		while (file.toneRuns.length > 0) {
+			const run = file.toneRuns[0]!
+			const start = run.toneAt!
+			if (start >= to) break
+			const tone = run.tone!
+			detectors.push(
+				tone,
+				Math.max(0, from - start),
+				Math.min(tone.length, to - start),
+				run.gap === true,
+				null,
+			)
+			if (start + tone.length > to) break
+			file.toneRuns.shift()
 		}
 	}
 
@@ -4931,7 +5638,15 @@ export class WidebandAnalogRecorder {
 	private flush(s: Session, file: FileState, until: number): void {
 		if (!file.ready || file.writing || file.failed) return
 		const written = file.frames - file.queue.length
+		// A partial push commits the whole slice's input. Keep a slice
+		// crossing the analysis boundary queued so finishFile can trim it.
+		const run = file.finishing
+			? undefined
+			: s.privacy.runAt(Math.max(file.positions.from, s.onset))
 		const allowed = Math.min(
+			run && (until <= run.to || run.to === s.privacy.through)
+				? file.positions.framesThrough(run.to)
+				: file.frames,
 			file.judged,
 			this.framesAt(s, file, until),
 			file.endSample === null
@@ -4957,19 +5672,23 @@ export class WidebandAnalogRecorder {
 		}
 		const budget = Math.min(PUSH_FRAMES, allowed - written)
 		const chunk = file.queue.take(budget)
+		this.writtenToneFrames(s, file, written, chunk.length)
 		// The trim's faded head was heard unfaded (trimHead): the meter skips it here.
 		const skip = Math.min(file.speechSkip, chunk.length)
 		file.speechSkip -= skip
-		file.speech.push(skip === 0 ? chunk : chunk.subarray(skip))
+		if (!file.speechFed)
+			file.speech.push(skip === 0 ? chunk : chunk.subarray(skip))
 		file.writing = true
 		handle.push(chunk).then(
 			() => {
 				file.writing = false
+				if (file.failed) return
 				if (s.file === file && !s.done) this.wake(s)
 				else if (file.finishing) this.completeFinish(s, file)
 			},
 			() => {
 				file.writing = false
+				if (file.failed) return
 				file.failed = true
 				// Its decision comes with the receipt (onSettled): the push fails the same way whether the
 				// disk failed or the store already cancelled the operation, which only the receipt tells.
@@ -4990,10 +5709,11 @@ export class WidebandAnalogRecorder {
 	 * fades the first 20 ms written in (also with no trim). A roll-over part (it continues a voice) is
 	 * neither trimmed nor faded; a file holding a filled input gap (gap frame indexes already given)
 	 * or one whose head the ring no longer held (headCut: its onset may be gone) is only faded. The
-	 * dropped frames leave the queue and, when not judged yet, `unjudged` (the gate and the tone
-	 * bank never hear them; what they already heard stays heard). The speech measure (`speech`)
+	 * dropped frames leave the queue and, when not judged yet, `unjudged` (the gate and provisional
+	 * class keep what they heard; the file detectors see only the frames actually written).
+	 * The speech measure (`speech`)
 	 * hears them here, and the head unfaded (its write skips it, `speechSkip`): it measures the
-	 * untrimmed audio, so no verdict or reading depends on the trim, and the copy fingerprint (its
+	 * untrimmed audio, so its speech readings do not depend on the trim, and the copy fingerprint (its
 	 * envelope) starts where the file opened. `startSample` moves past them, so `startedAt` and the
 	 * copy span (captured again here when the file already ended) are the first written sample;
 	 * the decode check, the snapshot class and the fingerprint read the opening start. One pass
@@ -5007,8 +5727,13 @@ export class WidebandAnalogRecorder {
 		}
 		if (cut > 0) {
 			// The meter hears what is cut (the verdict never depends on the trim).
-			file.speech.push(file.queue.take(cut))
+			const dropped = file.queue.take(cut)
+			if (!file.speechFed) file.speech.push(dropped)
 			file.frames -= cut
+			file.positions = file.positions.suffix(
+				cut,
+				Math.ceil((s.fs * WIDEBAND_SLICE_MS) / 1000),
+			)
 			let unjudged = cut - file.judged
 			file.judged = Math.max(0, file.judged - cut)
 			while (unjudged > 0 && file.unjudged.length > 0) {
@@ -5037,17 +5762,30 @@ export class WidebandAnalogRecorder {
 			Math.min(ONSET_FADE_SAMPLES, file.queue.length),
 		)
 		// The meter hears the head unfaded, now; its write skips it (flush).
-		file.speech.push(head)
-		file.speechSkip = head.length
+		if (!file.speechFed) {
+			file.speech.push(head)
+			file.speechSkip = head.length
+		}
 		file.queue.unshift(fadeIn(head))
 	}
 
 	/** The file reached its end sample: judge and write what belongs to it, then finish it. */
 	private finishFile(s: Session, file: FileState): void {
 		file.finishing = true
-		const endedAt = file.endSample ?? s.next
-		this.captureCopyEnd(s, file, endedAt)
-		const endFrames = this.framesAt(s, file, endedAt)
+		// Trim only the queued tail of the current run. Never jump a hole
+		// inside a call. The final check also covers anything already pushed.
+		const run = s.privacy.runAt(Math.max(file.positions.from, s.onset))
+		const target = file.endSample ?? s.next
+		const endedAt =
+			run && run.to === s.privacy.through ? Math.min(target, run.to) : target
+		file.endSample = endedAt
+		// Even a target inside the run can fall in a slice crossing its end.
+		const endFrames = Math.min(
+			this.framesAt(s, file, endedAt),
+			run && endedAt <= run.to
+				? file.positions.framesThrough(run.to)
+				: file.frames,
+		)
 		this.judge(s, file, endFrames)
 		if (file.failed) {
 			this.revokeWaivers(s)
@@ -5055,35 +5793,26 @@ export class WidebandAnalogRecorder {
 			if (!s.done) this.dispose(s)
 			return
 		}
-		// Frames past the end belong to the next file (roll-over or a new transmission) or go.
+		// Only a roll-over can take frames past the end. A new call reads fresh IQ.
 		const excess = Math.max(0, file.frames - endFrames)
 		const carry = file.queue.takeTail(excess)
 		file.frames -= carry.reduce((n, f) => n + f.length, 0)
+		// Intermod overlap uses the retained PCM duration. Privacy still
+		// checks the full input through endedAt and every pushed slice.
+		this.captureCopyEnd(
+			s,
+			file,
+			file.startSample + (file.frames * s.fs) / ANALOG_AUDIO_RATE_HZ,
+		)
 		file.unjudged.length = 0
 		if (
 			file.headCut &&
 			(file.cut === "completed" || file.cut === "duration-limit")
 		)
 			file.cut = "source-lost"
-		file.toneHz = file.ctcss?.result() ?? null
 		file.classTone = file.toneClass?.result(true) ?? null
 		file.toneClass = null
-		file.toneCoverage =
-			file.ctcss === null || file.dcs === null
-				? null
-				: {
-						ctcssBlocks: file.ctcss.blockCount(),
-						votedBlocks: file.ctcss.votedBlockCount(),
-						partialBlocks: file.ctcss.partialBlockCount(),
-						quietBlocks: file.ctcss.quietBlockCount(),
-						gapSamples: file.ctcss.gapSampleCount(),
-						dcsSamples: file.dcs.sampleCount(),
-						dcsChain: file.dcs.longestChain(),
-						dcsLoneHits: file.dcs.loneHitCount(),
-						dcsAnyChain: file.dcs.anyValidChain(),
-						dcs: file.dcs.result(),
-						ownTone: file.classTone !== null || file.toneCarried,
-					}
+		if (s.discoveryId !== null) file.provisionalTones = null
 		if (
 			s.toneOnly &&
 			!s.speechOnly &&
@@ -5095,13 +5824,13 @@ export class WidebandAnalogRecorder {
 			this.endFile(s, file, "discarded:unclassed")
 			file.failed = true
 		}
-		file.ctcss = null
-		file.dcs = null
 		const next = s.pendingStart
 		s.pendingStart = null
 		s.file = null
 		if (next !== null && !this.stopped) {
 			this.openFile(s, next)
+			// A backlogged advance can end the continuation before it opens.
+			if (s.pendingEnd) this.applyEvents(s, [s.pendingEnd])
 			const cont = s.file as FileState | null
 			if (cont && file.cut === "duration-limit") cont.rollOver = true
 			if (
@@ -5116,6 +5845,10 @@ export class WidebandAnalogRecorder {
 				// The carried frames are samples [endedAt, s.next): keep those from `next` on (not
 				// for the CTCSS bank: their tone twin is gone).
 				let skip = Math.round(((next - endedAt) * ANALOG_AUDIO_RATE_HZ) / s.fs)
+				cont.positions = file.positions.suffix(
+					file.frames + skip,
+					Math.ceil((s.fs * WIDEBAND_SLICE_MS) / 1000),
+				)
 				for (const part of carry) {
 					if (skip >= part.length) {
 						skip -= part.length
@@ -5245,6 +5978,12 @@ export class WidebandAnalogRecorder {
 		// Promote only once every contributing observation closed: an open one's close may still
 		// carry an encrypted or opted-out veto (WIDEBAND_PARK_MS bounds the wait).
 		if (s.observations.size > 0) return
+		// Classed and voiced with no discovery: its parked files' own audio may prove one.
+		if (s.classed && s.discoveryId === null && s.qualified) {
+			if (this.proveVoice(s, [...s.files]))
+				for (const f of s.files) this.adoptProofSpeech(f)
+			if (!this.parked.has(s.id)) return
+		}
 		if (s.classed && s.discoveryId !== null) {
 			this.unpark(s)
 			for (const id of s.observations)
@@ -5304,11 +6043,15 @@ export class WidebandAnalogRecorder {
 		// was merged into) during its air time may have arrived after the last snapshot. One
 		// arriving after the finish was asked no longer discards (the file is being finalized),
 		// and neither does one of a joined other transmission (its join ends the session).
-		if (
-			!file.failed &&
-			!file.finishAsked &&
-			(s.vetoed || this.ownerVeto(s, undefined) === "own")
-		) {
+		const veto =
+			file.failed || file.finishAsked
+				? null
+				: s.vetoed
+					? "own"
+					: this.ownerVeto(s, undefined)
+		if (veto !== null)
+			file.spans?.delete(veto === "own" ? s.owner : veto.joined)
+		if (veto === "own") {
 			// A joined voice is never discarded with the owner's part (ownVeto).
 			const own = this.ownVeto(s)
 			if (ownVetoEnds(own) && !s.done && !this.parked.has(s.id)) {
@@ -5357,6 +6100,26 @@ export class WidebandAnalogRecorder {
 						s.parkFrom + Math.round((WIDEBAND_PARK_MS * s.fs) / 1000)
 					return
 				}
+				// Voiced and classed with no discovery: its own audio may prove one (voice proof).
+				if (
+					file.gate.voiced &&
+					s.classed &&
+					s.discoveryId === null &&
+					this.proveVoice(s, [file])
+				) {
+					// The proof's ingest ran the store's listeners: the file or its live session may
+					// have ended meanwhile (a parked session is disposed already: its files go on).
+					if (s.done && !this.parked.has(s.id) && !file.failed)
+						file.failed = true
+					if (file.failed) {
+						this.completeFinish(s, file)
+						return
+					}
+					this.adoptProofSpeech(file)
+					this.admit(s, file)
+					if (file.failed) return
+					if (file.handle !== null || s.waiting.includes(file)) return
+				}
 				// Not voiced, never classed or no discovery: nothing was written, nothing is kept.
 				file.failed = true
 				this.fileLost(s)
@@ -5374,8 +6137,23 @@ export class WidebandAnalogRecorder {
 			this.flush(s, file, Number.POSITIVE_INFINITY)
 			return
 		}
+		// The tail can have been judged and then cut at a late veto. None of its
+		// unwritten runs count, even if they contained a complete DCS code.
+		file.toneRuns.length = 0
+		if (file.writtenTones !== null) {
+			file.toneHz = file.writtenTones.bank.result()
+			file.toneCoverage = file.writtenTones.coverage(
+				file.classTone !== null || file.toneCarried,
+			)
+			file.writtenTones = null
+		}
+		file.provisionalTones = null
 		// The session's last file so far may wait for its verdict (a later file ends the wait).
-		this.finishOrHold(s, file, s.file !== null || s.waiting.length > 0)
+		this.finishOrHold(
+			s,
+			file,
+			this.stopped || s.file !== null || s.waiting.length > 0,
+		)
 	}
 
 	/**
@@ -5383,8 +6161,48 @@ export class WidebandAnalogRecorder {
 	 * settles (recording-verdict.ts finishVerdict; `final`: no more holding). A held file keeps
 	 * its operation, so nothing is listed or kept by anyone before its grace ends.
 	 */
-	private finishOrHold(s: Session, file: FileState, final: boolean): void {
-		if (file.handle === null || file.failed || this.held.has(file)) return
+	private finishOrHold(
+		s: Session,
+		file: FileState,
+		final: boolean,
+		expired = false,
+		deadline?: number,
+	): void {
+		if (
+			file.handle === null ||
+			file.failed ||
+			this.held.has(file) ||
+			this.checking.has(file)
+		)
+			return
+		const { bar, covered, to, until } = this.coverage(s, file)
+		const { through, drainedAt, evidenceDrained } = s.privacy
+		const awaitingEvidence = !evidenceDrained && through < until
+		if (
+			awaitingEvidence &&
+			(s.privacy.drainFailed || this.deps.engine(s.sourceId) !== s.engine)
+		)
+			expired = true
+		const nowMs = this.clock()
+		const ready =
+			drainedAt === null
+				? Infinity
+				: drainedAt + Math.ceil(1000 * Math.min(1, (until - through) / s.fs))
+		const waiting = awaitingEvidence && nowMs < ready
+		if (!bar && !expired && waiting && !this.stopped) {
+			const run = this.deps.timer ?? graceTimer
+			const limit = deadline ?? nowMs + 2000
+			const delay = Math.min(2000, Math.ceil(Math.min(ready, limit) - nowMs))
+			const cancel = run(delay, () => this.resume(file, ready > limit))
+			this.checking.set(file, { s, until, deadline: limit, cancel })
+			return
+		}
+		if (bar || !covered || expired || waiting || !Number.isFinite(until)) {
+			this.endFile(s, file, bar ?? "discarded:aborted")
+			file.failed = true
+			file.handle.cancel("cancelled")
+			return
+		}
 		if (
 			s.speechOnly &&
 			file.classTone === null &&
@@ -5401,64 +6219,51 @@ export class WidebandAnalogRecorder {
 		const room = provisionalRoom(this.limitOn(s.sourceId, s.fs).limit)
 		// Where the file opened (before its head trim): a decode of the trimmed head is its own too.
 		const opened = file.startSample - file.headTrimSamples
+		const label = notVoiceDecode(this.deps.decodedLabel, s.discoveryId)
+		const airStart = this.airStart(s.engine, s.fs, opened)
 		const decodedOwn = fileDecodedOwn(
-			notVoiceDecode(this.deps.decodedLabel, s.discoveryId),
+			label,
 			s.owner,
-			this.airStart(s.engine, s.fs, opened),
+			airStart,
 			this.wallAt(s.engine, s.fs, Math.max(s.onset, opened)),
 		)
 		// A classed session's roll-over: only a no-voice channel's speech check (finishPath).
 		const speech = file.classTone === null ? file.speech.result() : null
 		// Recording admission: a file classed by its own tone is never measured as noise (kept).
-		const admission = {
-			enabled: this.deps.settings().admission?.enabled ?? true,
-			noise: speech === null ? null : admissionNoise(speech),
-			periodicShare: speech === null ? null : speech.periodicShare,
-			// The partial-window floor (47 frames), read only on a proven-voice channel (finishPath).
-			partialNoise:
-				speech === null ? null : admissionNoise(speech, ADMISSION_PROVEN_VOICE),
-			// Read on a proven-voice channel only (finishPath): the carrier quieting, untrimmed audio.
-			quieting: speech === null ? null : file.speech.quieting(),
-		}
-		const clockNow = this.clock()
+		const admission = fileAdmission(
+			speech,
+			file.speech,
+			this.deps.settings().admission?.enabled ?? true,
+			"recording",
+		)
 		// The file's tone fact, built once: the verdict reads it and the receipt freezes it.
 		const toneFact = toneFactOf(file.toneHz, file.toneCoverage)
 		const toned = toneFact.tone !== undefined && toneFact.tone !== null
-		// The discovery's noise-read rate before this file, read once per file (a held file's
-		// release reuses it): the proven-channel noise gate (DISCOVERY_NOISE_GATE). Noted below,
-		// at that first verdict only, when the rule judged it (FinishPath.noiseCounted).
-		const firstVerdict = file.noiseReadsBefore === null
-		if (file.noiseReadsBefore === null) {
-			file.noiseReadsBefore = this.noiseRate.before(s.discoveryId, clockNow)
-			file.noiseLatchedBefore = this.noiseRate.latched(s.discoveryId, clockNow)
-		}
+		const joined = file.heldJoin ?? joinedVoiceOf(s, file)
+		const ownTone = file.toneHz !== null || file.toneCarried
 		const path = this.deps.voicePrior
 			? finishPath({
 					prior,
 					backedClass,
-					ownTone: file.toneHz !== null || file.toneCarried,
+					ownTone,
 					// Where the file opened (before its head trim): when it opened decides, not its first write.
 					snapshotClassed:
 						s.classed &&
 						!s.toneOnly &&
 						opened < s.strongFrom + s.vetoFrom - s.onset,
 					decodedOwn,
-					...joinedVoiceOf(s, file),
+					...joined,
+					indexedOnHold: file.heldJoin !== undefined,
 					...speechReadings(speech),
 					rollOver: file.rollOver && s.classed,
 					ownObservationId: s.owner,
 					admission,
 					// A decoded CTCSS or DCS tone (the facts' tone object): never noise.
 					decodedTone: toned,
-					noiseEvidence: this.noiseEvidence.room(s.discoveryId, clockNow),
-					discoveryNoiseReads: file.noiseReadsBefore,
-					discoveryNoiseLatched: file.noiseLatchedBefore,
-					final: final || room === 0,
+					final: final || s.hasSuccessor === true || room === 0,
 					now,
 				})
 			: null
-		if (firstVerdict && path?.noiseCounted === true)
-			this.noiseRate.note(s.discoveryId, clockNow)
 		const verdict = path?.verdict ?? "finish"
 		if (verdict !== "finish" && verdict !== "hold") {
 			const noise =
@@ -5467,56 +6272,130 @@ export class WidebandAnalogRecorder {
 					: undefined
 			if (noise !== undefined && path !== null && speech !== null)
 				this.log.info(
-					{ ...noiseLog(path, speech, file, s), ...noiseRateLog(file) },
+					noiseLog(path, speech, file, s),
 					"Analog file discarded as noise",
 				)
 			this.endFile(s, file, verdict)
 			file.failed = true
 			this.fileLost(s)
 			// A noise file's audio goes to the noise quarantine (reversible), any other is deleted.
-			if (noise !== undefined) file.handle.cancel("cancelled", noise)
-			else file.handle.cancel("cancelled")
+			if (noise !== undefined) {
+				// Keep the full written span: writtenTo stops counting a failed file.
+				const from = Math.floor(file.positions.from)
+				const veto = new AbortController()
+				s.privacy.recalls.set(file, () => {
+					if (s.privacy.conflict(s.targetHz, from, to)) veto.abort()
+				})
+				file.handle.cancel("cancelled", noise, veto.signal)
+			} else file.handle.cancel("cancelled")
 		} else if (verdict === "hold") {
+			if (
+				prior?.observationProof &&
+				joinedOtherKnownVoice(prior, joined.joinedVoice, joined.joinedVoiceIds)
+			)
+				file.heldJoin = joined
 			const run = this.deps.timer ?? graceTimer
 			const cancel = run(LATE_VERDICT_GRACE_MS, () => this.release(file))
 			this.held.set(file, { s, cancel })
 			const mine = [...this.held].filter(([, h]) => h.s.sourceId === s.sourceId)
 			if (mine.length > room) this.release(mine[0]![0])
 		} else {
-			if (path?.reason === "noise-evidence")
-				this.noiseEvidence.spend(s.discoveryId, clockNow)
+			// A clock only names an admitted file. It cannot bypass the
+			// noise, no-voice, rollover or late verdict checks.
+			const audio = recordedAudio(
+				file.speech,
+				speech,
+				admission.quieting?.quietedPeriodicShare ?? null,
+				ownTone || toned || decodedOwn,
+				joined,
+				prior,
+				path,
+			)
 			if (path)
 				this.log.info(
 					{
 						...keptLog(path, file, s),
+						speechHeard: audio.speechHeard,
 						headTrimmedMs: file.headTrimmedMs ?? 0,
-						...noiseRateLog(file),
+						...(s.voiceProved ? { discoveryVia: "voice-proof" } : {}),
 					},
 					"Analog file kept",
 				)
 			// The verdict it was kept on, for its receipt (read-only: nothing decides on it),
 			// computed before the finish is asked so nothing here can throw past it.
-			const startedAt = wallIso(this.wallAt(s.engine, s.fs, file.startSample))
+			const startedAt = wallIso(
+				file.openedMs + ((file.startSample - file.openedSample) * 1000) / s.fs,
+			)
+			// A decode can arrive during the hold, after the last track report.
+			if (decodedOwn) file.spans?.delete(s.owner)
+			else if (label?.observationId && decodedSince(label, airStart))
+				file.spans?.delete(label.observationId)
+			const signal = this.signalOf(file, s.fs)
 			file.finishAsked = true
+			// A late bar can overlap a still-cancellable finish after disposal.
+			s.privacy.recalls.set(file, () => {
+				if (!file.failed && this.coverage(s, file).bar) {
+					file.failed = true
+					file.handle?.cancel("cancelled")
+				}
+			})
 			void file.handle
 				.finish(file.cut, {
 					...this.finishFacts(s, file),
+					...signal,
+					possibleSpeech: audio.possibleSpeech,
+					content: path?.reason === "joined-decode" ? "unknown" : audio.content,
 					...(path === null ? {} : { keptBy: path.reason }),
-					// The reading it decided on (finishPath nulls a classed roll-over's); raw without one.
-					speechHeard: path
-						? path.speechHeard
-						: speechReadings(speech).speechHeard,
+					speechHeard: audio.speechHeard,
 					...(startedAt === null ? {} : { startedAt }),
 					...(path !== null && speech !== null
-						? { admission: noiseFacts(path, speech, s) }
+						? {
+								admission: noiseFacts(
+									path,
+									speech,
+									s,
+									admission.quieting?.quietedPeriodicShare,
+								),
+							}
 						: {}),
 					// The file's CTCSS answer and what its bank and DCS decoder analysed (toneFrames),
-					// frozen in finishFile: the session's later activity never reached them.
+					// frozen after the last write, independent of later activity.
 					...toneFact,
 					...(file.txIds.length > 0 ? { txIds: [...file.txIds] } : {}),
 				})
 				.catch(() => undefined)
 			this.noteKept(s, file, file.handle)
+		}
+	}
+
+	/** Intersect each accepted track with the available input before cosmetic head trim. */
+	private signalOf(
+		file: FileState,
+		fs: number,
+	): Pick<AnalogFinishFacts, "signal" | "signalSamples"> | undefined {
+		if (!file.spans || file.endSample === null) return
+		const available = file.startSample - file.headTrimSamples
+		let first = Infinity
+		let last = -Infinity
+		for (const span of file.spans.values()) {
+			if (span.rejected) continue
+			const from = Math.max(available, span.onset)
+			const to = Math.min(file.endSample, span.last)
+			if (to <= from) continue
+			first = Math.min(first, from)
+			last = Math.max(last, to)
+		}
+		if (last <= first) return
+		const startedAt = wallIso(
+			file.openedMs + ((first - file.openedSample) * 1000) / fs,
+		)
+		if (startedAt === null) return
+		return {
+			signal: {
+				startedAt,
+				durationMs: Math.round(((last - first) * 1000) / fs),
+			},
+			signalSamples: { start: first, end: last },
 		}
 	}
 
@@ -5541,6 +6420,21 @@ export class WidebandAnalogRecorder {
 		return { cutActive: open || cutWasActive(lastHeard, cutAt, s.fs) }
 	}
 
+	private resume(file: FileState, expired = false): void {
+		const w = this.checking.get(file)
+		if (!w) return
+		this.checking.delete(file)
+		w.cancel()
+		const s = w.s
+		this.finishOrHold(
+			s,
+			file,
+			this.stopped || s.file !== null || s.waiting.length > 0,
+			expired || this.clock() > w.deadline,
+			w.deadline,
+		)
+	}
+
 	/**
 	 * Ends a provisional file's grace: its final verdict (finishOrHold). Its slot frees when that
 	 * settles; until then nothing is evicted on its source (yielding) and a voice waits a snapshot.
@@ -5552,6 +6446,298 @@ export class WidebandAnalogRecorder {
 		h.cancel()
 		if (h.s.ops > 0) this.yielding.add(h.s)
 		this.finishOrHold(h.s, file, true)
+	}
+
+	/**
+	 * Voice proof (WidebandAnalogDeps.proveVoice) of a classed, voiced session with no discovery:
+	 * asked only when one of `files` (voiced, not failed) passes the recorder's own checks
+	 * (voiceProofBlock); true once the session has a discovery. Every refusal is logged and counted
+	 * by its closed reason. The call runs the store's ingest synchronously: the caller re-reads the
+	 * session and file state after it.
+	 */
+	private proveVoice(s: Session, files: readonly FileState[]): boolean {
+		const prove = this.deps.proveVoice
+		if (prove === undefined) return false
+		if (s.discoveryId !== null) return true
+		const voiced = files.filter(f => !f.failed && f.gate.voiced)
+		// No voiced file: nothing to prove (its discard code says why).
+		if (voiced.length === 0) return false
+		let block: VoiceProofRefusal | null = null
+		for (const f of voiced) {
+			block = this.voiceProofBlock(s, f)
+			if (block === null) break
+		}
+		if (block !== null) {
+			this.proofRefused(s, block, voiced)
+			return false
+		}
+		const answer = this.askProof(s, prove)
+		if ("refused" in answer) {
+			this.proofRefused(s, answer.refused, voiced)
+			return false
+		}
+		if (s.discoveryId === null) {
+			s.discoveryId = answer.discoveryId
+			// Only a discovery the proof created is the proof's (each file's begin asks again); one
+			// the owner already had binds as the store's own.
+			s.voiceProved = answer.created
+			this.decisions.bindDiscovery(s.owner, answer.discoveryId)
+		}
+		this.proofBound(s, answer)
+		return s.discoveryId !== null
+	}
+
+	/**
+	 * A proved session's file about to begin (beginOp): its discovery asked again (the owner's
+	 * current one, or a new proof when it was retracted or evicted while the file waited), once
+	 * per file. A refusal loses the file (`discarded:no-discovery`).
+	 */
+	private proofHolds(s: Session, file: FileState): boolean {
+		const prove = this.deps.proveVoice
+		if (prove === undefined) return true
+		const answer = this.askProof(s, prove)
+		if (!("refused" in answer)) {
+			if (answer.discoveryId !== s.discoveryId) {
+				// A re-proof (or a merge): the decisions follow the session's new discovery.
+				s.discoveryId = answer.discoveryId
+				this.decisions.bindDiscovery(s.owner, answer.discoveryId, true)
+			}
+			if (answer.created) this.proofBound(s, answer)
+			return !file.failed
+		}
+		this.proofRefused(s, answer.refused, [file])
+		if (file.failed) return false
+		file.failed = true
+		this.fileLost(s)
+		s.files.delete(file)
+		const at = s.waiting.indexOf(file)
+		if (at >= 0) s.waiting.splice(at, 1)
+		this.endFile(s, file, "discarded:no-discovery")
+		if (s.file === file && !s.done) this.refuse(s, "discarded:no-discovery")
+		return false
+	}
+
+	private askProof(
+		s: Session,
+		prove: NonNullable<WidebandAnalogDeps["proveVoice"]>,
+	): VoiceProofAnswer {
+		try {
+			return prove({
+				observationId: s.owner,
+				sourceId: s.sourceId,
+				stream: s.stream,
+				epoch: s.epoch,
+				tunedCentreHz: s.captureCentreHz,
+				tunedSampleRateHz: s.fs,
+				joinedIds: [...s.joins.keys()].reverse(),
+				discoveryId: s.discoveryId,
+			})
+		} catch (err: unknown) {
+			this.warn(err)
+			return { refused: "error" }
+		}
+	}
+
+	private proofRefused(
+		s: Session,
+		reason: VoiceProofRefusal,
+		files: readonly FileState[],
+	): void {
+		const counts = this.proofCounts.voiceProofRefused
+		counts[reason] = (counts[reason] ?? 0) + 1
+		this.log.info(
+			{
+				observationId: s.owner,
+				sourceId: s.sourceId,
+				voiceProof: reason,
+				...proofRefusalNumbers(s, files),
+			},
+			"Analog voice proof refused",
+		)
+	}
+
+	private proofBound(
+		s: Session,
+		answer: { readonly discoveryId: string; readonly created: boolean },
+	): void {
+		if (answer.created) this.proofCounts.voiceProofCreated++
+		else this.proofCounts.voiceProofBound++
+		this.log.info(
+			{
+				observationId: s.owner,
+				sourceId: s.sourceId,
+				discoveryId: answer.discoveryId,
+				...(answer.created ? { discoveryVia: "voice-proof" } : {}),
+				created: answer.created,
+			},
+			"Analog voice proof bound a discovery",
+		)
+	}
+
+	/**
+	 * The recorder's checks before a voice proof of `file` (null: ask), in this order: a spur or
+	 * IQ-image snapshot of the session (`artefact`); the file's own verdict on an unproven channel
+	 * (finishPath with no prior and the admission on, over its whole buffered audio) would discard
+	 * it (`noise`, `not-speech`; a strong-speech session's whole-file check too), or it has no
+	 * measured verdict (proofContentVerdict: `noise` from 47 to 93 frames, `short` under 47 with no
+	 * positive evidence); its settled centre is off
+	 * every raster (`off-raster`); its intermod evidence ties it to a concurrent discovered session
+	 * (`intermod`); a concurrent discovered session on its source, stream and epoch sits at its IQ
+	 * mirror 2·captureCentre − hz (within mirrorToleranceHz) at least WIDEBAND_MIRROR_MARGIN_DB
+	 * stronger (`mirror`). Concurrent: its span overlaps the file's, live, parked or ended
+	 * (recentVoices, WIDEBAND_RECENT_VOICE_MS). Never throws (a throw reads `error`).
+	 */
+	private voiceProofBlock(
+		s: Session,
+		file: FileState,
+	): VoiceProofRefusal | null {
+		try {
+			if (s.artefactSeen) return "artefact"
+			const own = this.unprovenVerdict(s, file)
+			if (own !== null) return own
+			if (file.copyRaster === "off") return "off-raster"
+			const from = file.startSample - file.headTrimSamples
+			const to = file.endSample ?? s.next
+			const others = this.concurrentVoices(s, from, to)
+			const ev = file.copyIntermod
+			if (ev !== null && others.some(o => intermodTiedTo(ev, o.hz)))
+				return "intermod"
+			const hz = settledCopyHz(file.copyHz, s.targetHz)
+			const mirror = 2 * s.captureCentreHz - hz
+			const tol = mirrorToleranceHz(file.copyHz.obwHz ?? s.obwHz)
+			if (
+				others.some(
+					o =>
+						Math.abs(o.hz - mirror) <= tol &&
+						!(o.peakSnrDb < s.peakSnrDb + WIDEBAND_MIRROR_MARGIN_DB),
+				)
+			)
+				return "mirror"
+			return null
+		} catch (err: unknown) {
+			this.warn(err)
+			return "error"
+		}
+	}
+
+	/**
+	 * The discovered sessions other than `s` on its source, stream and epoch whose span overlaps
+	 * [from, to]: live and parked ones, and ended ones (recentVoices).
+	 */
+	private concurrentVoices(
+		s: Session,
+		from: number,
+		to: number,
+	): RecentVoice[] {
+		const out: RecentVoice[] = []
+		const consider = (v: RecentVoice): void => {
+			if (
+				v.sourceId === s.sourceId &&
+				v.stream === s.stream &&
+				v.epoch === s.epoch &&
+				v.to >= from &&
+				v.from <= to
+			)
+				out.push(v)
+		}
+		for (const o of this.sessions.values())
+			if (o !== s && o.discoveryId !== null) consider(voiceOf(o))
+		for (const o of this.parked.values())
+			if (o !== s && o.discoveryId !== null) consider(voiceOf(o))
+		const ring = this.recentVoices.get(s.sourceId)
+		if (ring !== undefined) {
+			pruneRecentVoices(ring, s.next)
+			for (const v of ring) consider(v)
+			if (ring.length === 0) this.recentVoices.delete(s.sourceId)
+		}
+		return out
+	}
+
+	/**
+	 * The file's own verdict with no prior (finishPath on an unproven channel) over its judged
+	 * audio (nothing of it was written, so its `speech` meter heard none) with the admission on
+	 * (its setting only keeps files, it never creates discoveries): `noise` or `not-speech` when it
+	 * would discard the file, then proofContentVerdict (`noise` or `short`) for a file it keeps
+	 * unmeasured, null when a proof may be asked. It reads `proofSpeech`, fed as
+	 * the file was judged (one meter read, never a pass over the buffered audio), and is kept once
+	 * the file finished (`proofVerdict`: a parked session's promotion and a later begin read it
+	 * again for free). A file with no such meter is `noise` (never proved on unmeasured audio).
+	 */
+	private unprovenVerdict(
+		s: Session,
+		file: FileState,
+	): "noise" | "not-speech" | "short" | null {
+		if (file.proofVerdict !== undefined) return file.proofVerdict
+		const verdict = this.measureUnproven(s, file)
+		if (file.finishing) file.proofVerdict = verdict
+		return verdict
+	}
+
+	private measureUnproven(
+		s: Session,
+		file: FileState,
+	): "noise" | "not-speech" | "short" | null {
+		const meter = file.proofSpeech
+		if (meter === null) return "noise"
+		const measured = meter.result()
+		if (s.speechOnly && file.classTone === null && !strongSpeech(measured))
+			return "not-speech"
+		const speech = file.classTone === null ? measured : null
+		// A discovery can be proved before the first write. Its provisional reading
+		// follows the original activity and never supplies the stored fact.
+		const tones = file.finishing ? file.provisionalTones : null
+		const hz = tones?.bank.result() ?? null
+		const toneFact = toneFactOf(
+			hz,
+			tones?.coverage(file.classTone !== null || file.toneCarried) ?? null,
+		)
+		const ownTone = hz !== null || file.toneCarried
+		const decodedTone = toneFact.tone !== undefined && toneFact.tone !== null
+		// Always on for proof: disabling admission only keeps files, it never creates discoveries.
+		const admission = fileAdmission(speech, meter, true, "proof")
+		const path = finishPath({
+			prior: null,
+			backedClass: false,
+			ownTone,
+			snapshotClassed: s.classed && !s.toneOnly,
+			decodedOwn: false,
+			...joinedVoiceOf(s, file),
+			...speechReadings(speech),
+			rollOver: file.rollOver && s.classed,
+			ownObservationId: s.owner,
+			admission,
+			decodedTone,
+			final: true,
+			now: this.deps.now(),
+		})
+		if (path.verdict !== "finish" && path.verdict !== "hold")
+			return path.verdict === "discarded:not-speech" ? "not-speech" : "noise"
+		// A file that survives admission still needs positive evidence or a measured verdict.
+		return proofContentVerdict(speech, {
+			ownTone,
+			decodedTone,
+			quieting: admission.quieting,
+		})
+	}
+
+	/**
+	 * A proved file about to be admitted: its `speech` meter becomes `proofSpeech` when that heard
+	 * exactly the file's audio (finished, every frame judged, nothing trimmed or written), so the
+	 * writes measure nothing again (`speechFed`). Otherwise the writes measure it as usual.
+	 */
+	private adoptProofSpeech(file: FileState): void {
+		const meter = file.proofSpeech
+		file.proofSpeech = null
+		if (
+			meter === null ||
+			!file.finishing ||
+			file.headTrimmedMs !== null ||
+			file.judged !== file.frames ||
+			file.queue.length !== file.frames
+		)
+			return
+		file.speech = meter
+		file.speechFed = true
 	}
 
 	/** Why a finished file that was never admitted is dropped (completeFinish). */
@@ -5593,6 +6779,7 @@ export class WidebandAnalogRecorder {
 			const inside = endAt <= file.startSample && joinedLast >= file.startSample
 			file.endSample = Math.min(
 				file.endSample ?? s.next,
+				s.sealedAt ?? Infinity,
 				s.next,
 				endAt > file.startSample ? endAt : Number.POSITIVE_INFINITY,
 			)
@@ -5627,6 +6814,7 @@ export class WidebandAnalogRecorder {
 			if (at >= 0) s.waiting.splice(at, 1)
 		}
 		for (const f of files) {
+			if (f.failed && f.decided) continue
 			f.failed = true
 			f.handle?.cancel(cut)
 			if (f.handle === null) s.files.delete(f)
@@ -5646,6 +6834,7 @@ export class WidebandAnalogRecorder {
 	/** `keepMappings`: parked, its open observations still map to it. */
 	private dispose(s: Session, keepMappings = false): void {
 		if (s.done) return
+		if (s.discoveryId !== null) noteRecentVoice(this.recentVoices, voiceOf(s))
 		s.done = true
 		s.untap()
 		s.untap = () => undefined
@@ -5657,18 +6846,12 @@ export class WidebandAnalogRecorder {
 		const w = s.endWithin
 		const end =
 			w === null
-				? s.seg.previousEnd
+				? (s.sealedAt ?? s.seg.previousEnd)
 				: Math.max(w.from, Math.min(s.seg.previousEnd, w.to))
-		if (Number.isFinite(end)) {
-			this.recentEnds.push({
-				sourceId: s.sourceId,
-				stream: s.stream,
-				epoch: s.epoch,
-				hz: s.targetHz,
-				end,
-			})
-			if (this.recentEnds.length > RECENT_ENDS) this.recentEnds.shift()
-		}
+		// A discarded shadow wrote nothing. Leave the prior file's floor and
+		// privacy.afterBar in force, preserving parked files and explicit splits.
+		if (s.classed || s.admitted || keepMappings || w !== null)
+			this.rememberEnd(s, end)
 		if (!keepMappings) this.publishTones(s)
 	}
 
@@ -5711,5 +6894,25 @@ export class WidebandAnalogRecorder {
 		if (now - this.warnedAt < 60_000) return
 		this.warnedAt = now
 		this.log.warn(safeErrorFields(err), "Wideband analog recording failed")
+	}
+}
+
+/** A track flagged spur or IQ image (a voice proof is never asked for its session). */
+function artefactFlag(track: TrackSnapshot): boolean {
+	const flags = track.flags as TrackSnapshot["flags"] | undefined
+	return flags !== undefined && (flags.iqImage || flags.spur === true)
+}
+
+/** A session as a voice proof's concurrent-voice checks read it. */
+function voiceOf(s: Session): RecentVoice {
+	return {
+		sourceId: s.sourceId,
+		stream: s.stream,
+		epoch: s.epoch,
+		hz: s.targetHz,
+		from: s.onset,
+		to: Math.max(s.lastActive, s.ownerClosedAt ?? Number.NEGATIVE_INFINITY),
+		fs: s.fs,
+		peakSnrDb: s.peakSnrDb,
 	}
 }

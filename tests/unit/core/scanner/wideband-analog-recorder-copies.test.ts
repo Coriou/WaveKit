@@ -38,6 +38,7 @@ import {
 	harness,
 	input,
 	snapshot,
+	transmission,
 } from "./wideband-recorder-harness.js"
 
 type Harness = ReturnType<typeof harness>
@@ -154,6 +155,60 @@ async function overWithParents(
 }
 
 describe("WidebandAnalogRecorder: copy detection", () => {
+	for (const joined of [false, true]) {
+		it(`ranks copies by the first SNR even when it falls (joined ${joined}), in either finish order`, async () => {
+			const copies = fakeCopies()
+			const h = harness({
+				fs: LOW_FS,
+				offset: LOW_OFFSET,
+				source: { syllables: true, ctcssHz: null },
+				copies: copies.det,
+				rasterOf: () => "on",
+			})
+			const track = (id: string, snrDb: number) =>
+				snapshot(id, 0, h.engine.liveEdge(), { ...LOW, snrDb })
+			await h.feed(0.1, true)
+			if (joined) h.rec.track(input("owner", track("owner", 20)))
+			h.rec.track(input("x", track("x", 26)))
+			await h.feed(7.9, true, () => h.rec.track(input("x", track("x", 20))))
+			if (joined) h.rec.closed("owner", track("owner", 20), null)
+			h.rec.closed("x", track("x", 20), null)
+			await h.feed(3.5, false)
+			await h.fire()
+			await h.rec.idle()
+			expect(copies.kept).toHaveLength(1)
+			const x = copies.kept[0]!.fp
+			const y: CopyFingerprint = {
+				...x,
+				operationId: "relay",
+				hz: FC + 30_000,
+				snrDb: 23,
+				raster: "off",
+			}
+			for (const order of [
+				[x, y],
+				[y, x],
+			]) {
+				const det = new CopyDetector({
+					write: () => Promise.resolve("written"),
+					logger: pino({ level: "silent" }),
+				})
+				for (const fp of order)
+					det.kept(
+						fp,
+						Promise.resolve({ outcome: "finalized", alias: fp.operationId }),
+					)
+				await Promise.resolve()
+				await det.idle()
+				expect(det.stateOf("scan:relay")).toEqual({
+					kind: "copy",
+					of: `scan:${x.operationId}`,
+				})
+			}
+			expect(x.snrDb).toBe(26)
+		}, 60_000)
+	}
+
 	it("captures the intermod parents when the file ends: parents closed more than 10 s before the held keep still mark it", async () => {
 		const copies = fakeCopies()
 		const log = keptLog()
@@ -199,6 +254,69 @@ describe("WidebandAnalogRecorder: copy detection", () => {
 		const settled = await copies.kept[0]!.settled
 		expect(settled.outcome).toBe("finalized")
 	}, 120_000)
+
+	it("measures parent overlap against the last whole slice kept in the WAV", async () => {
+		const copies = fakeCopies()
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			manualReports: true,
+			copies: copies.det,
+		})
+		await transmission(h, "o", 4, {}, LOW)
+		// 2.995 s covers half the 5.9875 s file, just short of half the hang target.
+		for (const [id, centreHz] of [
+			["p1", F1],
+			["p2", F2],
+		] as const)
+			h.rec.closed(
+				id,
+				snapshot(id, 0, 2.995 * h.fs, { centreHz, peakDbfs: -5, snrDb: 45 }),
+				null,
+			)
+		await h.feed(1.375, false)
+		h.engine.write(h.src.next(h.fs / 80, false))
+		await h.pump()
+		await h.feed(0.025, false)
+		const epoch = h.engine.currentEpoch()
+		h.rec.reportsThrough("rtl", epoch, 6 * h.fs)
+		await h.feed(1, false)
+		h.rec.reportsThrough("rtl", epoch, 7 * h.fs, 6.05 * h.fs)
+		await h.rec.idle()
+		expect(h.ops[0]).toMatchObject({ outcome: "finalized", frames: 47_900 })
+		expect(copies.kept[0]?.fp.intermod?.roots).toEqual([F1, F2])
+	}, 60_000)
+
+	it("a refused digital join does not raise the level of the voice file it ended", async () => {
+		const copies = fakeCopies()
+		const h = harness({
+			fs: LOW_FS,
+			offset: LOW_OFFSET,
+			source: { ctcssHz: null, syllables: true },
+			copies: copies.det,
+		})
+		await h.feed(1, false)
+		await transmission(h, "o", 6, {}, { ...LOW, snrDb: 20 })
+		await transmission(
+			h,
+			"j",
+			3,
+			{
+				discoveryId: "d_2",
+				analogFm: false,
+				nonAnalog: true,
+				digitalClass: true,
+			},
+			{ ...LOW, snrDb: 30 },
+		)
+		await h.feed(3.5, false)
+		await h.rec.idle()
+		expect(h.ops.map(o => [o.input.observationId, o.outcome])).toEqual([
+			["o", "finalized"],
+		])
+		expect(copies.kept).toHaveLength(1)
+		expect(copies.kept[0]!.fp.snrDb).toBe(20)
+	}, 60_000)
 
 	it("without parents the kept file carries no intermod evidence", async () => {
 		const copies = fakeCopies()

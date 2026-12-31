@@ -154,7 +154,7 @@ describe("heldVoiceOf names the held track's own transmission", () => {
 	})
 
 	// Feature: scanner sweep holds, Property 1: a hold names only a transmission of its own band, the closest to its centre
-	// Validates: docs/SCANNER.md § Sweep, Recording ("A hold follows the transmission on its own frequency")
+	// Validates: docs/engineering/scanner-rules.md#recording ("A hold follows the transmission on its own frequency")
 	it("whatever the order of the list, the match lies within the band, and it is the one closest to the centre", () => {
 		fc.assert(
 			fc.property(
@@ -242,7 +242,7 @@ function recordHold(recording: (ms: number) => RecordingActivity) {
 	}
 }
 
-/** L on 2 hops (docs/SCANNER.md, Fair holds): 28 000 − 3450 − 5000. */
+/** L on 2 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 3450 − 5000. */
 const L2 = 19_550
 const KEPT_AT = 150
 
@@ -455,7 +455,7 @@ describe("a follow landing while a neighbour talks holds the ID, not the neighbo
 	})
 
 	it("no frequency in the answers (targetHz missing): nothing is named, so no voice hold: every visit of the ID's hop is cut at L, never held to the ID's end", () => {
-		// L on 3 hops (docs/SCANNER.md, Fair holds): 28 000 − 4600 − 5000 = 18 400 ms, after the dwell.
+		// L on 3 hops (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 4600 − 5000 = 18 400 ms, after the dwell.
 		const L3 = 18_400
 		const named = run(true)
 		const { heardMs, held } = run(false)

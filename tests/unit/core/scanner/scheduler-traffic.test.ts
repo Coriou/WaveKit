@@ -874,7 +874,7 @@ describe("a QSO on one hop does not hide 28 s IDs on another", () => {
 			expect(qsoMs).toBeGreaterThanOrEqual(floor)
 		})
 
-	// The known class below one confirm probe per visit (docs/SCANNER.md, Fair holds): 3 hops, a
+	// The known class below one confirm probe per visit (docs/engineering/scanner-rules.md#fair-holds): 3 hops, a
 	// QSO on air from the job start. Seed 22 hears 354 300 ms of it where that scheduler
 	// (37902150) heard 370 400 ms: 4.35 % less. Measured value, asserted so a change shows here.
 	it("3 hops, QSO from 0 s, seed 22: every ID is detected, the QSO is heard 354 300 ms (4.35 % below one confirm probe per visit)", () => {
@@ -884,7 +884,7 @@ describe("a QSO on one hop does not hide 28 s IDs on another", () => {
 		expect(1 - qsoMs / 370_400).toBeCloseTo(0.0435, 4)
 	})
 
-	// The accepted current limit, a follow-up is planned (docs/SCANNER.md, Fair holds): a second
+	// The accepted current limit, a follow-up is planned (docs/engineering/scanner-rules.md#fair-holds): a second
 	// call on air. 900 s on 3, 5 and 7 hops, seeds 1 to 40: the QSO on hop 0 from the job start,
 	// labelled calls of 8 to 20 s with 10 to 60 s gaps on hop 1, 28 s IDs on the last hop. Probe-only
 	// revisits of a hop whose follows spent L are not counted against L, so an ID can start and end
@@ -935,7 +935,7 @@ describe("a QSO on one hop does not hide 28 s IDs on another", () => {
 				expect(qsoMs).toBeGreaterThanOrEqual(earlier[`${hops}/${fromMs}`]!)
 			})
 
-	// The accepted exception (docs/SCANNER.md, Fair holds): a QSO whose turnarounds are under 1 s
+	// The accepted exception (docs/engineering/scanner-rules.md#fair-holds): a QSO whose turnarounds are under 1 s
 	// (0.3 to 0.9 s, or 0.5 to 1.5 s mixed) flaps like a carrier, so it is held as one and heard
 	// less than one confirm probe per visit heard it (that scheduler: 3 hops 1 659 350 and
 	// 1 612 300 ms, 7 hops 1 018 150 and 979 850 ms over the four seeds). The IDs are all

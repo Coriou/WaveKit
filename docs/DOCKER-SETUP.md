@@ -106,6 +106,13 @@ default`. The `default` group builds three images:
 - `final-sdrpp` — SDR++ server only. Tag:
   `ghcr.io/coriou/wavekit:latest-sdrpp`.
 
+CI publishes only on a `v*` tag after the main test suite, native and Wasm
+checks, and documentation checks pass. For example, `v1.2.3` builds
+`v1.2.3`, `v1.2.3-core` and `v1.2.3-sdrpp`. Only after all three pushes
+succeed does CI promote those same manifests by digest to the three
+`latest` tags above. The registry updates the tags one at a time. A
+release tag never ends in `-core` or `-sdrpp`: CI refuses it, and a published tag is never moved.
+
 A fourth image, `final-demod`, lives in the separate `demod` bake group
 and is opt-in via `docker buildx bake --file docker/bake.hcl demod`.
 
@@ -127,6 +134,12 @@ when the binary's `ready` line does not list the `front` sink feature, and
 the final image's verification step runs `wavekit-iqhub --version` and
 refuses unexpected shared libraries, as it does for the other two. To build
 the hub on the host without Docker: `make hub-build`.
+
+The `dsd-fme-build` stage applies
+[`dsd-fme-pipe-reads.patch`](../scripts/native-patches/dsd-fme-pipe-reads.patch)
+to the pinned decoder. WaveKit's digital voice input pipe reads up to 128
+complete samples already queued. It never waits for a group to fill. See
+[the comparison with the unpatched decoder](PERFORMANCE.md#digital-voice-pipe-reads).
 
 `make docker-push` invokes `docker/push.sh`, which calls bake with
 `--push` and `CACHE_FROM_ONLY=false` (so cache layers are written, not
@@ -155,12 +168,10 @@ Cache behaviour:
   (anonymous reads work on public images — no `docker login` required).
   Misses fall through to local layer cache, then to a clean rebuild. No
   cache is written.
-- **CI on PR**: same as local. PRs from forks (no `secrets.GITHUB_TOKEN`)
-  still build correctly because `cache-from` against an unauthenticated
-  registry returns "no cache" rather than an auth error.
-- **CI on push to main**: `cache-from` + `cache-to,mode=max`. Every
-  intermediate layer is written back to GHCR so the next cold build picks
-  up full hits.
+- Pull requests build only `ci-core` for both architectures and read the cache.
+- Pushes to `main` skip the Docker job.
+- Release tags read the cache and write intermediate layers to GHCR with
+  `cache-to,mode=max` for the three default targets.
 
 Cold-cache first builds without any GHCR data take 20-30 min. Warm builds
 after the cache is populated take 2-5 min. A second consecutive
@@ -170,7 +181,7 @@ every step `CACHED`.
 ## Scoring a candidate image's scanner
 
 `make truth` scores the scanner of any checkout against labelled transmissions
-(the truth scorecard, [SCANNER.md](SCANNER.md#truth-scorecard)): check out the
+(the [truth scorecard](engineering/scanner-rules.md#truth-scorecard)): check out the
 commit an image is built from with `git worktree add`, then run
 `make truth TREE=<checkout> TRUTH=<labels dir>` from this checkout. It fails
 (make exits 2) when the scanner keeps more paging, DMR or noise as voice, misses
@@ -396,7 +407,7 @@ with SQLite FTS5; a failed open leaves the API up and the activity routes
 answer 503. Inside a container without `TZ` or a locale, the region guess falls
 back to `EU`; set `WAVEKIT_REGION` (or `region:` in YAML) elsewhere. Before
 starting an older image on this directory, follow
-[SCANNER.md, Rolling back across versions](SCANNER.md#rolling-back-across-versions).
+[Rolling back across versions](engineering/scanner-rules.md#rolling-back-across-versions).
 
 ## Health checks
 

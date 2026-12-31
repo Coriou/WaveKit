@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
+import { stalePages } from "../../../scripts/check-docs.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 
@@ -45,6 +46,25 @@ describe("doc-map coverage", () => {
 	it("maps every code area to a page", () => {
 		const unmapped = areas().filter(a => !prefixes.some(p => a.startsWith(p)))
 		expect(unmapped).toEqual([])
+	})
+
+	it("requires the scanner guide for all eight scanner areas", () => {
+		const code = [
+			"src/core/scanner/identify.ts",
+			"src/core/spectrum/detector.ts",
+			"src/core/bandplans/builtin-packs.ts",
+			"src/core/bandplan-url/fetch.ts",
+			"src/core/auto-listen/router.ts",
+			"src/core/audio-tones/ctcss.ts",
+			"src/core/iq-capture/service.ts",
+			"src/core/link-burst/recorder.ts",
+		]
+		const rules = "docs/engineering/scanner-rules.md"
+		const stale = [{ docs: ["docs/SCANNER.md"], code }]
+		expect(stalePages([...code, rules], map)).toEqual(stale)
+		const commits = [{ files: code, trailers: [rules] }]
+		expect(stalePages(code, map, commits)).toEqual(stale)
+		expect(stalePages([...code, "docs/SCANNER.md"], map)).toEqual([])
 	})
 
 	it("lists areas that exist", () => {

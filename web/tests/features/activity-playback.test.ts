@@ -47,7 +47,7 @@ describe("Activity header count", () => {
 		counts: { voice: 7, paging: 3 },
 		total: 12,
 		chip: null,
-		column: false,
+		loaded: false,
 		events: 40,
 		more: true,
 	}
@@ -63,7 +63,7 @@ describe("Activity header count", () => {
 	})
 
 	it("falls back to the loaded events (never folded rows) for a column or before the facets read", () => {
-		expect(headerCount({ ...base, column: true })).toMatchObject({
+		expect(headerCount({ ...base, loaded: true })).toMatchObject({
 			text: "40+",
 			core: false,
 		})

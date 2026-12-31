@@ -26,7 +26,7 @@ if [ "${1:-}" = "--digest" ]; then
 fi
 out=${1:-"$here/../../dist/wideband-nfm.wasm"}
 target=${CARGO_TARGET_DIR:-"$here/target"}
-# simd128: the FIRs and the stage-1 mix use f64x2 lanes. Memory is the host's (--import-memory),
+# simd128: the FIRs and the stage-1 mix use f32x4 and f64x2. Memory is the host's (--import-memory),
 # fixed per chain, and the chain allocates nothing; 64 KiB of stack is far more than it needs.
 RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--import-memory -C link-arg=-zstack-size=65536 -C link-arg=--export=__heap_base" \
 	cargo build --release --locked --target wasm32-unknown-unknown \

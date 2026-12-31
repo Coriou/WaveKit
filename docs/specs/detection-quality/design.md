@@ -5,7 +5,7 @@ day). Amendment (reviewed 2026-10-25): sections 7 and 8. Amendment (draft 2026-1
 section 9. Requirements in
 [requirements](requirements.md), tasks in [tasks](tasks.md).
 Background: the [scanner redesign](../scanner-redesign/design.md) channel gate and evidence
-labels, `docs/SCANNER.md`, and the hot-path rules in `docs/PERFORMANCE.md`.
+labels, [scanner admission](../../engineering/scanner-rules.md#admission), and the hot-path rules in `docs/PERFORMANCE.md`.
 
 ## Root causes (code as of the base commit)
 

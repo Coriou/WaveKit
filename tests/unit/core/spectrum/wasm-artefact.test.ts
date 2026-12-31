@@ -217,13 +217,13 @@ describe("instantiation reasons", () => {
 	it("nfm: an ABI mismatch and a failed instantiation say which", () => {
 		const cases = [
 			{
-				bytes: wasmModule({ exports: NFM_EXPORTS(2) }),
-				reason: "ABI mismatch: NFM kernel ABI 2, expected 1",
+				bytes: wasmModule({ exports: NFM_EXPORTS(1) }),
+				reason: "ABI mismatch: NFM kernel ABI 1, expected 2",
 			},
 			{
 				bytes: wasmModule({
 					imports: ["absent_import"],
-					exports: NFM_EXPORTS(1),
+					exports: NFM_EXPORTS(2),
 				}),
 				reason: "instantiate failed: LinkError",
 			},

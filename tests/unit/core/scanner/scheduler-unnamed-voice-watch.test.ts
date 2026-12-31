@@ -28,7 +28,7 @@ const NEIGHBOUR_HZ = ID_HZ + 12_500
 const WATCH_MS = 8_000
 /** The dwell's end, where the watch starts: the epoch at 0, 150 ms of listening after the settle. */
 const HELD_AT = 150
-/** L on 2 hops of 1150 ms (docs/SCANNER.md, Fair holds): 28 000 − 3450 − 5000. */
+/** L on 2 hops of 1150 ms (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 3450 − 5000. */
 const L2 = 19_550
 
 const neighbour: VoiceOnAir = {

@@ -28,7 +28,7 @@ const SETTLE_MS = 1_000
 const BLOCK_MS = 50
 const DWELL_MS = SETTLE_MS + 3 * BLOCK_MS
 const RECHECK_MS = 250
-/** L on 3 hops of 1150 ms (docs/SCANNER.md, Fair holds): 28 000 − 4600 − 5000. */
+/** L on 3 hops of 1150 ms (docs/engineering/scanner-rules.md#fair-holds): 28 000 − 4600 − 5000. */
 const L3 = 18_400
 /** The held track stays on air this long from the landing: past L, so only the cap ends a follow. */
 const ON_AIR_MS = 40_000

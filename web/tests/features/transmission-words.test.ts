@@ -14,7 +14,10 @@ import type {
 	TransmissionDto,
 	TransmissionTone,
 } from "../../src/features/transmission/contract.ts"
-import { knownRows } from "../../src/features/transmission/TransmissionView.tsx"
+import {
+	detailFacts,
+	factTiles,
+} from "../../src/features/transmission/TransmissionView.tsx"
 import { recorderTone } from "../../src/features/transmission/load.ts"
 import {
 	CLOSE_WORDS,
@@ -309,11 +312,11 @@ describe("formatting", () => {
 describe("What we know", () => {
 	it("always shows Tone for analog FM, and only there", () => {
 		const t = dto({ tone: recorderTone(null) })
-		expect(knownRows(t).find(r => r.term === "Tone")?.value).toBe(
+		expect(detailFacts(t).find(r => r.term === "Tone")?.value).toBe(
 			"Not measured",
 		)
 		expect(
-			knownRows(dto({ tone: null, kind: "voice-digital" })).some(
+			detailFacts(dto({ tone: null, kind: "voice-digital" })).some(
 				r => r.term === "Tone",
 			),
 		).toBe(false)
@@ -326,32 +329,64 @@ describe("What we know", () => {
 				}),
 			),
 		})
-		expect(knownRows(none).find(r => r.term === "Tone")?.value).toBe(
+		expect(detailFacts(none).find(r => r.term === "Tone")?.value).toBe(
 			"No tone heard",
 		)
 	})
 
 	it("words the codes and omits what has no entry", () => {
-		const rows = knownRows(
+		const rows = detailFacts(
 			dto({
 				close: { reason: "completed", complete: true },
 				verdict: { speech: "heard", keptBy: "own-tone", itemCut: null },
 				signal: { snrDb: 24, peakDbfs: -20, flags: [] },
 			}),
 		)
-		expect(rows.map(r => [r.term, r.value])).toEqual([
-			["Tone", "Not measured"],
-			["Signal", "Strong, 24 dB over the noise"],
-			["Ended", "The transmission ended"],
-			["Kept", "Speech heard over a tone"],
+		const said = Object.fromEntries(rows.map(r => [r.term, r.value]))
+		expect(said).toMatchObject({
+			Tone: "Not measured",
+			"How it ended": "The transmission ended",
+			"Why kept": "Speech heard over a tone",
+		})
+	})
+
+	it("tiles: Tone always for analog FM, Signal only when measured", () => {
+		const said = (t: TransmissionDto) =>
+			factTiles(t).map(r => [r.term, r.value, r.note, r.bars])
+		const tone = recorderTone(null)
+		expect(said(dto({ tone }))).toEqual([
+			["Tone", "Unknown", "Not measured", undefined],
 		])
-		const unknown = knownRows(
-			dto({
-				close: { reason: "new-code", complete: false },
-				verdict: { speech: "unchecked", keptBy: "new-code", itemCut: null },
-			}),
+		const at = (snrDb: number) =>
+			said(dto({ tone, signal: { snrDb, peakDbfs: null, flags: [] } }))[1]
+		expect(at(24.2)).toEqual(["Signal", "Strong", "24 dB over the noise", 3])
+		expect(at(19.9)).toEqual(["Signal", "Strong", "20 dB over the noise", 3])
+		expect(at(12)).toEqual(["Signal", "Clear", "12 dB over the noise", 2])
+		expect(at(4)).toEqual(["Signal", "Weak", "4 dB over the noise", 1])
+	})
+
+	it("tiles: a digital call says who, and its talkgroup only when the title does not", () => {
+		const call = dto({
+			kind: "voice-digital",
+			tone: null,
+			identity: { label: null, talkgroup: "2081", radio: "2081012" },
+		} as Partial<TransmissionDto>)
+		const terms = (t: TransmissionDto) => factTiles(t).map(r => r.term)
+		expect(terms({ ...call, channel: { ...call.channel, hz: 446e6 } })).toEqual(
+			["Talkgroup", "Radio"],
 		)
-		expect(unknown.map(r => r.term)).toEqual(["Tone"])
+		expect(terms({ ...call, channel: { ...call.channel, hz: null } })).toEqual([
+			"Radio",
+		])
+		const direct = {
+			...call,
+			identity: { label: "Private call to 1234", talkgroup: null, radio: "9" },
+			channel: { ...call.channel, hz: 446e6 },
+		}
+		expect(factTiles(direct)[0]).toMatchObject({
+			term: "Call",
+			value: "Private call to 1234",
+		})
 	})
 })
 

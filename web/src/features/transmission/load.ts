@@ -15,6 +15,11 @@ import type {
 } from "@wavekit/api-types"
 
 import type { ApiClient } from "../../data/api-client.ts"
+import {
+	noteRecordingItems,
+	noteRecordingRecord,
+	noteRecordingRows,
+} from "../../data/recording-names.ts"
 import type {
 	RecordingFacts,
 	TransmissionArtefact,
@@ -25,7 +30,8 @@ import type {
 	TransmissionTone,
 } from "./contract.ts"
 import { factsOf, freezeDto, readLiveTone, refText } from "./contract.ts"
-import { noteRecordStart } from "../activity/row-time.ts"
+import { hasSignalTiming, noteRecordStart } from "../activity/row-time.ts"
+import { callParties, recordingTitle } from "../recordings/model.ts"
 
 /** Each optional read gives up after this long (the view renders without it). */
 export const OPTIONAL_READ_MS = 4_000
@@ -180,6 +186,7 @@ async function composeWith(
 	deps: LoadTransmissionDeps,
 	ctx: Reads,
 ): Promise<TransmissionDto> {
+	if (deps.summary) noteRecordingRows([deps.summary])
 	const gone = new Set<TransmissionDto["gone"][number]>()
 	let record: ActivityRecord | null = null
 	let item: RecordingInventoryItem | null = null
@@ -392,6 +399,7 @@ class Reads {
 				this.#options(optional),
 			)
 			noteRecordStart(record)
+			noteRecordingRecord(record)
 			return record
 		} catch (e) {
 			if ((e as { status?: number }).status === 404) return null
@@ -534,6 +542,16 @@ export function audioStartOf(
 		if (!Number.isNaN(d.getTime())) return d.toISOString()
 	}
 	return item.modifiedAt
+}
+
+/** Who a recorded call was for: a private or unit call's destination is a radio, never a talkgroup. */
+function callIdentity(
+	item: RecordingInventoryItem,
+): NonNullable<TransmissionDto["identity"]> {
+	const { group, radio } = callParties(item)
+	return item.callType === "private" || item.callType === "unit"
+		? { talkgroup: null, radio, label: recordingTitle(item) }
+		: { talkgroup: group, radio, label: null }
 }
 
 function isCall(item: RecordingInventoryItem): boolean {
@@ -699,10 +717,18 @@ async function fromRecording(
 			: (observations?.find(o => o.id === observationId) ?? null)
 	if (observations !== null && observationId !== null && observation === null)
 		gone.add("observation")
-	const startedAt = audioStartOf(item, facts)
-	const durationMs = item.durationMs ?? facts?.durationMs ?? null
+	// A direct recording link can bypass the list store, and the optional Activity read can fail.
+	noteRecordingItems([item])
+	const timing =
+		item.signal ??
+		(record?.kind === "recording-change"
+			? (record.payload.signal ?? null)
+			: null)
+	const startedAt = timing?.startedAt ?? audioStartOf(item, facts)
+	const durationMs =
+		timing?.durationMs ?? item.durationMs ?? facts?.durationMs ?? null
 	const endedAt =
-		facts?.endedAt ??
+		(timing === null ? facts?.endedAt : null) ??
 		(durationMs !== null
 			? new Date(Date.parse(startedAt) + durationMs).toISOString()
 			: null)
@@ -766,9 +792,7 @@ async function fromRecording(
 			item.kind === "scanner-analog"
 				? recorderTone(facts, facts?.finish.keptBy ?? item.keptBy ?? null)
 				: null,
-		identity: isCall(item)
-			? { talkgroup: item.talkgroup, radio: item.source, label: null }
-			: null,
+		identity: isCall(item) ? callIdentity(item) : null,
 		signal: observation
 			? {
 					snrDb: observation.snrDb,
@@ -816,7 +840,7 @@ export function firstTime(
 /**
  * A transmission known only from Activity: a live analog transmission, a call whose file is not listed, a kept
  * scanner recording whose file is not listed (always scanner analog FM: its tone is not measured here). A live
- * transmission's row whose record could not be read is still analog voice, its tone not measured.
+ * transmission's row whose record could not be read is still analog, its tone not measured.
  */
 function fromActivity(
 	record: ActivityRecord | null,
@@ -826,7 +850,7 @@ function fromActivity(
 	const live = record?.kind === "analog-transmission" ? record.payload : null
 	const kept = record?.kind === "recording-change" ? record.payload : null
 	const keptRow = kept !== null || summary?.kind === "recording-change"
-	// a live transmission's row whose record was not read: analog voice, its modulation read from the row
+	// a live transmission's row whose record was not read: analog, its modulation read from the row
 	const liveRow =
 		live === null && record === null && summary?.kind === "analog-transmission"
 	const eventId = record?.eventId ?? summary?.eventId ?? ""
@@ -834,18 +858,26 @@ function fromActivity(
 		summary?.fields.find(f => f.key === key)?.value ?? null
 	const rowModulation = liveRow ? modulationOfRow(summary) : null
 	const rowFm = rowModulation === "nfm" || rowModulation === "wfm"
+	const rowSignalMs = field("signalDurationMs")
 	const durationMs =
 		live?.durationMs ??
+		kept?.signal?.durationMs ??
+		(keptRow && typeof rowSignalMs === "number" ? rowSignalMs : null) ??
 		kept?.durationMs ??
 		(typeof field("durationMs") === "number"
 			? (field("durationMs") as number)
 			: typeof field("duration") === "number"
 				? (field("duration") as number)
 				: (summary?.recording?.durationMs ?? null))
-	// a kept file known only here has no start of its own: its record's observationStartedAt is the transmission's
+	// a kept file known only here starts with its signal, when its record or its row says so; else its record's observationStartedAt is the transmission's
 	// (the view shows it as "Transmission started", knownRows), and its producedAt is when it was kept
 	const startedAt = keptRow
-		? null
+		? firstTime(
+				kept?.signal?.startedAt,
+				summary !== null && hasSignalTiming(summary)
+					? summary.producedAt
+					: null,
+			)
 		: firstTime(live?.startedAt, record?.producedAt, summary?.producedAt)
 	const fm =
 		live !== null && (live.modulation === "nfm" || live.modulation === "wfm")

@@ -14,6 +14,7 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	realpath,
@@ -503,6 +504,45 @@ describe("copy mark: outside the operation folder, removed with the operation, s
 		expect(await readdir(copiesDir(h))).toEqual([`${copy.op.operationId}.json`])
 	})
 
+	it.each(["once", "always"] as const)(
+		"preserves a copy mark when opening it fails %s during recovery",
+		async failure => {
+			let target = ""
+			let attempts = 0
+			const h = await harness({
+				unlink,
+				checkpoint: async () => undefined,
+				readOpen: async (path, flags) => {
+					if (path === target) {
+						attempts++
+						if (attempts === 1 || failure === "always")
+							throw Object.assign(new Error("copy mark read failed"), {
+								code: "EIO",
+							})
+					}
+					return open(path, flags)
+				},
+			})
+			const root = await keptOp(h)
+			const copy = await keptOp(h, "copy")
+			const id = copy.op.operationId
+			await h.evidence.writeCopy(id, record(root.key, root.op.operationId))
+			target = copyPath(h, id)
+			const original = await readFile(target)
+			const next = await h.restart()
+			expect(existsSync(target)).toBe(true)
+			expect(await readFile(target)).toEqual(original)
+			expect(attempts).toBe(2)
+			if (failure === "once") {
+				expect(next.copyOf(id)?.of.key).toBe(root.key)
+			} else {
+				expect(next.copyOf(id)).toBeNull()
+				target = ""
+				expect((await h.restart()).copyOf(id)?.of.key).toBe(root.key)
+			}
+		},
+	)
+
 	it("recovery loads valid marks into the index (copies-loaded), removes orphans, malformed marks and stale temps, leaves foreign names", async () => {
 		const h = await harness()
 		const root = await keptOp(h)
@@ -708,11 +748,17 @@ describe("copy mark: the catalogue's copyOf, copies filter and memory index", ()
 		)
 		expect(hidden.matched).toBe(3)
 		expect(hidden.counts?.copiesTotal).toBe(0)
+		const summary = () =>
+			h.inventory.list({ groupBy: "frequency", copies: false })
+		expect((await summary()).matched).toBe(3)
 		h.kept.delete(copy.key)
 		h.inventory.invalidate?.(copy.key)
 		const again = await h.inventory.list({ limit: "200", copies: "false" })
 		expect(again.items.some(i => i.key === copy.key)).toBe(false)
 		expect(again.counts?.copiesTotal).toBe(1)
+		const groups = await summary()
+		expect(groups.groups?.reduce((n, g) => n + g.count, 0)).toBe(2)
+		expect(groups.counts).toEqual(again.counts)
 	})
 
 	it("lists copies by default; copies=false leaves them out of the listing and `matched`, never `counts`", async () => {

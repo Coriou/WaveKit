@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest"
 import type { Discovery, ScanJob, ScanJobHit } from "@wavekit/api-types"
 
+import type { AppServices } from "../../src/app/services.ts"
+import { ApiError } from "../../src/data/index.ts"
 import {
 	discoveryMode,
 	discoverySaveInput,
+	editFailedText,
 	inCapture,
+	setIgnored,
 } from "../../src/features/scanner/drawer/actions.ts"
 import {
 	discoveryRow,
@@ -34,6 +38,7 @@ import {
 	suggest,
 	textToken,
 } from "../../src/features/scanner/drawer/search.ts"
+import { appToast } from "../../src/shell/toast.ts"
 import { watchView } from "../../src/features/scanner/drawer/state.ts"
 
 const NOW = Date.parse("2026-10-17T12:00:00Z")
@@ -616,6 +621,49 @@ describe("scanner drawer header and footer", () => {
 })
 
 describe("scanner drawer actions and Watch here", () => {
+	it("never calls an edit the core made but could not confirm a failure", () => {
+		const answer = (status: number, code: string) =>
+			new ApiError({
+				status,
+				code,
+				message: "the core's words",
+				body: null,
+				method: "PATCH",
+				path: "/api/scanner/discoveries/d_1",
+			})
+		const uncertain = answer(503, "SCANNER_DISCOVERY_WRITE_UNCERTAIN")
+		expect(editFailedText("Could not change it", uncertain)).toBe(
+			"Changed, but it may not be saved. Check it after a restart",
+		)
+		expect(
+			editFailedText("Could not change it", answer(404, "NOT_FOUND")),
+		).toBe("Could not change it: the core's words")
+	})
+
+	it("Ignore says in the app toast that the change may not be saved", async () => {
+		const services = {
+			data: {
+				scanner: {
+					patchDiscovery: () =>
+						Promise.reject(
+							new ApiError({
+								status: 503,
+								code: "SCANNER_DISCOVERY_WRITE_UNCERTAIN",
+								message: "the core's words",
+								body: null,
+								method: "PATCH",
+								path: "/api/scanner/discoveries/d1",
+							}),
+						),
+				},
+			},
+		} as unknown as AppServices
+		await setIgnored(services, disc(), true)
+		expect(appToast.get()?.text).toBe(
+			"Changed, but it may not be saved. Check it after a restart",
+		)
+	})
+
 	it("prefills a saved frequency from the discovery", () => {
 		expect(discoveryMode({ protocol: "analog-am" })).toBe("am")
 		expect(

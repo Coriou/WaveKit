@@ -548,6 +548,7 @@ describe("an admission short of bytes removes removable files itself", () => {
 	})
 
 	it("a victim's unlink failing refuses `evict-failed`; the inventory matches the disk and no mark is left", async () => {
+		const reported: string[][] = []
 		const failOn = new Set<string>()
 		const io: AnalogOperationIo = {
 			unlink: async path => {
@@ -559,7 +560,12 @@ describe("an admission short of bytes removes removable files itself", () => {
 		}
 		const world = storeWithDiscovery()
 		const root = await tempRoot()
-		const h = await harness({ root, world, io })
+		const h = await harness({
+			root,
+			world,
+			io,
+			evicted: artifacts => reported.push([...artifacts]),
+		})
 		const victim = await h.record(0)
 		await h.record(1)
 		await h.retain()
@@ -569,11 +575,40 @@ describe("an admission short of bytes removes removable files itself", () => {
 		expect(result.admitted).toBe(false)
 		if (!result.admitted) expect(reasonOf(result.err)).toBe("evict-failed")
 		expect(h.present(victim)).toBe(true)
+		expect(reported).toEqual([])
 		expect(internals(h.ops).evicting.size).toBe(0)
 		expect(internals(h.ops).earmarked.size).toBe(0)
 		const counted = h.ops.managedBytes
 		const fresh = await harness({ root, world })
 		expect(fresh.ops.managedBytes).toBe(counted)
+	})
+
+	it("reports the removed WAV even when deleting its receipt fails", async () => {
+		const reported: string[][] = []
+		let receipt: string | undefined
+		let failed = false
+		const h = await harness({
+			evicted: artifacts => reported.push([...artifacts]),
+			io: {
+				unlink: async path => {
+					if (path === receipt) {
+						failed = true
+						throw Object.assign(new Error("injected"), { code: "EIO" })
+					}
+					await unlink(path)
+				},
+				checkpoint: async () => undefined,
+			},
+		})
+		const victim = await h.record(0)
+		await h.retain()
+		h.shortBy(1)
+		receipt = join(h.root, ".analog-operations", victim.id, "receipt.json")
+		const result = await h.admit()
+		if (result.admitted) await result.release()
+		expect(failed).toBe(true)
+		expect(h.present(victim)).toBe(false)
+		expect(reported).toEqual([[victim.artifact]])
 	})
 
 	it("a victim kept between the choice and its retire is skipped; the next one in order goes", async () => {

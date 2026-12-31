@@ -105,14 +105,14 @@ export class CaptureStore {
 
 	/**
 	 * Indexes the sidecars. Crash leftovers go: in-flight IQ (`.tmp/`), torn JSON writes
-	 * (`*.tmp`) and capture files without a readable sidecar (never listed, never retained).
+	 * (`*.tmp`) and capture files without a sidecar. Unreadable sidecars still protect their files.
 	 */
-	async init(): Promise<void> {
+	async init(sweepOrphans = true): Promise<void> {
 		const tmpDir = join(this.opts.dir, ".tmp")
 		// A non-directory `.tmp` makes mkdir fail; sweepStaging then refuses it (req 1.10).
 		await mkdir(tmpDir, { recursive: true }).catch(() => undefined)
 		await this.sweepStaging(tmpDir)
-		const files = await readdir(this.opts.dir)
+		const files = new Set(await readdir(this.opts.dir))
 		for (const f of files) {
 			if (!f.endsWith(".scanner.json")) continue
 			const capture = await this.readExtras(join(this.opts.dir, f))
@@ -123,7 +123,8 @@ export class CaptureStore {
 		for (const f of files) {
 			const id = CAPTURE_FILE.exec(f)?.[1]
 			const torn = f !== ".tmp" && f.endsWith(".tmp")
-			const orphan = id !== undefined && !this.index.has(id)
+			const orphan =
+				sweepOrphans && id !== undefined && !files.has(`${id}.scanner.json`)
 			if (!torn && !orphan) continue
 			// WG10 req 1.10: only regular files are leftovers (the staging directory is not).
 			const st = await lstat(join(this.opts.dir, f)).catch(() => null)

@@ -22,6 +22,7 @@ import { dsdFmeKeepKey } from "../recordings/contract.js"
 import { isTxId } from "../transmissions/types.js"
 import {
 	callTrustAdmits,
+	dsdFmeCallMatches,
 	dsdFmeCallRecordable,
 } from "../../decoders/builtin/dmr-recording-gate.js"
 import { DV_TAP_END_MAX_MS } from "../dv-tap/types.js"
@@ -110,6 +111,11 @@ export interface CallRecordingLinkerCounters {
 }
 
 export interface CallRecordingLinker {
+	/** Pin an observed end while its completed WAV is written and indexed. */
+	reserveEnd?(
+		decoderId: string,
+		callId: string,
+	): ((key: string, durationMs: number) => void) | null
 	/** Every decoder output, as published: only a `call_end` (not a late file) is kept. */
 	noteOutput(decoderId: string, output: DecoderOutput): void
 	/** A call's `call_end` row was published. */
@@ -204,6 +210,15 @@ export function createCallRecordingLinker(
 		}
 	}
 
+	function fromKey(
+		key: string,
+		durationMs: number,
+	): ActivityRecordingLink | null {
+		return key.startsWith("dsd~")
+			? recordingLinkOf(dsdFmeKeepKey(key.slice("dsd~".length)), durationMs)
+			: null
+	}
+
 	function noteCallEnd(decoderId: string, callId: string): void {
 		try {
 			const at = now()
@@ -241,6 +256,24 @@ export function createCallRecordingLinker(
 			noteCallEnd(decoderId, file.callId)
 		},
 		noteCallEnd,
+		reserveEnd(decoderId, callId) {
+			try {
+				expire(now())
+				if (
+					!gate?.(decoderId) ||
+					callIdOf(callId) === undefined ||
+					!ended.delete(keyOf(decoderId, callId))
+				)
+					return null
+			} catch {
+				return null
+			}
+			return (key, durationMs) => {
+				const recording = fromKey(key, durationMs)
+				if (recording) send(decoderId, callId, recording)
+				else counts.refused++
+			}
+		},
 		linkRecording(decoderId, callId, key, durationMs) {
 			try {
 				const at = now()
@@ -252,10 +285,9 @@ export function createCallRecordingLinker(
 					listed = false
 				}
 				// Only a call file's `dsd~<name>` key (the catalogue's key grammar) is linked.
-				const name = key.startsWith("dsd~") ? key.slice("dsd~".length) : null
 				const recording =
-					listed && name !== null && callIdOf(callId) !== undefined
-						? recordingLinkOf(dsdFmeKeepKey(name), durationMs)
+					listed && callIdOf(callId) !== undefined
+						? fromKey(key, durationMs)
 						: null
 				if (recording === null) {
 					counts.refused++
@@ -394,12 +426,18 @@ function callEndFile(output: DecoderOutput): CallEndFile | null {
 		flags !== null &&
 		(flags as Record<string, unknown>)["wavFileUpdate"] === true
 	const wav = body["wavFile"]
-	const clear = callTrustAdmits(body["protocol"], body)
+	const protocol = body["protocol"]
+	const clear = callTrustAdmits(protocol, body)
 	let key: string | null = null
 	let clean: unknown = data
 	if (wav !== undefined) {
 		const name = typeof wav === "string" ? recordingBaseName(wav) : null
-		key = name === null ? null : dsdFmeKeepKey(name)
+		if (
+			name !== null &&
+			typeof protocol === "string" &&
+			dsdFmeCallMatches(name, protocol)
+		)
+			key = dsdFmeKeepKey(name)
 		const rest: Record<string, unknown> = {}
 		for (const [field, value] of Object.entries(body))
 			if (field !== "wavFile") rest[field] = value
@@ -670,7 +708,12 @@ export function createActivityIngress(
 			try {
 				provenance = resolveProvenance(
 					output,
-					lookup === null ? null : lookup(decoderId, output.provenanceBinding),
+					// Cleaning a recording name copies enumerable fields only.
+					decoderType === "dsd-fme" && sourceOutput.callBinding !== undefined
+						? sourceOutput.callBinding
+						: lookup === null
+							? null
+							: lookup(decoderId, sourceOutput.provenanceBinding),
 				)
 				if (provenance.sourceId === null && provenance.frequency === null)
 					provenance = null

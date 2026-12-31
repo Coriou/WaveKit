@@ -360,7 +360,49 @@ describe("operator actions racing transitions", () => {
 	})
 })
 
+it("a second receiver hopping every 250 ms cannot postpone a settled rate", async () => {
+	sources.caps.set("other", iqCaps(2_400_000))
+	const decoder = create("dec")
+	await manager.startDecoder("dec")
+	manager.createDecoder({
+		id: "second",
+		type: "rate-test",
+		sourceId: "other",
+		enabled: true,
+		options: { input: "iq" },
+	})
+	await manager.startDecoder("second")
+	sources.setRate("rtl", 2_048_000)
+	for (let i = 0; i < 20; i++) {
+		await vi.advanceTimersByTimeAsync(250)
+		sources.setCenter("other", 150_000_000 + i * 25_000)
+		expect(decoder.starts).toBe(i === 0 ? 1 : 2)
+		expect(decoders.get("second")?.starts).toBe(1)
+	}
+	await settle()
+	expect(decoders.get("second")?.starts).toBe(2)
+})
+
 describe("source removal and reconnect", () => {
+	it.each([0, DEBOUNCE])(
+		"adapts once after a %i ms disconnect during a rate change",
+		async delay => {
+			const decoder = create("dec")
+			await manager.startDecoder("dec")
+			sources.setRate("rtl", 2_048_000)
+			sources.remove("rtl")
+			await vi.advanceTimersByTimeAsync(delay)
+			sources.reconnect("rtl", 2_048_000)
+			await settle()
+			expect(decoder.starts).toBe(2)
+			expect(status().rateAssessment?.sourceRateHz).toBe(2_048_000)
+			sources.remove("rtl")
+			sources.reconnect("rtl", 2_048_000)
+			await settle()
+			expect(decoder.starts).toBe(2)
+		},
+	)
+
 	it("keeps a suspended decoder suspended and never moves it to another source", async () => {
 		sources.caps.set("other", iqCaps(2_400_000))
 		sources.caps.set("rtl", iqCaps(20_000))

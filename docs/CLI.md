@@ -95,6 +95,8 @@ The detail pane sits to the right on wide terminals (160 columns or more) and be
 
 ## Scan
 
+The status line shows `? active jobs` when the core cannot read the saved jobs.
+
 Open with `6` or `--view scan`. Press `s` to cycle eligible sources; `w`, `d` and `b` select spectrum, discoveries and jobs. `n` advances the discovery page and `f` returns to its first page. Enter opens detail; Esc closes it, and PgUp/PgDn scroll long details. The footer shows available keys.
 
 In open discovery detail, press `i` to identify the selected source, frequency and width, then `y` to confirm or `n`/Esc to discard the unsent prompt. The pinned summary shows the complete target and effects; submission is unavailable when that summary cannot fit. Identify waits up to 15 seconds for signal; trials may take longer, may preempt scanner probes, and update discoveries/observations. This action requests no trial recordings; other scanner activity may still record. Fresh supported U8 IQ and an in-window target are local readiness checks, with final admission decided by core.

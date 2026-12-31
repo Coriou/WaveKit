@@ -1025,7 +1025,7 @@ export interface ScannerIqCaptureStatus {
 }
 
 /**
- * Decisions of the wideband analog voice recorder (docs/SCANNER.md, Recorder decisions). A
+ * Decisions of the wideband analog voice recorder (docs/engineering/scanner-rules.md#recorder-decisions). A
  * `refused:*` code means the observation is not recorded now: `refused:slots`, `refused:cpu`,
  * `refused:not-analog`, `refused:tuning`, `refused:no-iq` and `refused:channel-owned` are
  * retried on its next snapshot. `refused:encrypted`, `refused:record-disabled` and
@@ -1103,7 +1103,7 @@ export const RECORDER_RECENT_REFUSALS = 32
 export const RECORDER_MAX_OBSERVATIONS = 256
 
 /**
- * Why a track snapshot was unclean (docs/SCANNER.md, Recorder decisions): `spur` (a baseband
+ * Why a track snapshot was unclean (docs/engineering/scanner-rules.md#recorder-decisions): `spur` (a baseband
  * spur line), `iq-image` (the mirror of a stronger signal), `edge` (touches the usable span),
  * `truncated`, `wide` (occupied bandwidth over the recorder's limit, or not finite) or `tuning`
  * (the tuning is not trusted).
@@ -1265,6 +1265,72 @@ export interface ScannerRecorderStatus {
 	logsSuppressed: number
 	/** Copy (ghost) detection counters since the core started. Absent when it is off or on older cores. */
 	copies?: ScannerRecorderCopyStatus | undefined
+	/** Voice-proof counters since the core started. Absent on older cores. */
+	voiceProof?: ScannerRecorderVoiceProofStatus | undefined
+}
+
+/**
+ * Why a recording's voice proof (docs/engineering/scanner-rules.md#voice-proof) was not asked or not given: closed
+ * codes, the only values its log lines and counts carry.
+ * - Recorder: `artefact` (a joined snapshot was flagged spur or IQ image), `noise` and
+ *   `not-speech` (the file's own verdict on an unproven channel would discard it), `short` (too
+ *   short for a measured verdict, with no positive evidence of voice), `off-raster`, `intermod`
+ *   (tied to a concurrent recorded signal), `mirror` (a stronger concurrent recorded signal at its
+ *   IQ mirror), `error` (the call threw).
+ * - Scanner: `restoring`, `deleted` (a discovery the user deleted), `no-observation`,
+ *   `epoch-changed`, `not-analog`, `digital`, `encrypted`, `not-allowed` (no covering job records
+ *   analog), `tuning-unknown`, `dc-centred`, `flagged` (spur, image or truncated snapshot).
+ * - Store: `sticky-flag` (the observation carries a remembered spur, image or truncated flag),
+ *   `anchor-hold` (a decode anchor holds the observation), `anchor-reach` (a proven channel
+ *   anchor owns the channel), `no-jobs` (no job covers it), `gate` (its channel gate did not
+ *   pass), `invalid` (non-finite centre or SNR, or no overload reading), `dc-pedestal`,
+ *   `local-contrast` (local SNR under 6 dB), `overload-floor` (an overloaded reading under 25 dB),
+ *   `edge` (a band-edge track whose own SNR is under 15 dB), `store-full` (no room without
+ *   evicting a discovery with a recording open), `store-refused` (any other store refusal).
+ */
+export const VOICE_PROOF_REFUSALS = [
+	"artefact",
+	"noise",
+	"not-speech",
+	"short",
+	"off-raster",
+	"intermod",
+	"mirror",
+	"error",
+	"restoring",
+	"deleted",
+	"no-observation",
+	"epoch-changed",
+	"not-analog",
+	"digital",
+	"encrypted",
+	"not-allowed",
+	"tuning-unknown",
+	"dc-centred",
+	"flagged",
+	"sticky-flag",
+	"anchor-hold",
+	"anchor-reach",
+	"no-jobs",
+	"gate",
+	"invalid",
+	"dc-pedestal",
+	"local-contrast",
+	"overload-floor",
+	"edge",
+	"store-full",
+	"store-refused",
+] as const
+export type VoiceProofRefusal = (typeof VOICE_PROOF_REFUSALS)[number]
+
+/** `ScannerRecorderStatus.voiceProof`: the recorder's voice-proof counters since the core started. */
+export interface ScannerRecorderVoiceProofStatus {
+	/** Discoveries a proof created. */
+	voiceProofCreated: number
+	/** Proofs that found the observation already had a discovery. */
+	voiceProofBound: number
+	/** Refusals per reason (VOICE_PROOF_REFUSALS; reasons never seen are absent). */
+	voiceProofRefused: Partial<Record<VoiceProofRefusal, number>>
 }
 
 /** `ScannerRecorderStatus.copies`: copy detection's counters (since the core started). */
@@ -1312,12 +1378,12 @@ export interface ScannerFolderMigrationStatus {
 }
 
 /**
- * `ScannerStatus.stateBackup`: the start's pre-migration backup outcome. `pending`: the state files
- * are copied and the format marker written, and the recordings are still being linked into the
- * backup after the start (`.backups/.pre-<from>.partial-<ms>`); it becomes `taken` or `skipped`.
- * Older cores report nothing while pending.
+ * A pending backup is being checked, created or published.
+ * A read-only start remains read-only even when the outcome changes to taken.
  */
 export interface ScannerStateBackupStatus {
+	/** An unverified partial exists. A reported path always refers to a complete backup. */
+	unverified?: true | undefined
 	outcome: "taken" | "pending" | "skipped" | "none"
 	reason?:
 		| "unreadable"
@@ -1337,6 +1403,9 @@ export interface ScannerStateBackupStatus {
 }
 
 export interface ScannerStatus {
+	/** Saved storage limits could not be read. Automatic expiry and quota eviction are suspended. */
+	retentionPaused?: true
+	stateIssue?: "state-too-new" | "state-marker-unavailable" | "state-unreadable"
 	/** The wideband analog recorder's sessions and decisions. Absent on older cores. */
 	recorder?: ScannerRecorderStatus | undefined
 	iqCapture?: ScannerIqCaptureStatus | undefined
@@ -1386,7 +1455,66 @@ export interface ScannerStatus {
 		setAside: number
 		lastReason?: "staging-residue" | "missing-intent" | "invalid-intent"
 	}
-	jobs: { active: number; total: number }
+	/**
+	 * Analog trial refusals since the core started (ScannerAnalogTrialsStatus). Absent on older
+	 * cores.
+	 */
+	analogTrials?: ScannerAnalogTrialsStatus | undefined
+	jobs: { active: number | null; total: number | null }
+}
+
+/**
+ * Why the scanner refused an analog trial (the reasons of the rate-limited "Analog trial refused"
+ * log): `edge` (band-edge track), `deferred-full` (128 held captures), `capture-<refusal>` (the IQ
+ * capture store refused the pre-roll: `disabled`, `not-protected`, `unavailable` (also no
+ * capture port), `rate-limited`, `busy`, `full`, `epoch-changed`, `invalid`),
+ * `capture-preroll-expired`, `capture-gone`, `deferred-ttl`, `observation-ended` (a held capture
+ * lost before the trial ran), `lockout` (the discovery is locked out), `gate-pending` and
+ * `gate-below` (the channel gate has not passed), `not-allowed` (eligibility or the job's
+ * protocols), `no-discovery`, `spur-image` (a spur or image flag), `out-of-window` (the channel
+ * leaves the tuned window), `runner-unavailable` (no live runner), `attempted` (already tried
+ * this observation), `discovery-owned` (another observation of the discovery holds the trial),
+ * `capacity` (two trials already run on the source).
+ */
+export const ANALOG_TRIAL_REFUSALS = [
+	"edge",
+	"deferred-full",
+	"capture-disabled",
+	"capture-unavailable",
+	"capture-not-protected",
+	"capture-rate-limited",
+	"capture-busy",
+	"capture-full",
+	"capture-epoch-changed",
+	"capture-invalid",
+	"capture-preroll-expired",
+	"capture-gone",
+	"deferred-ttl",
+	"observation-ended",
+	"lockout",
+	"gate-pending",
+	"gate-below",
+	"not-allowed",
+	"no-discovery",
+	"spur-image",
+	"out-of-window",
+	"runner-unavailable",
+	"attempted",
+	"discovery-owned",
+	"capacity",
+] as const
+
+export type AnalogTrialRefusal = (typeof ANALOG_TRIAL_REFUSALS)[number]
+
+/** `ScannerStatus.analogTrials`: analog trial diagnostics since the core started. */
+export interface ScannerAnalogTrialsStatus {
+	/** Lifetime refusals per reason (ANALOG_TRIAL_REFUSALS; reasons never seen are absent). */
+	refused: Partial<Record<AnalogTrialRefusal, number>>
+	/**
+	 * Gated tracks inside a job's ranges that the scanner saw close without ever passing the channel gate, each counted once
+	 * at its close (a gate loss such as an in-gap over shows here).
+	 */
+	gateNeverPassedTracks: number
 }
 
 /**

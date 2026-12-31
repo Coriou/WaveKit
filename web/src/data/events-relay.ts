@@ -33,6 +33,10 @@ export const OUT_MS = 16
 export function fleetKeyOf(
 	text: string,
 ): { id: string; update: boolean } | null {
+	// Only these type suffixes can enter the throttle. Other messages (including large
+	// Activity batches) are parsed on the main thread anyway. A Unicode escape could
+	// spell any part of a suffix, so let the JSON parser decide those too.
+	if (!/:(?:update|new|lost)"|\\u/.test(text)) return null
 	let parsed: unknown
 	try {
 		parsed = JSON.parse(text)

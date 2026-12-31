@@ -11,6 +11,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import pino from "pino"
 import { afterEach, describe, expect, it } from "vitest"
+import { LegacyBrowserPolicy } from "../../../src/access/legacy-browser.js"
 import { ApiServer } from "../../../src/api/server.js"
 import type { ApiServerDependencies } from "../../../src/api/server.js"
 import { PrivateAccessStorage } from "../../../src/access/private-storage.js"
@@ -196,6 +197,7 @@ describe("legacy audio host and live-audio redaction through the API server (WG9
 
 	it("legacy: stream URLs follow the Host; PATCH 400 keeps its message", async () => {
 		const server = new ApiServer(dependencies({}), {
+			legacyPolicy: new LegacyBrowserPolicy([origin]),
 			host: "127.0.0.1",
 			port: 0,
 		})

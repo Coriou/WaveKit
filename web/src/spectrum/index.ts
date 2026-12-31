@@ -1,6 +1,8 @@
 export {
 	SpectrumEngine,
 	supportsOffscreenWebgl2,
+	type NavDrawn,
+	type NavTraceEngine,
 	type SpectrumEngineOptions,
 	type SpectrumEngineStatus,
 } from "./engine.ts"

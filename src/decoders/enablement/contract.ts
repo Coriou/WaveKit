@@ -1,3 +1,5 @@
+import type { SourceCaps } from "../../config.js"
+import type { DecoderInputType } from "../types.js"
 import type { LossAttribution } from "./host-starvation.js"
 import type { PagingRasterRange } from "./paging-plan.js"
 import type {
@@ -235,6 +237,7 @@ export interface ResolvedMode {
 	source: DecoderModeSource
 }
 export interface PlannerDecoder {
+	input?: DecoderInputType
 	id: string
 	type: string
 	origin: "config" | "catalogue"
@@ -246,6 +249,8 @@ export interface PlannerDecoder {
 	/** Resolved regional policy, independent of band overrides. */
 	bandRegion?: BandRegion
 	configuredChannelsHz: readonly number[]
+	/** Only an explicit single channelHz pins a raw audio pipeline. */
+	rawChannelHz?: number | undefined
 	/** False when an explicit frequency option prevents configured VFO following. */
 	followVfo?: boolean
 	reach: DecoderReach
@@ -296,6 +301,7 @@ export const RTL433_WMBUS_FREQUENCY_HZ = 868_950_000
  */
 export const RTL433_WINDOW_MAX_RATE_HZ = 2_400_000
 export interface PlannerSource {
+	caps?: Pick<SourceCaps, "kind" | "format"> | undefined
 	id: string
 	centreHz: number | null
 	sampleRateHz: number | null

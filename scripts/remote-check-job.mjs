@@ -7,7 +7,7 @@
 //                                                              files packed by weight, failed files rerun once together
 //
 // <step...> are the step names expected in $RUNNER_TEMP/verdict-steps; a missing one counts as -1.
-// A failed step's last lines ($RUNNER_TEMP/step-<name>.log, trimmed by tailLines) go in `tail`.
+// A failed step's last lines ($RUNNER_TEMP/step-<name>.log, selected by stepLines) go in `tail`.
 // A failed setup step (SETUP_STEPS in remote-check-lib.mjs) sets `infra`: the client reruns the job
 // once instead of reporting a failure. This script is the one place that classifies a failed
 // install or shared build, by its whole log (codeCaused): a lockfile, manifest or TypeScript error
@@ -32,7 +32,8 @@ import {
 	parseVitestReport,
 	setupFailure,
 	SHARDS,
-	tailLines,
+	stepLines,
+	vitestLogDurations,
 } from "./remote-check-lib.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -202,7 +203,7 @@ function main() {
 	const tail = {}
 	for (const [name, code] of Object.entries(steps)) {
 		if (code === 0 || name === "root-tests") continue
-		const lines = tailLines(readOr(`step-${name}.log`))
+		const lines = stepLines(name, readOr(`step-${name}.log`))
 		if (lines.length) tail[name] = lines
 	}
 	Object.assign(verdict, {
@@ -214,6 +215,12 @@ function main() {
 		flaky,
 		tail,
 	})
+	if (shard === undefined) {
+		const logs = ["workspace-tests", "channelizer", "kernels-js"]
+			.filter(name => steps[name] === 0)
+			.map(name => readOr(`step-${name}.log`))
+		verdict["durations"] = vitestLogDurations(logs.join("\n"))
+	}
 	verdict["durations"] ??= {}
 	writeFileSync(join(root, "verdict.json"), JSON.stringify(verdict))
 	console.log(JSON.stringify({ ...verdict, durations: undefined }))

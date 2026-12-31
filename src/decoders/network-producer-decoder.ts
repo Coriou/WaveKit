@@ -542,7 +542,7 @@ export abstract class NetworkProducerDecoder
 
 			this.tcpClient = client
 			client.on("data", (data: Buffer) => {
-				this.handleNetworkData(data)
+				if (this.tcpClient === client) this.handleNetworkData(data)
 			})
 
 			client.on("error", (err: Error) => {
@@ -557,6 +557,7 @@ export abstract class NetworkProducerDecoder
 				this.logger.info("TCP connection closed")
 				if (this.tcpClient !== client) return
 				this.tcpClient = null
+				this.resetNetworkParser()
 
 				// Attempt reconnection if not stopping (Requirement 18.3)
 				if (!this.isStopping && this.process) {
@@ -610,13 +611,18 @@ export abstract class NetworkProducerDecoder
 		})
 	}
 
+	/** Discard incomplete records at the end of a connection. */
+	protected resetNetworkParser(): void {}
+
 	/**
 	 * Disconnects from the output port.
 	 */
 	protected disconnectFromOutput(): void {
+		this.resetNetworkParser()
 		if (this.tcpClient) {
-			this.tcpClient.destroy()
+			const client = this.tcpClient
 			this.tcpClient = null
+			client.destroy()
 		}
 
 		if (this.udpClient) {

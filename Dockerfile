@@ -214,10 +214,14 @@ RUN git clone --no-checkout https://github.com/szechyjs/mbelib.git mbelib && \
     make install && \
     ldconfig
 
+COPY scripts/native-patches/dsd-fme-pipe-reads.patch /build/dsd-fme-pipe-reads.patch
+
 RUN git clone --no-checkout https://github.com/lwvmobile/dsd-fme.git dsd-fme && \
     cd dsd-fme && \
     git fetch --depth 1 origin "${DSDFME_REF}" && \
     git checkout --detach FETCH_HEAD && \
+    git apply --check /build/dsd-fme-pipe-reads.patch && \
+    git apply /build/dsd-fme-pipe-reads.patch && \
     mkdir build && cd build && \
     cmake -DCMAKE_BUILD_TYPE=Release .. && \
     make -j"$(nproc)" && \

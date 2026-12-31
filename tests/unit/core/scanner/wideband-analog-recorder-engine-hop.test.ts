@@ -245,6 +245,7 @@ describe("WidebandAnalogRecorder at a hop through the real SpectrumEngine", () =
 			"epoch-changed",
 		)
 		await feed(newTuning, 3, false)
+		rec.reportsThrough("rtl", { stream: 0, epoch: 1 }, Infinity)
 		await rec.idle()
 
 		const old = ops.filter(op => op.input.discoveryId === "d_old")

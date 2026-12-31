@@ -64,6 +64,15 @@ describe("DiscoveryStore.identityOf (WG11 SC)", () => {
 		expect(survivor).toBe(a)
 		expect(store.identityOf(survivor ?? "")?.id).toBe(a)
 		expect(store.identityOf(b)).toBeUndefined()
+		store.setOperator(a, { keep: true, lockout: true })
+		expect(store.has(b)).toBe(false)
+		expect(store.confirmationOf(b)).toBeUndefined()
+		expect(store.isLockedOut(b)).toBe(false)
+		expect(store.isLockedOut(a)).toBe(true)
+		expect(store.isKept(b)).toBe(false)
+		expect(store.isKept(store.aliasOwner(b) ?? b)).toBe(true)
+		expect(store.activityNear(CH, 12_500, "src-1").map(d => d.id)).toEqual([a])
+		expect(store.activityNear(CH, 12_500, "other")).toEqual([])
 	})
 
 	it("is undefined for an unknown id", () => {

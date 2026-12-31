@@ -91,6 +91,36 @@ function roundTrip(r: ActivityRecord): { first: string; again: string } {
 }
 
 describe("Activity rows with transmission ids", () => {
+	it.each([
+		["pocsag", "POCSAG", "paging"],
+		["flex", "FLEX", "paging"],
+		["aprs", "APRS", "aprs"],
+		["decoded-data", "Data", "other"],
+		["pager-burst", "Digital signal", "other"],
+		["data-burst", "Digital signal", "other"],
+		["speech", "FM voice", "voice"],
+		["unknown", "FM transmission", "voice"],
+	] as const)(
+		"names %s and keeps the recording playable",
+		(content, title, category) => {
+			const r = record("recording-change", kept({ content, txId: TX_A }))
+			const { first, again } = roundTrip(r)
+			expect(again).toBe(first)
+			const built = buildActivityRow(r)
+			expect(built.category).toBe(category)
+			expect(JSON.parse(built.summaryJson)).toMatchObject({
+				category,
+				title,
+				recording: { id: KEY, durationMs: 3500 },
+				fields: expect.arrayContaining([
+					expect.objectContaining({ key: "content", value: content }),
+				]),
+			})
+			expect(built.ftsText).toContain(title)
+			expect(built.refs).toContainEqual({ type: "txId", value: TX_A })
+		},
+	)
+
 	it("pre-P1 records of every kind round-trip byte-identical and carry no txId", () => {
 		const records = [
 			record("analog-transmission", transmission(), "t-1"),
@@ -167,6 +197,10 @@ describe("Activity rows with transmission ids", () => {
 	})
 
 	it("a malformed transmission member is a corrupt payload", () => {
+		for (const content of ["__proto__", "other", null, 123])
+			expect(() =>
+				buildActivityRow(record("recording-change", { ...kept(), content })),
+			).toThrow()
 		const bad: Partial<RecordingChangePayload>[] = [
 			{ txId: "tx_bad" },
 			{ moreTxIds: [TX_B] },

@@ -556,7 +556,12 @@ class ActivityStore implements ActivityStoreHandle {
 	/** Recording key → its newest linked row, at most ACTIVITY_LINKS_MAX (oldest seq out). */
 	private readonly links = new Map<
 		string,
-		{ eventId: string; seq: bigint; refused: boolean }
+		{
+			eventId: string
+			seq: bigint
+			refused: boolean
+			measurements: ActivityLinkEvent["measurements"]
+		}
 	>()
 	/** Smallest seq in `links` (a prune past it drops entries). */
 	private linksMinSeq: bigint | null = null
@@ -662,6 +667,7 @@ class ActivityStore implements ActivityStoreHandle {
 					eventId: event.eventId,
 					seq,
 					refused: event.refused === true,
+					measurements: event.measurements,
 				})
 				if (this.linksMinSeq === null || seq < this.linksMinSeq)
 					this.linksMinSeq = seq
@@ -743,6 +749,16 @@ class ActivityStore implements ActivityStoreHandle {
 		return link === undefined || link.refused ? null : link.eventId
 	}
 
+	recordingLinkRefused(recordingId: string): boolean {
+		return this.links.get(recordingId)?.refused === true
+	}
+
+	recordingMeasurements(
+		recordingId: string,
+	): ActivityLinkEvent["measurements"] {
+		return this.links.get(recordingId)?.measurements
+	}
+
 	linkedRecordings(): readonly string[] {
 		return [...this.links.keys()]
 	}
@@ -762,7 +778,7 @@ class ActivityStore implements ActivityStoreHandle {
 			// Still queued: stored with the link, as if the file had been there at call end.
 			if (this.ingress.linkQueuedCall(op.decoderId, op.callId, op.recording))
 				return
-		} else {
+		} else if (op.type === "unlink") {
 			if (op.recordingIds.length === 0) return
 			this.ingress.unlinkQueued(op.recordingIds)
 		}
@@ -781,8 +797,17 @@ class ActivityStore implements ActivityStoreHandle {
 
 	/** Link changes for the next write: the ones queued so far, in order. */
 	private takeLinkOps(): ActivityLinkOp[] {
-		const ops = this.linkOps
-		this.linkOps = []
+		// A correction can arrive while its recording still waits behind this batch.
+		const ops: ActivityLinkOp[] = []
+		this.linkOps = this.linkOps.filter(op => {
+			if (
+				op.type === "name-recording" &&
+				this.ingress.queuedRecording(op.recordingId)
+			)
+				return true
+			ops.push(op)
+			return false
+		})
 		this.linkOpsInFlight = ops
 		return ops
 	}

@@ -21,7 +21,7 @@
  * sweep with receiver spurs: their records are flagged, kept and hidden), two-emitters-1024k (two
  * real carriers at one offset from two of 3 hops: nothing flagged), carriers (steady unmodulated carriers and one NFM over) and voice-id
  * (one 28 s NFM over with CTCSS at 20 dB). --seeds N runs N seeds and prints the onset-to-classified
- * latency of each signal. A/B switches for the weak-admission rules (docs/SCANNER.md): --rule1 on|off (the
+ * latency of each signal. A/B switches for the weak-admission rules (docs/engineering/scanner-rules.md#admission): --rule1 on|off (the
  * duty-aware sustained median, default on) and --rule2 on|off (repeated gate passes, default
  * off); each admission the second rule makes is printed with its pass median.
  *

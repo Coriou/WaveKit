@@ -151,6 +151,54 @@ describe("placed connection: receipts at the intake's placements", () => {
 		expect(got).toEqual([null])
 	})
 
+	it.each([
+		["frequency", 0x01],
+		["sampleRate", 0x02],
+		["gain", 0x04],
+	] as const)(
+		"keeps %s writes in order when the middle and last placements are null",
+		(field, cmd) => {
+			const ledger = ledgerWith()
+			const { conn, session } = placedSession(ledger)
+			conn.write(frame(cmd, 10), OP)(null, { pos: 4 })
+			advance(conn, session, 2)
+			const missing = conn.write(frame(cmd, 20), OP)
+			const last = conn.write(frame(cmd, 30), { writer: "relay" })
+			missing(null, { pos: null })
+			expect(conn.queuedFrom(field)).toBe(0)
+			last(null, { pos: 6 })
+			conn.write(frame(cmd, 40), OP)(null, { pos: null })
+			expect(ledger.fieldState("rtl")[field].queued).toEqual({
+				value: 30,
+				writer: "relay",
+			})
+			advance(conn, session, 2)
+			expect(conn.queuedFrom(field)).toBe(2)
+			advance(conn, session, 2)
+			expect(conn.queuedFrom(field)).toBeNull()
+			expect(ledger.receipts("rtl").map(r => r.value)).toEqual([10, 30])
+		},
+	)
+
+	it("drops an unanswered write on close and isolates a late error from the new session", () => {
+		const ledger = ledgerWith()
+		const { conn, session } = placedSession(ledger)
+		const late = conn.write(frame(1, 10), OP)
+		advance(conn, session, 2)
+		conn.write(frame(1, 20), { writer: "relay" })(new Error("EPIPE"))
+		expect(conn.queuedFrom("frequency")).toBe(0)
+		expect(conn.queuedFrame("frequency")).toEqual({
+			value: 10,
+			writer: "operator",
+		})
+		conn.close()
+		expect(conn.queuedFrom("frequency")).toBeNull()
+		const next = placedSession(ledger)
+		provenAt(ledger, next.conn, next.session, 0)
+		late(new Error("EPIPE"))
+		expect(ledger.trustNow("rtl").trust).toBe("commanded")
+	})
+
 	it("a mismatch placement doubts both fields from the write position, with a null receipt", () => {
 		const ledger = ledgerWith()
 		const { conn, session } = placedSession(ledger)
@@ -556,8 +604,22 @@ describe("P3: receipts follow the hub's placements", () => {
 			),
 			{
 				numRuns: 500,
-				// B3's narrow window (a doubt, then a placement below it), kept as a seed case.
 				examples: [
+					// Seed 595758745: the failed ppm write at 1 must leave [0, 1)
+					// settling until the first write, parked at 2, is receipted.
+					[
+						[
+							{ kind: "write", field: 5, value: 1 },
+							{ kind: "place", delta: 2, within: null, outcome: "placed" },
+							{ kind: "advance", bytes: 1 },
+							{ kind: "write", field: 5, value: 1 },
+							{ kind: "place", delta: 0, within: null, outcome: "err" },
+							{ kind: "read", a: 0, b: 0 },
+						],
+						false,
+						true,
+					],
+					// B3's narrow window (a doubt, then a placement below it).
 					[
 						[
 							{ kind: "advance", bytes: 1 },

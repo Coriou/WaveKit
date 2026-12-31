@@ -68,6 +68,8 @@ describe("safeReasonCode", () => {
 		)
 		// Only logged by the job runner: it never leaves a dispatch.
 		raised.delete("SCANNER_ACTIVITY_VIEW")
+		// JobRunner.tune catches a stale visit and queues the latest hop without rejecting the dispatch.
+		raised.delete("SCANNER_PLAN_CHANGED")
 		// Only POST /api/tuner/:sourceId/take-back raises these: never a scanner dispatch.
 		raised.delete("TUNER_TAKE_BACK_BLOCKED")
 		raised.delete("TUNER_NOTHING_HELD")

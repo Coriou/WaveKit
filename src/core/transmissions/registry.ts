@@ -12,9 +12,8 @@
  *   stream. Digital voice never matches by geometry: one entry per promotion, one open per lane.
  * - `continues` joins a held rollover predecessor without geometry; `splitFrom` is never joined.
  * - 0 matches: a new entry; 1: join; 2 or more: a new entry marked ambiguous (never merged).
- * - Closed entries are frozen: late ends, tones and refusals are counted no-ops; only the alias
- *   index of an artefact already carrying the id may grow. Tone and noAudioReason are derived on
- *   read.
+ * - Closed transmission attributes are frozen. Artefacts can arrive later, including a scanner
+ *   recording's final noise verdict. Tone and noAudioReason are derived on read.
  */
 import {
 	TX_ID,
@@ -128,6 +127,7 @@ interface Entry {
 	complete: boolean
 	readonly ambiguous: boolean
 	refusal: TxRefusalCode | null
+	noiseDiscarded?: true
 	liveTone: TxLiveTone | null
 	identity: TxIdentity | null
 	readonly active: Set<Claimant>
@@ -386,9 +386,13 @@ export class TransmissionRegistry
 		this.aliasIndex.set(alias, named)
 		this.aliasPairs++
 		// A bare closed entry that gains an artefact moves to the artefact ring.
-		if (kind !== "obs" && this.bareClosed.delete(e.id))
-			this.pushClosed(this.artefactClosed, e, TX_CLOSED_MAX)
+		if (kind !== "obs") this.retainArtefact(e)
 		return true
+	}
+
+	private retainArtefact(e: Entry): void {
+		if (this.bareClosed.delete(e.id))
+			this.pushClosed(this.artefactClosed, e, TX_CLOSED_MAX)
 	}
 
 	noteLiveTone(claimant: number, tone: TxLiveTone): void {
@@ -417,6 +421,19 @@ export class TransmissionRegistry
 		const e = this.resolve(ref)
 		if (e === undefined) return
 		if (e.state !== "open" && e.state !== "hang") {
+			// Only the finish verdict can follow the last track close. Tie it to
+			// one observation, never to a stale id or an ambiguous file alias.
+			if (
+				code === "noise" &&
+				ref.startsWith("obs:") &&
+				this.aliasIndex.get(ref)?.length === 1 &&
+				e.refusal === null &&
+				e.aliases.rec.length === 0
+			) {
+				e.noiseDiscarded = true
+				this.retainArtefact(e)
+				return
+			}
 			this.counters.lateWrites++
 			return
 		}
@@ -759,11 +776,20 @@ export class TransmissionRegistry
 		this.index.get(e.sourceKey)?.hanging.delete(e)
 		const wasActive = e.active.size > 0
 		e.active.clear()
+		if (e.kind === "voice-digital" && !(atMs >= e.startedAtMs)) {
+			atMs = e.startedAtMs
+			e.endedAtMs = atMs
+			e.refusal ??= "unclean"
+			complete = false
+		}
 		e.state = "closed"
 		e.close = reason
 		e.complete = complete && reason === "ended" && !wasActive
 		e.closedAtMs = atMs
-		e.endedAtMs ??= atMs
+		// A forced close ends every still-active claim. A rollover hold, in
+		// contrast, is already off air and must keep its last reported end.
+		if (wasActive || e.endedAtMs === null)
+			e.endedAtMs = Math.max(e.endedAtMs ?? atMs, atMs)
 		const list = this.open.get(e.sourceKey)
 		if (list?.delete(e) === true) {
 			this.openTotal--
@@ -853,7 +879,10 @@ export class TransmissionRegistry
 				obs: [...e.aliases.obs],
 				call: [...e.aliases.call],
 			},
-			noAudioReason: e.aliases.rec.length > 0 ? null : refusal,
+			noAudioReason:
+				e.aliases.rec.length > 0
+					? null
+					: (refusal ?? (e.noiseDiscarded ? "noise" : null)),
 			tone: deriveTone(e.liveTone, recorderTones),
 		}
 	}

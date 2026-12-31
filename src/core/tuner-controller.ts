@@ -4456,6 +4456,11 @@ export class TunerController extends EventEmitter {
 
 	// === State Accessors ===
 
+	/** For the scanner's idle clock, without constructing proof and restoration views. */
+	getControlMode(sourceId: string): TunerState["controlMode"] | undefined {
+		return this.tunerStates.get(sourceId)?.controlMode
+	}
+
 	getState(sourceId: string): TunerState | undefined {
 		const state = this.tunerStates.get(sourceId)
 		return state ? this.cloneState(state) : undefined

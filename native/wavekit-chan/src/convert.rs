@@ -6,7 +6,7 @@ pub fn cu8_to_f32(u: u8) -> f32 {
 /// `cu8_to_f32` for every byte, built at compile time with the same f64 arithmetic (basic IEEE
 /// operations round the same in const evaluation), so a lookup is bit-identical and skips the
 /// divide on the per-sample input path.
-const CU8_TABLE: [f32; 256] = {
+pub(crate) const CU8_TABLE: [f32; 256] = {
     let mut t = [0f32; 256];
     let mut u = 0usize;
     while u < 256 {

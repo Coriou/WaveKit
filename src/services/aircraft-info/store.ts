@@ -656,6 +656,8 @@ COMMIT;`)
 	}
 }
 
+const MAX_DB_CSV_BYTES = 128 * 1024 * 1024
+
 /**
  * Lines of a gzipped text file. Nothing is opened until the first line is asked for, so
  * a caller can await its own setup between creating the iterable and reading it; read
@@ -669,17 +671,30 @@ export async function* gzipLines(gzFile: string): AsyncGenerator<string> {
 	source.on("error", err => gunzip.destroy(err))
 	source.pipe(gunzip)
 	const decoder = new StringDecoder("utf8")
-	let rest = ""
+	let bytes = 0
+	// Accumulate fragments without repeatedly scanning an unterminated line.
+	const fragments: string[] = []
 	try {
 		for await (const chunk of gunzip as AsyncIterable<Buffer>) {
-			const parts = (rest + decoder.write(chunk)).split("\n")
-			rest = parts.pop() ?? ""
-			for (const line of parts)
+			bytes += chunk.byteLength
+			if (bytes > MAX_DB_CSV_BYTES)
+				throw new WaveKitError(
+					"Aircraft database CSV exceeds 128 MiB",
+					"AIRCRAFT_DB_IMPORT",
+				)
+			const parts = decoder.write(chunk).split("\n")
+			const tail = parts.pop() ?? ""
+			for (const part of parts) {
+				const line = fragments.length ? fragments.join("") + part : part
+				fragments.length = 0
 				yield line.endsWith("\r") ? line.slice(0, -1) : line
+			}
+			fragments.push(tail)
 		}
-		rest += decoder.end()
+		const rest = fragments.join("") + decoder.end()
 		if (rest) yield rest.endsWith("\r") ? rest.slice(0, -1) : rest
 	} catch (err) {
+		if (err instanceof WaveKitError) throw err
 		throw new WaveKitError(
 			"Aircraft database download could not be read",
 			"AIRCRAFT_DB_IMPORT",
@@ -697,7 +712,7 @@ export async function* gzipLines(gzFile: string): AsyncGenerator<string> {
  * description carry nothing worth storing.
  */
 export function parseTar1090Line(line: string): SqliteValue[] | null {
-	const f = line.split(";")
+	const f = line.split(";", 7)
 	const hex = f[0]?.trim().toUpperCase()
 	if (!hex || !/^[0-9A-F]{6}$/.test(hex)) return null
 	const reg = f[1]?.trim() ?? ""

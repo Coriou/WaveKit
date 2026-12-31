@@ -106,6 +106,8 @@ export const REPLAY_INPUT_DECODERS: ReadonlySet<string> = new Set([
 
 /** A finished capture as identify and the replay transport see it. */
 export interface IqCaptureView {
+	/** Gap-free capture bounds in source samples, including any pre-roll. */
+	sampleRange?: { start: number; end: number }
 	captureId: string
 	sourceId: string
 	/** The scanner observation of the captured track; null when none was known. */

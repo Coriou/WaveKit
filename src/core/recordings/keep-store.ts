@@ -87,6 +87,7 @@ export interface RecordingKeepStore {
 }
 
 export interface RecordingKeepStoreOptions {
+	readOnly?: boolean
 	stateDir: string
 	/** Already the component logger of the caller. */
 	log: Logger
@@ -273,10 +274,18 @@ type Loaded =
 	| { ok: true; file: RecordingKeepsFile }
 	| { ok: false; reason: RecordingKeepsLoadFailure; error: unknown }
 
-async function load(fs: RecordingKeepsFs, stateDir: string): Promise<Loaded> {
+// The previous reader rejects extra fields. Keep its file intact and require a matching
+// v2 proof before trusting callClear. Missing or bad proofs never affect protection.
+const CALL_PROOFS = "recording-call-proofs-v2.json"
+
+async function load(
+	fs: RecordingKeepsFs,
+	stateDir: string,
+	name: string,
+): Promise<Loaded> {
 	let text: ReadResult
 	try {
-		text = await readBounded(fs, join(stateDir, RECORDING_KEEPS_FILE_NAME))
+		text = await readBounded(fs, join(stateDir, name))
 	} catch (error: unknown) {
 		return { ok: false, reason: "unreadable", error }
 	}
@@ -303,13 +312,31 @@ export async function openRecordingKeepStore(
 	const fs = opts.fs ?? nodeRecordingKeepsFs
 	let loaded: Loaded
 	try {
-		await sweepTmp(fs, stateDir, log)
-		loaded = await load(fs, stateDir)
+		if (!opts.readOnly) await sweepTmp(fs, stateDir, log)
+		loaded = await load(fs, stateDir, RECORDING_KEEPS_FILE_NAME)
 	} catch (error: unknown) {
 		loaded = { ok: false, reason: "unreadable", error }
 	}
 	const state: RecordingKeepStoreState = loaded.ok ? "ready" : "failed"
 	let current = loaded.ok ? loaded.file : emptyRecordingKeepsFile()
+	if (current.keeps.some(e => e.callClear)) {
+		const proofs = await load(fs, stateDir, CALL_PROOFS)
+		const proven = new Map(
+			proofs.ok ? proofs.file.keeps.map(e => [e.key, e] as const) : [],
+		)
+		const keeps = current.keeps.map(e => {
+			if (!e.callClear) return e
+			const proof = proven.get(e.key)
+			if (
+				proof?.callClear &&
+				proof.keptAt === e.keptAt &&
+				proof.bytes === e.bytes
+			)
+				return e
+			return { key: e.key, bytes: e.bytes, keptAt: e.keptAt }
+		})
+		current = freeze({ ...current, keeps })
+	}
 	if (!loaded.ok) {
 		log.warn(
 			{
@@ -329,16 +356,7 @@ export async function openRecordingKeepStore(
 	let chain: Promise<void> = Promise.resolve()
 	let closed = false
 
-	const persist = async (next: RecordingKeepsFile): Promise<void> => {
-		if (closed || state !== "ready") throw unavailable()
-		const body = serializeRecordingKeepsFile(next)
-		// Memory must equal what a reload yields: a file the loader refuses is never written.
-		const parsed = parseRecordingKeepsFile(body)
-		if (parsed === null)
-			throw new RecordingKeepError(
-				"RECORDING_KEEP_LIMIT",
-				RECORDING_KEEPS_LIMIT_TEXT,
-			)
+	const replace = async (name: string, body: string): Promise<void> => {
 		const tmp = join(
 			stateDir,
 			`${RECORDING_KEEPS_FILE_NAME}.${process.pid}.tmp`,
@@ -366,7 +384,7 @@ export async function openRecordingKeepStore(
 				} finally {
 					await handle.close()
 				}
-				await fs.rename(tmp, join(stateDir, RECORDING_KEEPS_FILE_NAME))
+				await fs.rename(tmp, join(stateDir, name))
 			} catch (error: unknown) {
 				if (created) await fs.unlink(tmp).catch(() => undefined)
 				throw error
@@ -378,7 +396,6 @@ export async function openRecordingKeepStore(
 			)
 			throw unavailable()
 		}
-		current = parsed
 		try {
 			const dir = await fs.open(stateDir, "r")
 			try {
@@ -389,6 +406,30 @@ export async function openRecordingKeepStore(
 		} catch {
 			// Directory fsync is best effort (unsupported on some platforms).
 		}
+	}
+
+	const persist = async (next: RecordingKeepsFile): Promise<void> => {
+		if (opts.readOnly || closed || state !== "ready") throw unavailable()
+		const body = serializeRecordingKeepsFile(next)
+		// Memory must equal what a reload yields: a file the loader refuses is never written.
+		const parsed = parseRecordingKeepsFile(body)
+		if (parsed === null)
+			throw new RecordingKeepError(
+				"RECORDING_KEEP_LIMIT",
+				RECORDING_KEEPS_LIMIT_TEXT,
+			)
+		const proofs = parsed.keeps.filter(e => e.callClear)
+		const before = current.keeps.filter(e => e.callClear)
+		const changed = JSON.stringify(proofs) !== JSON.stringify(before)
+		const saveProofs = () =>
+			replace(CALL_PROOFS, serializeRecordingKeepsFile({ ...parsed, keeps: proofs }))
+		// Publish added proofs first. A proof alone never creates a Keep. Drop obsolete
+		// proofs only after a successful unkeep, so a failed unkeep retains playback.
+		if (changed && proofs.length >= before.length) await saveProofs()
+		await replace(RECORDING_KEEPS_FILE_NAME, body)
+		current = parsed
+		if (changed && proofs.length < before.length)
+			await saveProofs().catch(() => undefined)
 	}
 
 	return {

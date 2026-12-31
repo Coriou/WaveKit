@@ -7,7 +7,7 @@
  * over random fault points and chunk splits.
  */
 import fc from "fast-check"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import type { NfmChainState } from "../../../../../src/core/scanner/channel/wideband-nfm-wasm.js"
 import {
 	MAX_SLICE_SAMPLES,
@@ -117,6 +117,9 @@ function stateDiff(
 	return worst
 }
 
+// Minutes of synchronous DSP starve vitest's worker RPC ("Timeout calling onTaskUpdate").
+afterEach(() => new Promise<void>(resolve => setImmediate(resolve)))
+
 describe("WidebandNfmChain.adoptHandoverState bounds", () => {
 	const fs = 1_024_000
 	const base = (): NfmChainState => {
@@ -194,9 +197,19 @@ describe.skipIf(!nfmWasmAvailable)(
 					const ks = kernel.state("now")
 					const js = ref.handoverState()
 					for (const f of INTS) expect([fs, f, ks[f]]).toEqual([fs, f, js[f]])
-					// stage 1 is bit for bit
-					for (const f of STAGE1) expect([fs, f, ks[f]]).toEqual([fs, f, js[f]])
-					expect(stateDiff(js, ks, highPass)).toBeLessThan(1e-12)
+					// Only the two SIMD shapes round the triangle and first FIR
+					// in f32. The counters and the adopted snapshot stay exact.
+					const grouped = fs === 1_024_000 || fs === 2_400_000
+					for (const f of STAGE1) {
+						if (!grouped) expect(ks[f]).toBe(js[f])
+						else {
+							const limit = f === "phRe" || f === "phIm" ? 1e-9 : 1e-5
+							expect(Math.abs(ks[f] - js[f])).toBeLessThan(limit)
+						}
+					}
+					expect(stateDiff(js, ks, highPass)).toBeLessThan(
+						grouped ? 1e-5 : 1e-12,
+					)
 					// a JS chain that adopts the kernel's state holds exactly that state
 					const adopted = new WidebandNfmChain(o)
 					expect(adopted.adoptHandoverState(ks)).toBe(true)
@@ -214,8 +227,9 @@ describe.skipIf(!nfmWasmAvailable)(
 					const more = scene(fs, 0.2, 11)
 					const a = runChain(adopted, more, () => 3_000)
 					const r = runChain(ref, more, () => 3_000)
-					expect(lsbDiff(r.pcm, a.pcm).max).toBe(0)
-					expect(lsbDiff(r.tone, a.tone).max).toBe(0)
+					const limit = grouped ? 1 : 0
+					expect(lsbDiff(r.pcm, a.pcm).max).toBeLessThanOrEqual(limit)
+					expect(lsbDiff(r.tone, a.tone).max).toBeLessThanOrEqual(limit)
 				}
 			expect(runtime.faults).toBe(0)
 		}, 60_000)
@@ -228,7 +242,8 @@ describe.skipIf(!nfmWasmAvailable)(
 			const chain = wasmChain(runtime, opts(fs))
 			const head = cu8.subarray(0, 2 * 59_999)
 			const last = cu8.subarray(2 * 59_999, 2 * 60_000)
-			expect(chain.process(head)).toEqual(ref.process(head))
+			const diff = lsbDiff(chain.process(head), ref.process(head))
+			expect(diff.max).toBeLessThanOrEqual(1)
 			const s = kernelOf(chain).state("now")
 			// carries at the boundary: the triangle, stage 2 and the discriminator's 6:1
 			expect(s.phase).toBeGreaterThan(0)
@@ -238,8 +253,10 @@ describe.skipIf(!nfmWasmAvailable)(
 			expect(want.length).toBe(1)
 			const got = chain.process(last)
 			expect(widebandNfmChainPath(chain)).toBe("js")
-			expect(got).toEqual(want)
-			expect(chain.toneAudio()).toEqual(ref.toneAudio())
+			expect(lsbDiff(got, want).max).toBeLessThanOrEqual(1)
+			expect(lsbDiff(chain.toneAudio(), ref.toneAudio()).max).toBeLessThanOrEqual(
+				1,
+			)
 			expect(log.lines.at(-1)!.obj).toMatchObject({
 				cause: "trap",
 				handover: "state",
@@ -264,8 +281,8 @@ describe.skipIf(!nfmWasmAvailable)(
 			const got = runChain(chain, tail, step)
 			expect(widebandNfmChainPath(chain)).toBe("js")
 			expect(got.pcm.length).toBe(want.pcm.length)
-			expect(lsbDiff(want.pcm, got.pcm)).toEqual({ max: 0, differing: 0 })
-			expect(lsbDiff(want.tone, got.tone)).toEqual({ max: 0, differing: 0 })
+			expect(lsbDiff(want.pcm, got.pcm).max).toBeLessThanOrEqual(1)
+			expect(lsbDiff(want.tone, got.tone).max).toBeLessThanOrEqual(1)
 		})
 
 		it("traps at slice 1, mid-stream and right after a slice ending with carries, at every rate", () => {
@@ -280,8 +297,9 @@ describe.skipIf(!nfmWasmAvailable)(
 					const out = runWithFault(chain, cu8, lengths, faultAt)
 					expect(out.faultFrame).toBeGreaterThanOrEqual(0)
 					expect(widebandNfmChainPath(chain)).toBe("js")
-					expect(lsbDiff(ref.pcm, out.pcm).max).toBe(0)
-					expect(lsbDiff(ref.tone, out.tone).max).toBe(0)
+					const limit = fs === 1_024_000 || fs === 2_400_000 ? 1 : 0
+					expect(lsbDiff(ref.pcm, out.pcm).max).toBeLessThanOrEqual(limit)
+					expect(lsbDiff(ref.tone, out.tone).max).toBeLessThanOrEqual(limit)
 					expect(log.lines.at(-1)!.obj).toMatchObject({ handover: "state" })
 				}
 			}
@@ -296,8 +314,10 @@ describe.skipIf(!nfmWasmAvailable)(
 			const head = runChain(chain, cu8.subarray(0, 2 * 100_001), () => 25_600)
 			kernelOf(chain).failForTest(5)
 			const tail = runChain(chain, cu8.subarray(2 * 100_001), () => 25_600)
-			expect(concat([head.pcm, tail.pcm])).toEqual(ref.pcm)
-			expect(concat([head.tone, tail.tone])).toEqual(ref.tone)
+			const pcm = concat([head.pcm, tail.pcm])
+			const tone = concat([head.tone, tail.tone])
+			expect(lsbDiff(pcm, ref.pcm).max).toBeLessThanOrEqual(1)
+			expect(lsbDiff(tone, ref.tone).max).toBeLessThanOrEqual(1)
 			expect(log.lines.at(-1)!.obj).toMatchObject({
 				cause: "status",
 				error: "NFM kernel run: output",
@@ -344,6 +364,59 @@ describe.skipIf(!nfmWasmAvailable)(
 			}
 		}, 60_000)
 
+		it.each([1_024_000, 2_400_000])(
+			"the phase anchor completes an integer number of turns at %i sps",
+			fs => {
+				const { runtime } = testRuntime()
+				const chain = wasmChain(runtime, { inputRateHz: fs, offsetHz: -187_533 })
+				// One second, split across group and renormalisation boundaries.
+				runChain(chain, scene(fs, 1), () => 4093)
+				const s = kernelOf(chain).state("now")
+				expect(s.sinceRenorm).toBe(fs % 4096)
+				expect(Math.hypot(s.phRe - 1, s.phIm)).toBeLessThan(1e-8)
+				expect(runtime.faults).toBe(0)
+			},
+		)
+
+		it.each([1_024_000, 2_400_000])(
+			"every carry and rollback at %i sps matches an uninterrupted kernel exactly",
+			fs => {
+				const { runtime } = testRuntime()
+				const iq = scene(fs, 0.07)
+				const ref = wasmChain(runtime, opts(fs))
+				const whole = runChain(ref, iq, () => MAX_SLICE_SAMPLES)
+				const k = ref.factors.k
+				const edge = Math.floor(4096 / k) * k
+				// The group crossing 4096 and the next fully vectorised group.
+				for (let offset = 0; offset < 2 * k; offset++) {
+					const chain = wasmChain(runtime, opts(fs))
+					const kernel = kernelOf(chain)
+					const cut = 2 * (edge + offset)
+					const head = runChain(chain, iq.subarray(0, cut), () => 997)
+					const boundary = kernel.state("now")
+					expect(chain.process(new Uint8Array()).length).toBe(0)
+					expect(kernel.state("now")).toEqual(boundary)
+					// Restore the actual rollback bytes after a successful call
+					// has overwritten the whole live state, including the prefix.
+					chain.process(iq.subarray(cut, cut + 10_000))
+					const raw = kernel as unknown as {
+						liveCtl: Uint8Array
+						liveLines: Uint8Array
+						snapshot: Uint8Array
+					}
+					raw.liveCtl.set(raw.snapshot.subarray(0, raw.liveCtl.length))
+					raw.liveLines.set(raw.snapshot.subarray(raw.liveCtl.length))
+					expect(kernel.state("now")).toEqual(boundary)
+					const tail = runChain(chain, iq.subarray(cut), i => (i < k ? 1 : 4093))
+					expect(concat([head.pcm, tail.pcm])).toEqual(whole.pcm)
+					expect(concat([head.tone, tail.tone])).toEqual(whole.tone)
+					expect(kernel.state("now")).toEqual(kernelOf(ref).state("now"))
+				}
+				expect(runtime.faults).toBe(0)
+			},
+			60_000,
+		)
+
 		it("snapshot bytes per chain (copied once per process call)", () => {
 			const { runtime } = testRuntime()
 			const bytes = RATES.map(fs => {
@@ -351,10 +424,10 @@ describe.skipIf(!nfmWasmAvailable)(
 				return [fs, kernel.snapshotBytes, kernel.memoryBytes]
 			})
 			expect(bytes).toEqual([
-				[48_000, 6_512, 524_288],
-				[64_000, 6_512, 524_288],
-				[1_024_000, 7_152, 458_752],
-				[2_400_000, 7_792, 458_752],
+				[48_000, 6_560, 524_288],
+				[64_000, 6_560, 524_288],
+				[1_024_000, 7_200, 458_752],
+				[2_400_000, 7_840, 458_752],
 			])
 		})
 

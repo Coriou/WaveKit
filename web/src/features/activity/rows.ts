@@ -7,7 +7,13 @@ import type {
 } from "@wavekit/api-types"
 import type { CategoryName } from "@wavekit/brand/react"
 
-import { clockText, convertMeasure, dateText, sameDay } from "../display.ts"
+import {
+	evidenceOfRow,
+	knownRecordingName,
+	liveTransmissionName,
+	recordingName,
+} from "../../data/recording-names.ts"
+import { clockText, convertMeasure, dateText, startOfDay } from "../display.ts"
 import { formatMHz } from "../format.ts"
 import {
 	channelMHz,
@@ -54,10 +60,8 @@ const WHO_KEYS = [
 ]
 
 const KIND_TEXT: Partial<Record<ActivitySummary["kind"], string>> = {
-	"analog-transmission": "Analog voice",
 	"call-lifecycle": "Call",
 	"scanner-result": "Scanner",
-	"recording-change": "FM voice",
 }
 
 const CATEGORY_ICON: Record<ActivityCategory, CategoryName | null> = {
@@ -131,7 +135,33 @@ export function protocolText(s: ActivitySummary): string | null {
 			protocolSpelling(s.protocol) ??
 			s.protocol.toUpperCase().replace(/_/g, " ")
 		)
-	return KIND_TEXT[s.kind] ?? null
+	return analogText(s) ?? KIND_TEXT[s.kind] ?? null
+}
+
+/**
+ * What an analog row holds, claiming no more than is known: a kept recording by its name (recording-names.ts),
+ * a live transmission by the name of the recording it carries, else its modulation. Null for any other row.
+ */
+export function analogText(s: ActivitySummary): string | null {
+	if (s.kind === "recording-change")
+		return recordingName(s.recording?.id ?? null, evidenceOfRow(s))
+	if (s.kind !== "analog-transmission") return null
+	const mod = s.fields.find(f => f.key === "modulation")?.value
+	return (
+		(s.recording ? knownRecordingName(s.recording.id) : null) ??
+		liveTransmissionName(typeof mod === "string" ? mod : null)
+	)
+}
+
+/** How long a row's signal lasted, in ms: the detected signal's length, else its duration (a file's length). */
+export function signalMs(s: ActivitySummary): number | null {
+	for (const v of [
+		s.fields.find(f => f.key === "signalDurationMs")?.value,
+		s.recording?.durationMs,
+		s.fields.find(f => f.key === "durationMs")?.value,
+	])
+		if (typeof v === "number") return v
+	return null
 }
 
 /** What the live fleet says about the row's aircraft: its name (callsign or registration) and who flies what. */
@@ -361,22 +391,22 @@ function aviationView(
 
 /**
  * A scanner analog recording's row (naming.ts): a transmission, never "Recording <Hz>". Title: the channel's
- * saved name, else "FM voice"; subtitle: "FM voice" under a saved name, the channel frequency, the duration.
+ * saved name, else what it holds (analogText); subtitle: that under a saved name, the channel frequency, how
+ * long the signal lasted.
  */
 function recordingChangeView(s: ActivitySummary): RowView {
 	const saved = savedNameAt(s.frequencyHz)
-	const ms =
-		s.recording?.durationMs ?? s.fields.find(f => f.key === "durationMs")?.value
-	const what = transmissionTitle({ what: "FM voice" })
+	const ms = signalMs(s)
+	const what = transmissionTitle({ what: analogText(s) })
 	const title = saved ?? what
 	return {
-		icon: "voice",
+		icon: CATEGORY_ICON[s.category],
 		title,
 		subtitle: transmissionSubtitle({
 			title,
 			channel: saved === null ? null : what,
 			frequency: s.frequencyHz !== null ? channelMHz(s.frequencyHz) : null,
-			duration: typeof ms === "number" ? formatDuration(ms / 1000) : null,
+			duration: ms !== null ? formatDuration(ms / 1000) : null,
 		}),
 		message: null,
 		readings: null,
@@ -393,7 +423,6 @@ export function durationText(ms: number): string {
 /** An analog transmission (core summary: durationMs, modulation, ctcssHz, dcs, dtmf). */
 function analogView(s: ActivitySummary): RowView {
 	const field = (key: string) => s.fields.find(f => f.key === key)
-	const mod = field("modulation")?.value
 	const tone = s.fields.find(f => TONE_KEYS.has(f.key))
 	const ms = field("durationMs")?.value
 	const secs = field("duration")?.value
@@ -412,11 +441,7 @@ function analogView(s: ActivitySummary): RowView {
 			(s.frequencyHz !== null
 				? `${formatMHz(s.frequencyHz)} MHz`
 				: "Transmission"),
-		subtitle: [
-			typeof mod === "string" ? mod.toUpperCase() : null,
-			"Analog voice",
-			tone ? `${tone.label} ${fieldText(tone)}` : null,
-		]
+		subtitle: [analogText(s), tone ? `${tone.label} ${fieldText(tone)}` : null]
 			.filter((p): p is string => p !== null)
 			.join(" · "),
 		message: null,
@@ -435,11 +460,25 @@ export function timeText(iso: string): string {
 
 /** The group a row sits under: "Just now" for the last minute, else its minute, else its day. */
 export function groupLabel(iso: string, now: number): string {
-	const t = Date.parse(iso)
-	if (!Number.isFinite(t)) return ""
-	if (now - t < 60_000) return "Just now"
-	if (sameDay(t, now)) return timeText(iso)
-	return `${dateText(t)} ${timeText(iso)}`
+	return groupLabels(now)(Date.parse(iso))
+}
+
+/** Reuse the date across adjacent minutes, only within this pass (the clock and time zone can change). */
+function groupLabels(now: number) {
+	const today = startOfDay(now)
+	let previousDay: number | null = null
+	let date = ""
+	return (t: number): string => {
+		if (!Number.isFinite(t)) return ""
+		if (now - t < 60_000) return "Just now"
+		const day = startOfDay(t)
+		if (day === today) return clockText(t)
+		if (day !== previousDay) {
+			previousDay = day
+			date = dateText(t)
+		}
+		return `${date} ${clockText(t)}`
+	}
 }
 
 /** A folded earlier row shown under its expanded stack. */
@@ -467,15 +506,40 @@ export function entryEventId(entry: ListEntry): string | null {
 		: entry.item.eventId
 }
 
+/** How far past its reception a decode may be stamped before its clock counts as wrong (stamps in whole seconds). */
+const CLOCK_SLACK_MS = 2_000
+
+/**
+ * The time each entry is grouped by: the list runs by reception, so a decode that arrived late can sit
+ * above fresher ones. It takes the freshest time from itself down, so the groups never go back and forth;
+ * the row keeps its own time. An entry with no time stays without one, and one from a wrong clock at the
+ * source (ahead of this clock, or of its own reception) groups that entry alone, also once the clock catches up.
+ */
+function groupTimes(items: readonly ActivitySummary[], now: number): number[] {
+	const out = items.map(producedMs)
+	let freshest = -Infinity
+	for (let i = out.length - 1; i >= 0; i--) {
+		const t = out[i] as number
+		if (!Number.isFinite(t) || t > now) continue
+		const item = items[i] as ActivitySummary
+		if (t > Date.parse(item.receivedAt) + CLOCK_SLACK_MS) continue
+		freshest = Math.max(freshest, t)
+		out[i] = freshest
+	}
+	return out
+}
+
 /** Flattens a newest-first list into group headers and rows. */
 export function listEntries(
 	items: readonly ActivitySummary[],
 	now: number,
 ): ListEntry[] {
 	const out: ListEntry[] = []
+	const labelAt = groupLabels(now)
+	const times = groupTimes(items, now)
 	let last = ""
-	for (const item of items) {
-		const label = groupLabel(item.producedAt, now)
+	for (const [i, item] of items.entries()) {
+		const label = labelAt(times[i] as number)
 		if (label !== last) {
 			out.push({ type: "group", key: `g:${item.eventId}`, label })
 			last = label
@@ -502,13 +566,19 @@ export function stackEntries(
 	expanded: ReadonlySet<string>,
 ): ListEntry[] {
 	const out: ListEntry[] = []
+	const labelAt = groupLabels(now)
+	const times = groupTimes(
+		stacks.map(s => s.latest),
+		now,
+	)
 	let lastBucket: string | null = null
 	let last = ""
-	for (const stack of stacks) {
-		const bucket = groupBucket(producedMs(stack.latest), now)
+	for (const [i, stack] of stacks.entries()) {
+		const time = times[i] as number
+		const bucket = groupBucket(time, now)
 		if (bucket !== lastBucket) {
 			lastBucket = bucket
-			const label = groupLabel(stack.latest.producedAt, now)
+			const label = labelAt(time)
 			if (label !== last) {
 				out.push({ type: "group", key: `g:${stack.key}`, label })
 				last = label

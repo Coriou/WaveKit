@@ -17,6 +17,7 @@ import type {
 	DecoderConfig,
 	DecoderOutput,
 } from "../../../src/decoders/types.js"
+import * as version from "../../../src/utils/version.js"
 import { WaveKitError } from "../../../src/utils/errors.js"
 import {
 	FakeSources,
@@ -41,7 +42,7 @@ let instances: RateDecoder[]
 let created: string[]
 let logLines: string[]
 
-function setup() {
+function setup(validateVersions = false) {
 	creates = []
 	instances = []
 	created = []
@@ -71,7 +72,7 @@ function setup() {
 	manager = new DecoderManager(registry, new FanoutManager(logger), logger, {
 		restartDelay: 10,
 		maxRestartDelay: 40,
-		validateVersions: false,
+		validateVersions,
 	})
 	manager.setSourceManager(sources as unknown as SourceManager)
 	manager.on("decoder:created", (id: string) => created.push(id))
@@ -105,6 +106,47 @@ afterEach(async () => {
 	await manager.destroy()
 	vi.useRealTimers()
 })
+
+it.each([true, false])(
+	"checks version constraints on create and rebuild with validation set to %s",
+	async enabled => {
+		await manager.destroy()
+		setup(enabled)
+		const result = { valid: false, detectedVersion: "1.0", minVersion: "2.0" }
+		const validate = vi
+			.spyOn(version, "validateDecoderVersion")
+			.mockReturnValue(result)
+		const mismatch = vi.fn()
+		manager.on("decoder:version-mismatch", mismatch)
+		try {
+			manager.createDecoder({
+				id: "dec",
+				type: "rt",
+				enabled: true,
+				minVersion: "2.0",
+				options: { targets: [POCSAG] },
+			})
+			const check = (count: number) => {
+				expect(validate).toHaveBeenCalledTimes(enabled ? count : 0)
+				expect(mismatch).toHaveBeenCalledTimes(enabled ? count : 0)
+				if (enabled) {
+					expect(validate).toHaveBeenNthCalledWith(count, "rt", "2.0", undefined)
+					expect(mismatch).toHaveBeenNthCalledWith(count, "dec", result)
+				}
+				expect(
+					logLines.filter(line => line.includes("Please upgrade rt")),
+				).toHaveLength(enabled ? count : 0)
+			}
+			check(1)
+			expect(manager.stageDecoderOptions("dec", { mode: "fast" })).toBe(true)
+			await manager.startDecoder("dec")
+			expect(creates).toHaveLength(2)
+			check(2)
+		} finally {
+			validate.mockRestore()
+		}
+	},
+)
 
 describe("staging", () => {
 	it("stage, pending, start rebuilds once, then not pending", async () => {

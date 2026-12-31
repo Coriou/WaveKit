@@ -3,6 +3,9 @@
 	"entries": [
 		{
 			"code": [
+				"web/build/",
+				"web/vite.config.ts",
+				"web/package.json",
 				"web/src/features/",
 				"web/src/shell/",
 				"web/src/spectrum/",
@@ -48,6 +51,8 @@
 		},
 		{
 			"code": [
+				"scripts/rollback-fields.mjs",
+				"scripts/judge-recordings.mjs",
 				"src/core/scanner/",
 				"src/core/spectrum/",
 				"src/core/bandplans/",
@@ -99,6 +104,10 @@
 		},
 		{ "code": ["cli/source/"], "docs": ["docs/CLI.md"] },
 		{
+			"code": ["scripts/native-patches/dsd-fme-", "scripts/bench/dsd-fme-"],
+			"docs": ["docs/PERFORMANCE.md"]
+		},
+		{
 			"code": [
 				"compose.yaml",
 				"compose.usb.yaml",
@@ -107,6 +116,16 @@
 				"Makefile"
 			],
 			"docs": ["docs/DOCKER-RUNTIME.md", "docs/DOCKER-SETUP.md"]
+		},
+		{
+			"code": [
+				"scripts/rtl-serve.mjs",
+				"scripts/usb-receiver.mjs",
+				"scripts/usb.mjs",
+				"packages/sdr-host/src/supervisor/usb-owner.ts",
+				"packages/sdr-host/src/utils/usb-inventory.ts"
+			],
+			"docs": ["docs/LOCAL-SETUP.md"]
 		},
 		{
 			"code": ["packages/sdr-host/"],

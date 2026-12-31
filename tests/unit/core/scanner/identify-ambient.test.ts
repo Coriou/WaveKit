@@ -89,6 +89,7 @@ function harness(
 	})
 	const advance = async (ms: number): Promise<void> => {
 		pool.clock.now += ms
+		if (pool.engine.tapCount) pool.engine.push(1)
 		runner.tick(pool.clock.now)
 		pool.pool.pump()
 		await flushAsync()

@@ -102,6 +102,7 @@ export type ArbiterTuner = Pick<
 	Partial<
 		Pick<
 			TunerController,
+			| "getControlMode"
 			| "bandGainFor"
 			| "noteBandGainApplied"
 			| "gainChoiceCount"
@@ -213,6 +214,7 @@ export class TunerArbiter extends EventEmitter {
 	private readonly adopted = new WeakSet<Lease>()
 	/** Sources whose released lease is still sending TEST_MODE 0 and the restore. */
 	private readonly releasing = new Set<string>()
+	private readonly operatorGenerations = new Map<string, number>()
 	private readonly lastOperatorAt = new Map<string, number>()
 	/**
 	 * Gain restores owed after a lost band-gain lease, per source. A REST write runs it at
@@ -508,13 +510,14 @@ export class TunerArbiter extends EventEmitter {
 			sampleRateHz: number | null
 		},
 		allowed?: () => boolean,
+		currentVisit?: () => boolean,
 	): Promise<PendingEpoch & { skipped?: true }> {
 		// The latest hop's target, for a re-send on an unproven session (resendHop).
 		if (this.leases.get(lease.sourceId) === lease && !this.lost.has(lease))
 			this.hopTargets.set(lease, { ...jobTarget })
 		this.retuning.set(lease, (this.retuning.get(lease) ?? 0) + 1)
 		try {
-			return await this.retuneHop(lease, jobTarget, allowed)
+			return await this.retuneHop(lease, jobTarget, allowed, currentVisit)
 		} finally {
 			const left = (this.retuning.get(lease) ?? 1) - 1
 			if (left > 0) this.retuning.set(lease, left)
@@ -572,6 +575,7 @@ export class TunerArbiter extends EventEmitter {
 			sampleRateHz: number | null
 		},
 		allowed?: () => boolean,
+		currentVisit?: () => boolean,
 	): Promise<PendingEpoch & { skipped?: true }> {
 		// A job gain wins; else the band gain of the centre; else the snapshot's gain after a band.
 		const hopGain = this.hopGain(lease, jobTarget)
@@ -580,6 +584,8 @@ export class TunerArbiter extends EventEmitter {
 		// Once a command starts, finish the retune; activity cannot leave a partial tuning.
 		let writesStarted = false
 		const guard = () => {
+			if (currentVisit?.() === false)
+				throw new WaveKitError("Sweep plan changed", "SCANNER_PLAN_CHANGED")
 			if (!writesStarted && allowed && !allowed())
 				throw new WaveKitError(
 					"Automatic resume held by activity",
@@ -749,6 +755,7 @@ export class TunerArbiter extends EventEmitter {
 			if (
 				failure instanceof WaveKitError &&
 				(failure.code === "SCANNER_LEASE_LOST" ||
+					failure.code === "SCANNER_PLAN_CHANGED" ||
 					failure.code === "SCANNER_RESUME_HELD")
 			)
 				throw failure
@@ -820,6 +827,9 @@ export class TunerArbiter extends EventEmitter {
 		lease: Lease,
 		opts: { restore: boolean },
 	): Promise<{ restored: string[]; unrestorable: string[] }> {
+		const generation = this.operatorGeneration(lease.sourceId)
+		const superseded = () =>
+			generation !== this.operatorGeneration(lease.sourceId)
 		// § 4.6: TEST_MODE 0 on every release of a held lease, before any restore.
 		await this.testModeOff(lease.sourceId)
 		let result: { restored: string[]; unrestorable: string[] } = {
@@ -835,7 +845,7 @@ export class TunerArbiter extends EventEmitter {
 				lease.sourceId,
 				lease.snapshot,
 				[...lease.changedFields],
-				undefined,
+				superseded,
 				lease.jobId,
 			)
 			result = {
@@ -844,7 +854,11 @@ export class TunerArbiter extends EventEmitter {
 			}
 			missed = r.failed
 		}
-		if (missed.length > 0 && (opts.restore || this.adopted.has(lease))) {
+		if (
+			!superseded() &&
+			missed.length > 0 &&
+			(opts.restore || this.adopted.has(lease))
+		) {
 			// The scan state is still on the tuner (a restore that failed, e.g. while the source is
 			// disconnected, or a crashed sweep's record): recovery takes it back on the next connection,
 			// after the controller's replay of the last hop (H4).
@@ -885,8 +899,11 @@ export class TunerArbiter extends EventEmitter {
 
 	/** Since when nobody but the scanner touched the tuner (null while a relay holds control). */
 	operatorIdleSince(sourceId: string): number | null {
-		const state = this.deps.tuner.getState(sourceId)
-		if (!state || state.controlMode === "external") return null
+		const { tuner } = this.deps
+		const mode = tuner.getControlMode
+			? tuner.getControlMode(sourceId)
+			: tuner.getState(sourceId)?.controlMode
+		if (mode === undefined || mode === "external") return null
 		return this.lastOperatorAt.get(sourceId) ?? 0
 	}
 
@@ -1385,6 +1402,28 @@ export class TunerArbiter extends EventEmitter {
 			})
 	}
 
+	/** Orders takeovers on this source even if they share a clock tick. */
+	operatorGeneration(sourceId: string): number {
+		return this.operatorGenerations.get(sourceId) ?? 0
+	}
+
+	private operatorTakeover(sourceId: string, relay = false): void {
+		const next = this.operatorGeneration(sourceId) + 1
+		this.operatorGenerations.set(sourceId, next)
+		this.emit("operator-takeover", sourceId)
+		// A pending restore also loses to a live takeover. A relay already
+		// present before first payload still defers boot recovery.
+		if (relay && !this.connected.has(sourceId) && !this.linkLost.has(sourceId))
+			return
+		if (!this.recovering.delete(sourceId)) return
+		void this.deps
+			.persistLease(sourceId, null)
+			.catch((err: unknown) =>
+				this.log.warn({ err, sourceId }, "Clearing superseded recovery failed"),
+			)
+		this.emit("recovered", sourceId, { restored: [], unrestorable: [] })
+	}
+
 	private readonly onCommandSent = (
 		sourceId: string,
 		command: string,
@@ -1401,6 +1440,7 @@ export class TunerArbiter extends EventEmitter {
 			return
 		}
 		this.lastOperatorAt.set(sourceId, this.now())
+		this.operatorTakeover(sourceId)
 		const lease = this.leases.get(sourceId)
 		if (lease) this.lose(lease, "preempted-operator", command)
 	}
@@ -1426,6 +1466,7 @@ export class TunerArbiter extends EventEmitter {
 			this.runGainRecovery(sourceId)
 			return
 		}
+		this.operatorTakeover(sourceId, true)
 		const lease = this.leases.get(sourceId)
 		if (lease) this.lose(lease, "preempted-relay")
 	}

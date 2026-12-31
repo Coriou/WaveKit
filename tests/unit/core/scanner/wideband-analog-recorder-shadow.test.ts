@@ -16,12 +16,14 @@ import { CTCSS_TEST_HZ, NfmSource } from "./wideband-nfm-fixtures.js"
 import {
 	CENTRE,
 	FS,
+	HARNESS_T0,
 	LOW,
 	LOW_FS,
 	LOW_OFFSET,
 	OFFSET,
 	harness,
 	input,
+	shortRoll,
 	snapshot,
 } from "./wideband-recorder-harness.js"
 
@@ -232,8 +234,9 @@ describe("WidebandAnalogRecorder head cut", () => {
 		for (const [lateS, cut] of [
 			[0.5, "completed"],
 			[4, "source-lost"],
+			[10, "source-lost"],
 		] as const) {
-			const h = harness()
+			const h = harness({ liveClock: true })
 			await h.feed(1, false)
 			const onset = h.engine.liveEdge()
 			const seconds = lateS + 2
@@ -250,6 +253,11 @@ describe("WidebandAnalogRecorder head cut", () => {
 			expect(h.ops).toHaveLength(1)
 			expect(h.ops[0]!.cut).toBe(cut)
 			expect(h.ops[0]!.outcome).toBe("finalized")
+			const lost = Math.max(0, lateS - 3)
+			expect(h.ops[0]!.signal).toEqual({
+				startedAt: new Date(HARNESS_T0 + (1 + lost) * 1000).toISOString(),
+				durationMs: (seconds - lost) * 1000,
+			})
 		}
 	}, 60_000)
 })
@@ -736,8 +744,9 @@ describe("WidebandAnalogRecorder per-file CTCSS", () => {
 			h.rec.closed(id, snapshot(id, onset, end), null)
 		}
 		await tx("a", toned)
-		// Past the hang, inside the holdback: the next transmission is a new file of this session.
-		await feedMix(h, mix, 1.9, () => undefined)
+		// B joins during the hang. Roll exactly at B's onset (0.2 + 4.1 s).
+		shortRoll(h, 4.1)
+		await feedMix(h, mix, 1.2, () => undefined)
 		await tx("b", plain)
 		await feedMix(h, mix, 3.5, () => undefined)
 		await h.rec.idle()

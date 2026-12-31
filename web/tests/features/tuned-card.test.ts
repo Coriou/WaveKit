@@ -296,6 +296,21 @@ describe("tuned card now block", () => {
 				),
 			)
 
+		it("matches a ten-second recording by receipt when an earlier, longer transmission has no file", () => {
+			const a = txOf(0, 20)
+			const b = txOf(22, 32)
+			for (const start of [null, 22]) {
+				const file = {
+					...recOf(33, "scan:d~b.wav", 10, start),
+					producedAt: T(22),
+				}
+				const out = rows([a, b, file])
+				expect(out.map(r => r.eventId)).toEqual([b.eventId, a.eventId])
+				expect(out[0]?.recording?.id).toBe("scan:d~b.wav")
+				expect(out[1]?.recording).toBeUndefined()
+			}
+		})
+
 		it("pairs a file with its own transmission, not a later one on the channel still going when it was kept", () => {
 			// A 12:00:00–:09, B :11–:20 without a file; A's file kept at :16
 			for (const start of [null, 0]) {

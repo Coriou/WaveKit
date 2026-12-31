@@ -39,6 +39,7 @@ import {
 	type NumericOptionRule,
 } from "../option-values.js"
 import {
+	dsdFmeNativeWavMode,
 	DSD_FME_DURATION_MS_MAX,
 	DSD_FME_FM_GAIN_MAX,
 	DSD_FME_RECORDING_MAX_AGE_HOURS_MAX,
@@ -66,6 +67,7 @@ import {
 	dmrIdsPlausible,
 	newDmrRoute,
 	type DmrDecision,
+	type DmrLineEvent,
 	type DmrLane,
 } from "./dsd-fme-dmr-clearance.js"
 import type {
@@ -152,11 +154,8 @@ const DMR_ENCRYPTED = /\bEncrypted\b/i
 const ALG_ID = /\bALG(?:\s+ID)?:\s*(?:0x)?(?<alg>[0-9A-F]{2,4})\b/i
 /** DMR service options: bit 0x40 is privacy (ETSI TS 102 361-2). */
 const DMR_SVC_PRIVACY = 0x40
-/**
- * extraArgs that would change the decoder mode or the audio output format
- * (and so desync the voice stream): -f* (mode), -o (output), -y (float audio).
- */
-const RESERVED_EXTRA_ARG = /^-(?:f|o|y$)/
+// getopt in dsd_main.c (ed1d1d6). The first option taking a value ends a short group.
+const DSD_OPTIONS_WITH_VALUE = "stvziodcgnwBCRfmuxASGDLVUKbHXMQ@!1256^7_9kIJ+"
 
 // --- P25 Phase 1 Patterns ---
 /** P25 Phase 1 sync (reserved - protocol detection uses SYNC_PATTERN) */
@@ -416,9 +415,8 @@ export function dsdFmeUdpChannels(mode: DsdFmeMode): 1 | 2 {
 /**
  * Voice call state published on the decoder's "voice-call" event when its
  * call_start / call_end is produced, in that line's tick (and when a running
- * call's encryption or identity is learned). A call_end held for its WAV
- * lookup (DSD_FME_WAV_END_WAIT_MS) reaches "output" up to that much later; its
- * state never waits. Times are ISO 8601.
+ * call's encryption or identity is learned). Only "output" waits for a
+ * trailer or WAV lookup. The live state never waits. Times are ISO 8601.
  */
 export interface DsdFmeVoiceCallState {
 	callId: string
@@ -530,6 +528,7 @@ interface CallFlags {
  * This captures the complete state of an active call.
  */
 interface DsdFmeCallState {
+	binding: DecoderOutput["callBinding"]
 	/** Stable id shared by call_start, call_end and voice-call events. */
 	callId: string
 	/**
@@ -665,6 +664,8 @@ interface CallTrailer {
  * printed before its call starts. `clean` counts the frames without an error.
  */
 interface SyncChain {
+	binding: DecoderOutput["callBinding"]
+	afterMarkBinding?: DecoderOutput["callBinding"]
 	protocol: NonNullable<DsdFmeProtocol>
 	startMs: number
 	lastMs: number
@@ -855,11 +856,9 @@ export const DSD_FME_WAV_RETRY_MS = 200
 export const DSD_FME_WAV_LIST_MAX_ENTRIES = 20_000
 /**
  * How long a call_end waits for its WAV lookup's first attempt (so it carries `wavFile` itself,
- * as when the lookup was synchronous). It is a deadline from the end's production, not a wait per
- * attempt: every output the adapter produces after a held end waits behind it in order (the
- * `outbox`), and an end produced later has a later deadline, so no output is published more than
- * 500 ms after it was produced. A first attempt that misses the deadline still reports a file it
- * finds, in a `wavFileUpdate`.
+ * as when the lookup was synchronous). The deadline starts when the lookup begins, after any
+ * trailer check. The outbox retains publication order. A first attempt that misses the deadline
+ * still reports a file it finds in a `wavFileUpdate`.
  */
 export const DSD_FME_WAV_END_WAIT_MS = 500
 /**
@@ -918,10 +917,8 @@ function wakeStuckWaiters(stuck: StuckWavListing, free: boolean): void {
 	stuck.waiters.clear()
 }
 /**
- * Outputs held behind waiting call_ends at most. They are what the adapter produces within
- * DSD_FME_WAV_END_WAIT_MS: dsd-fme prints a few tens of lines a second per lane and most produce
- * no output, so 500 ms holds well under 100; at 1 024 the oldest waiting end is released early
- * (without its file, which its lookup then reports in an update) rather than grow the queue.
+ * Output queue bound. At 1 024 the oldest waiting end loses any pending
+ * trailer clearance or goes out before its WAV lookup finishes.
  */
 export const DSD_FME_HELD_OUTPUTS_MAX = 1_024
 /**
@@ -945,8 +942,29 @@ const WAV_EARLIER_CALLS_MAX = 64
  */
 const WAV_LINKED_NAMES_MAX = 512
 
-/** A call_end held for its WAV lookup's first attempt (endCall, findWavFileAsync). */
+/** Voice has ended. Only the ordered output and any WAV lookup wait for privacy. */
+interface Trailer {
+	lane: number
+	protocol: DsdFmeProtocol
+	until: number
+	key: string
+	lc?: boolean
+	finish: (verdict: "clear" | "encrypted" | "interrupted") => void
+}
+
+/** Voice metadata carries caller IDs even though it cannot prove clearance. */
+function matchesTrailerCaller(
+	event: Extract<DmrLineEvent, { type: "line" | "lc" }>,
+	key: string,
+): boolean {
+	if (event.type === "lc") return event.key === key
+	const ids = DMR_VOICE_EVENT.exec(event.text)?.groups
+	return !ids || key === `${Number(ids["tgt"])}/${Number(ids["src"])}`
+}
+
+/** A call_end held for its trailer or WAV lookup's first attempt. */
 type WavHeldEnd = {
+	trailer?: Trailer
 	/** The end's payload, shared by the event endCall returned and its published copy. */
 	data: { wavFile?: string | undefined }
 	/** Its first attempt finished, its deadline passed, or the queue overflowed. */
@@ -962,7 +980,18 @@ type WavHeldEnd = {
  * One output held in order behind a waiting call_end. Only DecoderOutputs wait: voice-call
  * states go out at production (emitOutput).
  */
-type HeldOutput = { output: DecoderOutput; end?: WavHeldEnd }
+type HeldOutput = {
+	output: DecoderOutput
+	end?: WavHeldEnd
+	trailerFrom?: number
+}
+
+// Only the adapter's own payload can attest to time spent in the trailer queue.
+// No field received from a decoder or stored in Activity can relax the skew check.
+const trailerWait = new WeakMap<object, number>()
+export function dsdFmeTrailerWaitMs(data: unknown): number {
+	return typeof data === "object" && data ? (trailerWait.get(data) ?? 0) : 0
+}
 
 /**
  * Fallback call end (ms) when no line from the call arrives for this long. Calls
@@ -1058,7 +1087,7 @@ export const DSD_FME_LINE_CLUMP_MS = 340
 export const SYNC_PRINT_JITTER_MS = 45
 
 /**
- * A DMR terminator of a call with no IDs yet holds the call_end this long
+ * A DMR terminator holds the call_end this long
  * for the terminator's own link control: dsd-fme prints its SLOT line
  * right after the TLC sync line (in the same clump), and the burst's errors
  * before the next burst's sync, so one 60 ms burst plus the print jitter,
@@ -1350,6 +1379,9 @@ let dsdFmeTxInstances = 0
  * feeding audio to dsd-fme.
  */
 export class DsdFmeDecoder extends AudioDemodDecoder {
+	/** Installed by the manager, which owns this instance's input and live placement. */
+	callBinding?: () => DecoderOutput["callBinding"]
+
 	private options: DsdFmeOptions
 
 	// Current protocol detected from sync (candidate context, not event)
@@ -1425,15 +1457,20 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	 */
 	private wavRun = 0
 	/**
-	 * The call_ends endCall returned that wait for their lookup's first attempt (emitOutput), by
+	 * The call_ends endCall returned that wait for a trailer or WAV lookup (emitOutput), by
 	 * payload: a caller's copy of the event shares it.
 	 */
 	private readonly pendingEnds = new WeakMap<object, WavHeldEnd>()
+	private readonly staleEnds = new WeakSet<object>()
 	/**
-	 * Publications in production order behind a waiting call_end (DSD_FME_WAV_END_WAIT_MS): a later
+	 * Publications in production order behind a waiting call_end: a later
 	 * call's events never overtake an earlier call's end. At most DSD_FME_HELD_OUTPUTS_MAX.
 	 */
 	private readonly outbox: HeldOutput[] = []
+	private readonly trailers = new Set<Trailer>()
+	private trailerThrough = -Infinity
+	/** A child can exit before the last stderr lines arrive. */
+	private childExited = false
 	/** Outputs ever queued in, and released from, the outbox (outboxDrained). */
 	private outboxQueued = 0
 	private outboxReleased = 0
@@ -1553,6 +1590,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 
 	/** Transmission identity (DsdFmeRuntimeOptions.transmissions); absent: no txId. */
 	private readonly txPort: TxDvPort | undefined
+	private readonly disableNativeLookup: boolean
 	/**
 	 * This decoder's run: start() retires the previous run (its calls closed `decoder-restart`
 	 * and any later claim of it refused) and opens the next.
@@ -1577,11 +1615,16 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	) {
 		super(config, logger)
 		this.txPort = runtime.transmissions
+		this.disableNativeLookup = runtime.disableNativeLookup === true
 		this.clock = clock
 		this.monoEpochMs = clock.wall() - clock.mono()
 		this.options = this.parseOptions(config.options)
 		// DSD-FME outputs data to stderr, and we route audio to stdout (which we drain)
 		this.parseStdout = false
+		this.on("exit", () => {
+			this.childExited = true
+			this.interruptTrailers()
+		})
 	}
 
 	/**
@@ -1710,10 +1753,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		return undefined
 	}
 
-	/**
-	 * Drops extraArgs that set the mode or the audio output (-f*, -o and its
-	 * value, -y): WaveKit owns both, and the voice stream depends on them.
-	 */
+	/** WaveKit owns mode (-f), audio (-o, -y) and per-call files (-7, -P). */
 	private parseExtraArgs(value: unknown): string[] | undefined {
 		// Strings only, entry count and UTF-8 bytes bounded (WG7 HW fix).
 		const capped = readExtraArgsOption(value, this.optionWarn)
@@ -1722,22 +1762,39 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		let dropped = 0
 		for (let i = 0; i < capped.length; i++) {
 			const arg = capped[i] as string
-			if (RESERVED_EXTRA_ARG.test(arg)) {
-				dropped++
-				// "-o <device>": the device is the next argument.
-				if (arg === "-o" && i + 1 < capped.length) {
-					i++
-					dropped++
-				}
+			if (arg === "--") {
+				kept.push(...capped.slice(i))
+				break
+			}
+			if (!arg.startsWith("-") || arg === "-") {
+				kept.push(arg)
 				continue
 			}
-			kept.push(arg)
+			let group = "-"
+			let operand: string | undefined
+			for (let j = 1; j < arg.length; j++) {
+				const flag = arg[j]!
+				const reserved = "foy7P".includes(flag)
+				if (reserved) dropped++
+				else group += flag
+				if (!DSD_OPTIONS_WITH_VALUE.includes(flag)) continue
+				// The rest is an operand, even when it contains f, 7 or P.
+				if (!reserved) group += arg.slice(j + 1)
+				if (j + 1 === arg.length && i + 1 < capped.length) {
+					i++
+					if (reserved) dropped++
+					else operand = capped[i]
+				}
+				break
+			}
+			if (group !== "-") kept.push(group)
+			if (operand !== undefined) kept.push(operand)
 		}
 		if (dropped > 0) {
 			// Count only: the dropped arguments are option text (WG7 HW.2).
 			this.logger.warn(
 				{ key: "extraArgs", dropped },
-				"Ignoring extraArgs that set the dsd-fme mode or audio output",
+				"Ignoring extraArgs that set the dsd-fme mode, audio output or per-call recording",
 			)
 		}
 		return kept
@@ -1761,6 +1818,11 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			)
 		}
 		return null
+	}
+
+	/** Retention still applies to older files in the configured directory. */
+	private nativeRecordingDir(): string | null {
+		return dsdFmeNativeWavMode(this.options.mode) ? this.recordingDir() : null
 	}
 
 	/**
@@ -1802,6 +1864,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		// it settles, so this run starts no second read beside it (single flight across runs).
 		this.wakeOldRunWavWaiters()
 		this.stopping = false
+		this.childExited = false
 		this.stopEnded = []
 
 		await super.start()
@@ -1821,6 +1884,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	 * lines left per lane (proofs, candidates, chains, the last sync).
 	 */
 	private endOpenCallsForRestart(now: Date): void {
+		this.interruptTrailers()
 		this.dmrClearance.restart()
 		this.forEachLane(() => {
 			const call = this.callState ?? this.pendingCall?.state ?? null
@@ -1869,6 +1933,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	override async stop(): Promise<void> {
 		// From here no line opens a call: the ends below are the last this run produces.
 		this.stopping = true
+		this.interruptTrailers()
 		// Clear the timeout timer
 		if (this.callTimeoutTimer) {
 			clearInterval(this.callTimeoutTimer)
@@ -1932,13 +1997,15 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	 * in the tick the line was parsed: the digital voice stream mutes or holds
 	 * the call's voice from it, and that voice is never delayed. Only the
 	 * DecoderOutput may wait in the outbox, in order behind a call_end held for
-	 * its WAV lookup (Activity and the probe pool see outputs in production
+	 * its trailer or WAV lookup (Activity and the probe pool see outputs in production
 	 * order); an output that is not held goes out first, then its state, as
 	 * before the outbox.
 	 */
 	protected override emitOutput(produced: DecoderOutput): void {
 		// Stamped at production: a held output keeps the wall time it was produced at.
 		const output = this.outputAtWall(produced)
+		if ("callBinding" in output)
+			Object.defineProperty(output, "callBinding", { enumerable: false })
 		const payload = typeof produced.data === "object" ? produced.data : null
 		const end = payload === null ? undefined : this.pendingEnds.get(payload)
 		if (end !== undefined && payload !== null) this.pendingEnds.delete(payload)
@@ -1960,6 +2027,8 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 
 	/** Queues a publication behind a waiting call_end, then releases what may go. */
 	private hold(item: HeldOutput): void {
+		if (this.trailers.size && item.output.type === "call_end")
+			item.trailerFrom = this.monoMs()
 		this.outbox.push(item)
 		this.outboxQueued++
 		// Over the bound the oldest waiting end goes now, without a file (DSD_FME_HELD_OUTPUTS_MAX).
@@ -1988,6 +2057,16 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				head.end.log(head.end.data.wavFile !== undefined)
 			}
 			// Its voice-call state went out at production (emitOutput).
+			const data = head.output.data
+			if (
+				head.trailerFrom !== undefined &&
+				typeof data === "object" &&
+				data !== null
+			)
+				trailerWait.set(
+					data,
+					Math.max(0, this.trailerThrough - head.trailerFrom),
+				)
 			this.deliver(head.output, false)
 		}
 		// Waiters are in `upTo` order (outboxDrained): resolve from the front, no allocation.
@@ -2006,8 +2085,16 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		return new Promise(resolve => this.outboxWaiters.push({ upTo, resolve }))
 	}
 
+	/** A detached mixer's end must stay metadata-only even if its lookup outlives stop(). */
+	suppressWavUpdate(output: DecoderOutput): void {
+		if (typeof output.data === "object" && output.data !== null)
+			this.staleEnds.add(output.data)
+	}
+
 	/** Marks a held end settled (its file known or given up); its log line is written at release. */
 	private markSettled(end: WavHeldEnd): void {
+		// Queue pressure must never turn an incomplete trailer into a clear end.
+		if (end.trailer) return end.trailer.finish("interrupted")
 		if (end.settled) return
 		end.settled = true
 		if (end.deadline !== undefined) clearTimeout(end.deadline)
@@ -2090,7 +2177,9 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			active,
 			startedAt: data.startedAt ?? output.timestamp.toISOString(),
 			...(data.endedAt !== undefined ? { endedAt: data.endedAt } : {}),
-			...(!active && data.flags?.restart === true
+			...(!active &&
+			(data.flags?.restart === true ||
+				(this.disableNativeLookup && this.stopping))
 				? { endReason: "restart" as const }
 				: {}),
 		}
@@ -2383,6 +2472,78 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			call.evidenced = true
 	}
 
+	/** A sync on the same lane starts the next burst. A different slot can
+	 * interleave. An ambiguous privacy print may belong to either slot. */
+	private advanceTrailers(now: number, event?: DmrLineEvent, line = ""): void {
+		if (!this.trailers.size) return
+		for (const trailer of this.trailers) {
+			// Credit only time inside a live window, never a delayed timer or
+			// time spent downstream. Other queued ends can wait behind it too.
+			this.trailerThrough = Math.max(
+				this.trailerThrough,
+				Math.min(now, trailer.until),
+			)
+			const { lane, protocol } = trailer
+			if (event?.type === "foreign") {
+				trailer.finish("clear")
+				continue
+			}
+			const same = event?.lane === (lane === 0 ? "ms" : String(lane))
+			if (now > trailer.until) {
+				// A delayed print can be the very line that expires a still-held
+				// end. A new burst or a different caller cannot veto that end.
+				const latePrivacy =
+					protocol === "dmr" &&
+					event !== undefined &&
+					event.type !== "sync" &&
+					event.privacy &&
+					matchesTrailerCaller(event, trailer.key) &&
+					(lane === 0 || !event.slot ? same : event.slot === String(lane))
+				trailer.finish(latePrivacy ? "encrypted" : "clear")
+				continue
+			}
+			if (!event) continue
+			if (event.type === "sync" && (protocol !== "dmr" || same)) {
+				// As in resolveHeldEnd, a TLC after a checked trailer is
+				// the next burst. Before it a repeat can still carry the LC.
+				if (event.burst !== "tlc" || trailer.lc) {
+					trailer.finish("clear")
+					continue
+				}
+				trailer.until = Math.max(trailer.until, now + DMR_TRAILER_HOLD_MS)
+			} else if (
+				protocol === "dmr" &&
+				same &&
+				!trailer.lc &&
+				!burstNeutral(line)
+			) {
+				if (burstError(line))
+					trailer.until = Math.max(trailer.until, now + DMR_TRAIN_STEP_MS)
+				else if (
+					event.type === "lc" &&
+					event.plausible &&
+					!event.otherSlot &&
+					event.key === trailer.key
+				)
+					trailer.lc = true
+			}
+			const matches =
+				same ||
+				event.lane === "x" ||
+				(event.type !== "sync" && event.slot === String(lane))
+			const privacy =
+				protocol === "dmr"
+					? matches && event.privacy
+					: nonDmrPrivacyPrint(protocol, line)
+			if (privacy) trailer.finish("encrypted")
+		}
+	}
+
+	private interruptTrailers(): void {
+		this.advanceTrailers(this.monoMs())
+		for (const trailer of this.trailers) trailer.finish("interrupted")
+	}
+
 	/**
 	 * While the lane's call holds its call_end (HeldEnd): a sync line closes
 	 * the terminator's burst (the call ends first, then the line is parsed);
@@ -2671,6 +2832,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		const now = this.monoDate()
 		const nowMs = now.getTime()
 		this.expireDmrEvidence(nowMs)
+		this.advanceTrailers(nowMs)
 		const pending = this.pendingDmrLink ?? this.pendingDmrVoiceLinks[0]
 		if (pending && nowMs - pending.at > CALL_TIMEOUT_MS)
 			this.flushPendingDmrLink(false)
@@ -2748,6 +2910,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			timestamp,
 			decoder: this.id,
 			type: "call_start",
+			callBinding: call.binding,
 			data: {
 				callId: call.callId,
 				...(call.txId === undefined ? {} : { txId: call.txId }),
@@ -2940,7 +3103,8 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		const dsdFmeArgs = this.getDecoderArgs()
 		let dsdFmeCommand = shellCommand("dsd-fme", dsdFmeArgs)
 
-		// If per-call recording is enabled, ensure we run in the correct directory
+		// Every mode runs in the configured directory: relative extraArgs files resolve there, and
+		// Recordings lists it. Only nativeRecordingDir() decides whether dsd-fme writes into it.
 		const dir = this.recordingDir()
 		if (dir !== null) {
 			// We ensure directory exists and cd into it
@@ -2990,16 +3154,9 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		// Input from stdin (receives WAV stream from sox)
 		args.push("-i", "/dev/stdin")
 
-		// Per-call WAV files: -7 <dir> must precede -P (-w is one static file). A mode that can
-		// only decode DMR asks for none while DMR recordings are off (they would never be listed,
-		// served or linked). Retention still runs on the directory (files written before).
-		const recordingDir = this.recordingDir()
-		if (
-			recordingDir !== null &&
-			(this.options.mode !== "dmr" || DMR_RECORDING_LINK_ENABLED)
-		) {
-			args.push("-7", recordingDir, "-P")
-		}
+		// -7 <dir> must precede -P (-w is one static file).
+		const recordingDir = this.nativeRecordingDir()
+		if (recordingDir !== null) args.push("-7", recordingDir, "-P")
 
 		// Set decoder mode with explicit flag
 		switch (this.options.mode) {
@@ -3129,6 +3286,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			laneKey === 1 ? "1" : laneKey === 2 ? "2" : undefined,
 		)
 		this.dmrLineLane = event.type === "foreign" ? "x" : event.lane
+		this.advanceTrailers(nowMs, event, cleanLine)
 		this.applyDmrTrust(this.dmrClearance.line(event, seq, nowMs))
 		// STEP 2: Check for stale calls (timeout-based call end) on every lane.
 		// Publish the end now and keep parsing: this line may start the next call.
@@ -3671,6 +3829,8 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			tag = this.lastP25Nac
 		} else if (protocol === "dstar") {
 			if (!DSTAR_VOICE_SYNC.test(line)) return
+			// A radio header starts a new over even if a lone sync never became a call.
+			if (DSTAR_HEADER_SYNC.test(line)) this.chain = null
 		} else if (protocol === "nxdn48" || protocol === "nxdn96") {
 			if (!/\bVOICE\b/i.test(line)) return
 		}
@@ -3697,6 +3857,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 					: {
 							protocol,
 							startMs: nowMs,
+							binding: this.callBinding?.(),
 							lastMs: nowMs,
 							clean: clean ? 1 : 0,
 							tag,
@@ -3709,6 +3870,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			nowMs >= chain.markMs
 		) {
 			chain.afterMarkMs = nowMs
+			chain.afterMarkBinding = this.callBinding?.()
 			chain.beforeMarkMs = chain.lastMs
 		}
 		chain.lastMs = nowMs
@@ -3745,6 +3907,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		return {
 			protocol: "dmr",
 			startMs: nowMs,
+			binding: this.callBinding?.(),
 			lastMs: nowMs,
 			clean: clean ? 1 : 0,
 			tag:
@@ -3981,6 +4144,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			this.chain = chain
 			if (chain !== null && chain.lastMs === nowMs) {
 				chain.startMs = nowMs
+				chain.binding = this.callBinding?.()
 				chain.clean = 1
 			}
 			return ended
@@ -4636,6 +4800,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			if (fromMs < call.startTime.getTime()) {
 				call.startTime = new Date(fromMs)
 				call.startWallMs = this.toWallMs(fromMs)
+				call.binding = null // A voiceless train backdated to an earlier, unbound copy.
 			}
 			this.dmrClearance.voiceless(call.callId)
 		}
@@ -4998,6 +5163,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				this.chain = {
 					protocol: "ysf",
 					startMs: nowMs,
+					binding: this.callBinding?.(),
 					lastMs: nowMs,
 					clean: 1,
 				}
@@ -5112,6 +5278,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			const nowMs = now.getTime()
 			if (chain !== null && chain.lastMs === nowMs) {
 				chain.startMs = nowMs
+				chain.binding = this.callBinding?.()
 				chain.clean = LINE_ERR.test(line) ? 0 : 1
 				this.chain = chain
 			}
@@ -5334,7 +5501,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 							source: targetCall.source,
 							untilMs: now.getTime() + TERMINATOR_TRAILER_MS,
 						}
-			return this.endCall(now, false)
+			return this.endCall(now, false, undefined, true)
 		}
 
 		return null
@@ -5492,6 +5659,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				this.chain = {
 					protocol: boundary.protocol,
 					startMs: boundary.afterMarkMs,
+					binding: boundary.afterMarkBinding,
 					lastMs: boundary.lastMs,
 					clean: boundary.clean,
 					tag: boundary.tag,
@@ -5576,6 +5744,8 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	): DsdFmeCallState {
 		const delayMs = this.options.callStartDelayMs ?? CALL_START_DELAY_MS
 
+		const chainStart = this.chainStart(protocol, nowMs)
+		const startTime = chainStart ?? now
 		this.pendingCall = {
 			state: {
 				callId: `${this.id}-${nowMs.toString(36)}-${++this.callSeq}`,
@@ -5584,10 +5754,14 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				source: src,
 				slot,
 				// Call-first: the over began at the first sync of its chain.
-				startTime: this.chainStart(protocol, nowMs) ?? now,
-				startWallMs: this.toWallMs(
-					(this.chainStart(protocol, nowMs) ?? now).getTime(),
-				),
+				startTime,
+				startWallMs: this.toWallMs(startTime.getTime()),
+				// A capped backdate has no exact sync at its computed boundary.
+				binding: !chainStart
+					? this.callBinding?.()
+					: this.chain?.startMs === chainStart.getTime()
+						? this.chain.binding
+						: null,
 				lastUpdate: now,
 				dmr,
 				p25,
@@ -5782,6 +5956,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 					return
 				}
 				// Its end has gone out: an update links it.
+				if (end && this.staleEnds.has(end.data)) return
 				this.emitOutput({
 					timestamp: this.monoDate(),
 					decoder: this.id,
@@ -6017,11 +6192,14 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 	 * (until the DMR clearance gate passes its final review).
 	 */
 	private recordingLinkable(call: DsdFmeCallState): boolean {
+		if (this.disableNativeLookup) return false
 		if (call.protocol === "dmr")
 			return (
 				DMR_RECORDING_LINK_ENABLED &&
 				this.dmrClearance.trust(call.callId) === "clear"
 			)
+		// An auto decoder wrote no WAV for this call. Never claim an older file.
+		if (!dsdFmeNativeWavMode(this.options.mode)) return false
 		if (positiveClearProtocol(call.protocol))
 			return call.clearEvidence === true && !call.flags.encrypted
 		return !call.flags.encrypted && call.encryptionKnown !== false
@@ -6125,6 +6303,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		now: Date,
 		timeout: boolean,
 		endAt?: Date,
+		terminator = false,
 	): DecoderOutput | null {
 		if (!this.callState) return null
 		// The lane's next call starts on its own frames.
@@ -6191,7 +6370,7 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 		// Only a call known clear is linked to a recording: one that ended
 		// before its encryption was known, or known encrypted, never is (its
 		// audio is restricted and must never become playable).
-		const linkable = this.recordingLinkable(callInfo)
+		const linkable = duration >= 0 && this.recordingLinkable(callInfo)
 		// The file is looked up off the event loop (findWavFileAsync). This end is held (emitOutput,
 		// at most DSD_FME_WAV_END_WAIT_MS) for the lookup's first attempt and carries the file it
 		// finds; retries while dsd-fme may still be writing report it in a `wavFileUpdate`.
@@ -6262,7 +6441,15 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 			// Filled by the lookup's first attempt while the end is held (findWavFileAsync).
 			wavFile: undefined as string | undefined,
 		}
-		if (awaitingWav) {
+		// Only explicit ends with a positive verdict can need a veto. The
+		// unnamed/unknown DMR path already waited for this burst to close.
+		const waitForTrailer =
+			terminator &&
+			!callInfo.flags.encrypted &&
+			(callInfo.protocol === "dmr"
+				? this.dmrClearance.trust(callInfo.callId) === "clear"
+				: callInfo.clearEvidence === true)
+		if (awaitingWav || waitForTrailer) {
 			const end: WavHeldEnd = {
 				data,
 				settled: false,
@@ -6270,14 +6457,59 @@ export class DsdFmeDecoder extends AudioDemodDecoder {
 				deadline: undefined,
 				log: logEnd,
 			}
-			end.deadline = setTimeout(() => {
-				end.deadline = undefined
-				this.settleEnd(end, undefined)
-			}, DSD_FME_WAV_END_WAIT_MS)
 			this.pendingEnds.set(data, end)
-			this.findWavFileAsync(callInfo, endTime, end, earlier)
+			const lookup = () => {
+				end.deadline = setTimeout(() => {
+					end.deadline = undefined
+					this.settleEnd(end, undefined)
+				}, DSD_FME_WAV_END_WAIT_MS)
+				this.findWavFileAsync(callInfo, endTime, end, earlier)
+			}
+			if (!waitForTrailer) lookup()
+			else {
+				const trailer: Trailer = {
+					lane: this.laneKey,
+					key: `${callInfo.talkgroup}/${callInfo.source}`,
+					protocol: callInfo.protocol,
+					until: now.getTime() + DMR_TRAILER_HOLD_MS,
+					finish: verdict => {
+						if (!this.trailers.delete(trailer)) return
+						delete end.trailer
+						if (verdict === "clear" && awaitingWav) return lookup()
+						if (verdict !== "clear") {
+							const encrypted = verdict === "encrypted"
+							this.dmrClearance.restrictEnd(
+								callInfo.callId,
+								encrypted ? "encrypted" : "unknown",
+							)
+							if (awaitingWav && callInfo.protocol === "dmr")
+								this.dmrClearance.ended(callInfo.callId)
+							data.flags.encrypted = encrypted
+							data.encryptionKnown = encrypted
+							delete data.clearEvidence
+							if (encrypted && callInfo.txId !== undefined) {
+								try {
+									this.txPort?.noteRefusal(callInfo.txId, "encrypted")
+								} catch {
+									// The registry never blocks the decoder.
+								}
+							}
+						}
+						this.settleEnd(end, undefined)
+					},
+				}
+				end.trailer = trailer
+				this.trailers.add(trailer)
+				if (this.childExited) trailer.finish("interrupted")
+			}
 		} else logEnd(false)
-		return { timestamp: now, decoder: this.id, type: "call_end", data }
+		return {
+			timestamp: now,
+			decoder: this.id,
+			type: "call_end",
+			callBinding: callInfo.binding,
+			data,
+		}
 	}
 }
 

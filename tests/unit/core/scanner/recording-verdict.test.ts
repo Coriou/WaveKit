@@ -1843,7 +1843,7 @@ describe("finishVerdict: a file whose audio clearly measures as no speech (notSp
 
 describe("finishVerdict: the content check follows where a strong prior's strength came from", () => {
 	// Feature: recording-verdict, the content check under a tone-required prior (StrongSource).
-	// Validates: docs/SCANNER.md, "Known digital or paging channels" (the content check).
+	// Validates: docs/engineering/scanner-rules.md#known-digital-or-paging-channels (the content check).
 	const recent = NOW - 60_000
 	const old = NOW - 2 * 3_600_000
 	const channel = (
@@ -2062,7 +2062,7 @@ describe("finishVerdict: the content check follows where a strong prior's streng
 
 describe("finishVerdict: the strict clear-noise check under a weak prior", () => {
 	// Feature: recording-verdict, the content check under a weak prior (speech-content.ts clearlyNoise).
-	// Validates: docs/SCANNER.md, "Analog voice recordings" (the content check).
+	// Validates: docs/engineering/scanner-rules.md#known-digital-or-paging-channels (the content check).
 	/** The hardest synthetic speech at a CNR of 6 dB or more (HARD_SPEECH_CASES, 12 s). */
 	const HARDEST_VOICE_DB = 10.16
 	/** The largest range of the 120 s open-squelch noise files a listener confirmed (private). */
@@ -2334,7 +2334,7 @@ describe("finishVerdict: the strict clear-noise check under a weak prior", () =>
 
 describe("ownDmrHint: a DMR sync hint on the file's own over opens the content check on a DMR channel", () => {
 	// Feature: recording-verdict, the content check of an over its own decoder synced on.
-	// Validates: docs/SCANNER.md, "Known digital or paging channels" (the content check).
+	// Validates: docs/engineering/scanner-rules.md#known-digital-or-paging-channels (the content check).
 	const HOUR = 3_600_000
 	const hint = (observationId: string, at: number): DigitalProof => ({
 		protocol: "dmr",
@@ -2548,7 +2548,7 @@ describe("ownDmrHint: a DMR sync hint on the file's own over opens the content c
 })
 
 describe("analogTrialsHeard: the owner's trials and its linked partners' heard ones (VoicePrior.analogTrials)", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	const N = NO_VOICE_CHANNEL_MIN_TRIALS
 	const owner = (attempts: number, decoded = 0, syllabic = 0) => ({
 		attempts,
@@ -2632,7 +2632,7 @@ describe("analogTrialsHeard: the owner's trials and its linked partners' heard o
 })
 
 describe("a no-voice channel: its analog trials never heard, no analog proof (noVoiceChannel)", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	const N = NO_VOICE_CHANNEL_MIN_TRIALS
 	const trials = (
 		attempts: number,
@@ -3354,7 +3354,7 @@ describe("a no-voice channel: its analog trials never heard, no analog proof (no
 })
 
 describe("trialsHeardVoice: at least 2 heard trials and more than 2 % of the owner's attempts", () => {
-	// Feature: recording-verdict, channels whose trials never heard voice (docs/SCANNER.md).
+	// Feature: recording-verdict, channels whose trials never heard voice (docs/engineering/scanner-rules.md#channels-whose-trials-never-heard-voice).
 	it("the bounds are 2 and 2 %", () => {
 		expect(NO_VOICE_CHANNEL_MIN_HEARD).toBe(2)
 		expect(NO_VOICE_CHANNEL_MIN_HEARD_PERCENT).toBe(2)

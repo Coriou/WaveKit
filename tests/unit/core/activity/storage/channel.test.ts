@@ -3,7 +3,7 @@
  * its summary and in one internal `channelHz` ref; `channelHz` and `nearHz` + `toleranceHz` read
  * it, rows without one (stored before it existed) match by their own frequency within half the
  * fallback step and the answer says `channelMatch: "mixed"`; the `channel` facet counts rows per
- * channel. A scanner recording kept on a channel is titled "FM voice" on the channel frequency,
+ * channel. A scanner recording kept on a channel is titled by its content on the channel frequency,
  * the measured centre kept in its record. Synthetic rows only.
  */
 import { rm } from "node:fs/promises"
@@ -32,7 +32,15 @@ import {
 	SCANNER_RECORDING_TITLE,
 } from "../../../../../src/core/activity/storage/row.js"
 import type { DecodeEnvelope } from "../../../../../src/core/activity/types.js"
-import { envelope, logger, openStore, roots, stores } from "./helpers.js"
+import {
+	envelope,
+	logger,
+	openStore,
+	readRecords,
+	roots,
+	stores,
+	tempDir,
+} from "./helpers.js"
 
 const CHANNEL_HZ = 446_006_250
 const DISCOVERY = "d_01JTESTCHANNEL"
@@ -94,7 +102,139 @@ function voice(
 }
 
 describe("a row's channel", () => {
-	it("a recording kept on a channel is FM voice on the channel frequency; its record keeps the measured centre", async () => {
+	it("keeps measured fields with the link through restart and drops them on unlink", async () => {
+		const stateDir = await tempDir()
+		const store = await openStore({ stateDir })
+		const measurements = {
+			content: "pager-burst" as const,
+			signal: { startedAt: "2026-10-12T00:00:05.000Z", durationMs: 1200 },
+		}
+		store.admitRecording?.({
+			payload: kept(undefined, measurements),
+			receivedAt: "2026-10-12T00:00:30.100Z",
+		})
+		const q = service(store)
+		const [row] = (await q.search({ query: { hasRecording: true } })).items
+		expect(await q.detail(row!.eventId)).toMatchObject({
+			payload: measurements,
+		})
+		expect(store.recordingMeasurements?.(SCAN_KEY)).toEqual(measurements)
+		await q.close()
+		await store.close()
+		const reopened = await openStore({ stateDir })
+		expect(reopened.recordingMeasurements?.(SCAN_KEY)).toEqual(measurements)
+		reopened.link?.({ type: "unlink", recordingIds: [SCAN_KEY] })
+		await expect
+			.poll(() => reopened.recordingMeasurements?.(SCAN_KEY))
+			.toBeUndefined()
+	})
+
+	it("a late name survives restart without rewriting the original record or restoring an unlinked file", async () => {
+		const stateDir = await tempDir()
+		const store = await openStore({ stateDir, limits: { batchWindowMs: 20 } })
+		const signal = { startedAt: "2026-10-12T00:00:05.000Z", durationMs: 1200 }
+		const renamed: string[] = []
+		store.onLinks?.(events => {
+			for (const e of events) if (e.renamed) renamed.push(e.eventId)
+		})
+		const payload = kept(undefined, { content: "unknown", signal })
+		store.admitRecording?.({ payload, receivedAt: "2026-10-12T00:00:30.100Z" })
+		store.link?.({
+			type: "name-recording",
+			recordingId: SCAN_KEY,
+			content: "aprs",
+		})
+		await expect
+			.poll(() => store.recordingMeasurements?.(SCAN_KEY))
+			.toEqual({ signal, content: "aprs" })
+		const id = store.recordingEventId?.(SCAN_KEY)!
+		expect(renamed).toEqual([id])
+		expect(await readRecords(store.dbPath)).toMatchObject([
+			{ eventId: id, payload },
+		])
+		await store.close()
+		const reopened = await openStore({ stateDir })
+		expect(reopened.recordingMeasurements?.(SCAN_KEY)).toEqual({
+			signal,
+			content: "aprs",
+		})
+		const q = service(reopened)
+		const result = await q.search({
+			query: { categories: ["aprs"], text: "APRS" },
+		})
+		expect(result.items).toMatchObject([{ eventId: id, title: "APRS" }])
+		expect(await q.detail(id)).toMatchObject({
+			payload: { content: "aprs", signal },
+		})
+		reopened.link?.({ type: "unlink", recordingIds: [SCAN_KEY] })
+		reopened.link?.({
+			type: "name-recording",
+			recordingId: SCAN_KEY,
+			content: "flex",
+		})
+		await expect
+			.poll(() => reopened.recordingMeasurements?.(SCAN_KEY))
+			.toBeUndefined()
+		expect(
+			(await q.search({ query: { hasRecording: true } })).items,
+		).toHaveLength(0)
+		await q.close()
+	})
+
+	it("finds each recording under its category in search and facets", async () => {
+		const store = await openStore()
+		for (const content of ["data-burst", "pocsag", "aprs", "speech"] as const) {
+			store.admitRecording?.({
+				payload: kept(undefined, { content }),
+				receivedAt: "2026-10-12T00:00:30.100Z",
+			})
+		}
+		const q = service(store)
+		for (const category of ["voice", "other", "paging", "aprs"] as const) {
+			const result = await q.search({ query: { categories: [category] } })
+			expect(result.items.map(r => r.category)).toEqual([category])
+		}
+		const counts = await q.facets({ query: {}, dimensions: ["category"] })
+		expect(counts.facets["category"]).toContainEqual({
+			value: "voice",
+			count: 1,
+		})
+		await q.close()
+	})
+
+	it("orders a delayed recording by detected start and keeps its audio length", async () => {
+		const store = await openStore()
+		const signal = { startedAt: "2026-10-12T00:00:05.000Z", durationMs: 1200 }
+		const receivedAt = "2026-10-12T00:00:30.100Z"
+		const payload = kept(undefined, {
+			startedAt: "2026-10-12T00:00:04.700Z",
+			signal,
+		})
+		store.admitRecording?.({ payload, receivedAt })
+		const q = service(store)
+		const page = await q.search({
+			query: { producedAt: { from: signal.startedAt, to: signal.startedAt } },
+		})
+		expect(page.items).toHaveLength(1)
+		const row = page.items[0]!
+		expect(row).toMatchObject({
+			producedAt: signal.startedAt,
+			receivedAt,
+			recording: { durationMs: 3500 },
+			fields: [
+				{ key: "durationMs", value: 3500 },
+				{ key: "signalDurationMs", value: 1200 },
+			],
+		})
+		expect(await q.detail(row.eventId)).toMatchObject({
+			producedAt: signal.startedAt,
+			receivedAt,
+			payload,
+		})
+		await q.close()
+	})
+
+	it("a channel alone proves no speech and the record keeps the measured centre", async () => {
 		const store = await openStore()
 		const payload = kept({ discoveryId: DISCOVERY, frequencyHz: CHANNEL_HZ })
 		expect(
@@ -116,6 +256,7 @@ describe("a row's channel", () => {
 			recording: { id: SCAN_KEY, durationMs: 3500 },
 		})
 		expect(item.title).not.toMatch(/\d/)
+		expect(item.title).toBe("FM transmission")
 		const detail = await q.detail(item.eventId)
 		expect(detail?.kind === "recording-change" && detail.payload).toMatchObject(
 			{
@@ -140,6 +281,7 @@ describe("a row's channel", () => {
 			frequencyHz: CHANNEL_HZ + 300,
 		})
 		expect(page.items[0]?.channel).toBeUndefined()
+		expect(store.recordingMeasurements?.(SCAN_KEY)).toBeUndefined()
 		expect(page.channelMatch).toBe("mixed")
 		await q.close()
 	})

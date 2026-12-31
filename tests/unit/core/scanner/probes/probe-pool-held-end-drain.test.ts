@@ -12,11 +12,17 @@ import type { DecoderOutputLike } from "../../../../../src/core/scanner/probes/c
 import type { ProbeRecordings } from "../../../../../src/core/scanner/probes/probe-pool.js"
 import {
 	PROBE_STORAGE_DIR,
-	flushAsync,
+	confirmingDecoder,
 	poolHarness,
 	probeRequest,
 } from "../../../../mocks/scanner/probe-fakes.js"
 import { verifiedLinkLine } from "../verified-link-fake.js"
+
+const nxdnLink = (at: number) => ({
+	...verifiedLinkLine(1, at),
+	protocol: "nxdn" as const,
+	ran: 1,
+})
 
 afterAll(() => rm(PROBE_STORAGE_DIR, { recursive: true, force: true }))
 
@@ -28,7 +34,7 @@ function callEnd(callId: string, at: number): DecoderOutputLike {
 		timestamp: new Date(at),
 		data: {
 			callId,
-			protocol: "dmr",
+			protocol: "nxdn96",
 			startedAt: new Date(at - 400).toISOString(),
 			endedAt: new Date(at).toISOString(),
 			talkgroup: 9,
@@ -38,15 +44,6 @@ function callEnd(callId: string, at: number): DecoderOutputLike {
 			wavFile: `/rec/${callId}.wav`,
 		},
 	}
-}
-
-async function confirming(h: Harness): Promise<string> {
-	for (let i = 0; i < 10_000; i++) {
-		const p = h.pool.status()[0]
-		if (p?.state === "confirming") return p.decoderId
-		await flushAsync()
-	}
-	throw new Error("probe never reached confirming")
 }
 
 /** The removal publishes `held` after the adapter's hold, as dsd-fme's stop() drains its outbox. */
@@ -66,9 +63,11 @@ async function startRecording(h: Harness): Promise<{
 	decoderId: string
 	recordings: ProbeRecordings[]
 }> {
-	const res = h.pool.request(probeRequest({ record: true }))
+	const res = h.pool.request(
+		probeRequest({ record: true, protocols: ["nxdn96"] }),
+	)
 	if (!("started" in res)) throw new Error("not started")
-	const decoderId = await confirming(h)
+	const decoderId = await confirmingDecoder(h.pool, res.started)
 	const recordings: ProbeRecordings[] = []
 	h.pool.on("recordings", (r: ProbeRecordings) => recordings.push(r))
 	return { probeId: res.started, decoderId, recordings }
@@ -80,8 +79,8 @@ describe("ProbePool: a dsd-fme end held across the probe's stop", () => {
 		try {
 			const h = poolHarness()
 			const { probeId, decoderId, recordings } = await startRecording(h)
-			h.decoders.emitLink(decoderId, verifiedLinkLine(1, h.clock.now - 300))
-			h.decoders.emitLink(decoderId, verifiedLinkLine(1, h.clock.now - 200))
+			h.decoders.emitLink(decoderId, nxdnLink(h.clock.now - 300))
+			h.decoders.emitLink(decoderId, nxdnLink(h.clock.now - 200))
 			// The terminator came 100 ms before the hop; the end waits for its lookup.
 			const producedAt = h.clock.now - 100
 			// One produced after the hop (the adapter's stop() force-ending a call) is the next epoch's.
@@ -132,8 +131,8 @@ describe("ProbePool: a dsd-fme end held across the probe's stop", () => {
 			const h = poolHarness()
 			const { probeId, decoderId, recordings } = await startRecording(h)
 			// Two checked voice LCs accept the identity, so the call's end is evidence too.
-			h.decoders.emitLink(decoderId, verifiedLinkLine(1, h.clock.now - 300))
-			h.decoders.emitLink(decoderId, verifiedLinkLine(1, h.clock.now - 200))
+			h.decoders.emitLink(decoderId, nxdnLink(h.clock.now - 300))
+			h.decoders.emitLink(decoderId, nxdnLink(h.clock.now - 200))
 			const producedAt = h.clock.now - 20
 			holdOnRemoval(h, () => [callEnd("c1", producedAt)])
 			const evidenceBefore = h.evidence.length

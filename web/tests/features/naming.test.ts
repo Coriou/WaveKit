@@ -332,7 +332,7 @@ describe("a scanner recording's Activity row", () => {
 
 	it("reads as a transmission, never as a recording of a frequency", () => {
 		const v = rowView(row())
-		expect(v.title).toBe("FM voice")
+		expect(v.title).toBe("FM transmission")
 		expect(v.subtitle).toBe("145.6000 · 0:04")
 		expect(`${v.title} ${v.subtitle}`).not.toMatch(/Recording/)
 		expect(v.readings).toBeNull()
@@ -342,14 +342,14 @@ describe("a scanner recording's Activity row", () => {
 		savedNames.set([{ frequencyHz: 145_600_000, name: "Club net" }])
 		const v = rowView(row({ recording: { id: "x", durationMs: 90_000 } }))
 		expect(v.title).toBe("Club net")
-		expect(v.subtitle).toBe("FM voice · 145.6000 · 1:30")
+		expect(v.subtitle).toBe("FM transmission · 145.6000 · 1:30")
 	})
 
 	it("keeps the title and subtitle without a frequency or a length", () => {
 		const bare = row({ frequencyHz: null, fields: [] })
 		delete bare.recording
 		const v = rowView(bare)
-		expect(v.title).toBe("FM voice")
+		expect(v.title).toBe("FM transmission")
 		expect(v.subtitle).toBe("")
 	})
 })
@@ -503,12 +503,31 @@ describe("the band plan's raster, followed", () => {
 		expect(historyLabel(152_011_000)).toBe("History of 152.0125")
 	})
 
+	it("skips the band plan for 988 recording titles until a saved name can match", () => {
+		let reads = 0
+		bandPlanView.set({
+			...rasterPlan,
+			get bands() {
+				reads++
+				return rasterPlan.bands
+			},
+		})
+		const items = Array.from({ length: 988 }, () => rec(150_005_000))
+		expect(new Set(items.map(recordingTitle))).toEqual(
+			new Set(["FM transmission"]),
+		)
+		expect(reads).toBe(0)
+		savedNames.set([{ frequencyHz: 150_005_000, name: "Test" }])
+		expect(recordingTitle(rec(150_005_000))).toBe("Test")
+		expect(reads).toBe(1)
+	})
+
 	it("Recordings name and place a row on the band's raster", () => {
 		bandPlanView.set(rasterPlan)
 		savedNames.set([{ frequencyHz: 150_005_000, name: "Net five" }])
 		expect(recordingTitle(rec(150_005_000))).toBe("Net five")
 		expect(recordingMeta(rec(150_005_000))).toContain("150.0050")
-		expect(recordingTitle(rec(150_010_000))).toBe("FM voice")
+		expect(recordingTitle(rec(150_010_000))).toBe("FM transmission")
 		expect(recordingMeta(rec(150_010_000))).toContain("150.0100")
 	})
 

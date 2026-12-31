@@ -41,7 +41,6 @@ import type {
 	SourceRemovedEventData,
 	DigitalVoiceCallEventData,
 	DigitalVoiceStatus,
-	ScanJob,
 	DecoderCreatedEventData,
 	DecoderRemovedEventData,
 	TunerCommandOrigin,
@@ -1325,11 +1324,6 @@ export class WebSocketEventBroadcaster {
 	/** WG2: periodic mesh tracker statistics. */
 	broadcastMeshStats(stats: MeshTrackerStats): void {
 		this.broadcast("mesh", { type: "mesh:stats", channel: "mesh", data: stats })
-	}
-
-	/** Full job DTO on the scanner channel (the server normally goes through the WS limiter). */
-	broadcastScannerJob(job: ScanJob): void {
-		this.broadcast("scanner", { type: "scanner:job", data: job })
 	}
 
 	/** A decoder appeared at runtime (scanner probes, spec § 6.5). */

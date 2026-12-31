@@ -103,7 +103,6 @@ const DRAWERS = [
 const drawer: fc.Arbitrary<DrawerInput | null> = fc
 	.record({
 		state: fc.constantFrom(...DRAWERS),
-		wantedW: fc.integer({ min: 360, max: 640 }),
 		pane: fc.option(fc.record({ want: fc.boolean(), pushIn: fc.boolean() }), {
 			nil: null,
 		}),
@@ -113,7 +112,6 @@ const drawer: fc.Arbitrary<DrawerInput | null> = fc
 			? null
 			: {
 					id: (d.state === "expanded" ? "activity" : d.state) as DrawerId,
-					wantedW: d.wantedW,
 					expanded: d.state === "expanded",
 					pane: d.pane,
 					hasNoticeSlot: true,
@@ -206,15 +204,15 @@ describe("computeLayout properties", () => {
 				expect(b.find).toEqual(a.find)
 				expect(b.player).toEqual(a.player)
 				expect(b.plot.insetTop).toBe(a.plot.insetTop)
-				// the map's chrome never moves for a drawer: a drawer covers what it covers (hidden), the rest stays
+				// the map's chrome never moves for a drawer: a drawer covers what it covers (hidden), the rest stays;
+				// the corner alone steps left of a drawer column (which takes the right side whole)
+				const corner = b.drawer?.shape !== "column"
 				if (a.map && b.map)
 					for (const k of [
 						"rail",
 						"side",
 						"station",
-						"live",
-						"scale",
-						"footer",
+						...(corner ? (["live", "scale", "footer"] as const) : []),
 					] as const) {
 						const was = a.map[k]
 						const now = b.map[k]
@@ -360,7 +358,6 @@ describe("computeLayout properties", () => {
 							n.name === "player" ||
 							n.name === "drawer" ||
 							n.name === "pane" ||
-							n.name === "grip" ||
 							n.name.startsWith("status:") ||
 							n.name === "map:side" ||
 							n.name === "map:station",

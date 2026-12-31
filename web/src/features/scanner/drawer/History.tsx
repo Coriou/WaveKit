@@ -73,7 +73,10 @@ function SpectrumDiscoveryHistory({ d }: { d: Discovery }) {
 				<div className="wks-hist-head">
 					<h4 className="wk-label">Last 24 h</h4>
 				</div>
-				<p className="wks-hist-note">
+				<p
+					className="wks-hist-note"
+					data-wk-load-failed={error ? "" : undefined}
+				>
 					{error
 						? `Could not read its history: ${error}`
 						: "Reading its history…"}

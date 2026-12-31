@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::time::Instant;
 use wavekit_chan::iqcap::command::Command;
-use wavekit_chan::iqcap::dsp::replay_filter;
+use wavekit_chan::iqcap::dsp::{replay_filter, CaptureDsp, ChainDesign};
 use wavekit_chan::iqcap::engine::{Config, Engine};
 
 const IDS: [&str; 2] = [
@@ -297,7 +297,112 @@ fn timeval_secs(tv: &Timeval) -> f64 {
     tv.tv_sec as f64 + (tv.tv_usec as f64) / 1_000_000.0
 }
 
+// A trigger can hand the DSP most of the ring at once. Measure that first
+// conversion separately from stdin, disk and the design built at startup.
+fn bench_preroll() {
+    let fs = 1_024_000;
+    let design = ChainDesign::new(fs, 47_424.0).unwrap();
+    for ms in [500, 1750] {
+        let bytes: Vec<u8> = (0..2 * fs * ms / 1000).map(|k| (k * 73) as u8).collect();
+        let mut cpu_ms = Vec::new();
+        for _ in 0..9 {
+            let start = process_cpu_secs();
+            let mut dsp = CaptureDsp::new(&design, -102_214.0);
+            let mut out = Vec::new();
+            dsp.push_cu8(&bytes, &mut out);
+            assert_eq!(out.len() as u64, 2 * ms * 48);
+            std::hint::black_box(out);
+            drop(dsp);
+            cpu_ms.push((process_cpu_secs() - start) * 1000.0);
+        }
+        println!("{ms} ms pre-roll, median {:.2} CPU ms", median(&mut cpu_ms));
+    }
+}
+
+// Model the idle stdin path with an in-memory source. Include both threads'
+// CPU, the bounded queue and the real history ring. No pipe or capture DSP.
+fn idle<const REUSE: bool>(rate: usize, len: usize) -> (f64, Vec<u8>) {
+    use std::{hint::black_box, sync::mpsc, thread};
+    use wavekit_chan::iqcap::engine::Ring;
+
+    const WIDTH: usize = 65_536;
+    let mut ring = Ring::new(rate * 2);
+    let bytes: Vec<u8> = (0..WIDTH + 251)
+        .map(|k| ((k * 73) ^ (k >> 9)) as u8)
+        .collect();
+    let blocks = 64 * 1024 * 1024 / len;
+    let (tx, rx) = mpsc::sync_channel(32);
+    let (give, take) = mpsc::sync_channel(34);
+    let mut count = 0;
+    let start = process_cpu_secs();
+    let reader = thread::spawn(move || {
+        for i in 0..blocks {
+            let mut buf: Vec<u8> = if REUSE {
+                take.try_recv().unwrap_or_else(|_| vec![0; WIDTH])
+            } else {
+                vec![0; WIDTH]
+            };
+            let off = i % 251;
+            buf[..len].copy_from_slice(black_box(&bytes[off..off + len]));
+            if !REUSE {
+                buf.truncate(len);
+            }
+            tx.send((buf, len)).unwrap();
+        }
+    });
+    for (buf, n) in rx {
+        let input = if REUSE { &buf[..n] } else { &buf[..] };
+        count += input.len() / 2;
+        ring.push(input);
+        if REUSE {
+            let _ = give.try_send(buf);
+        }
+    }
+    reader.join().unwrap();
+    let cpu_ms = 1000.0 * (process_cpu_secs() - start) * rate as f64 / count as f64;
+    assert_eq!(count, len * blocks / 2);
+    let (a, b) = ring.last(ring.filled());
+    (cpu_ms, [a, b].concat())
+}
+
+fn bench_idle() {
+    for (rate, len) in [
+        (1_024_000, 40_960),
+        (1_024_000, 65_536),
+        (2_400_000, 65_536),
+    ] {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for i in 0..9 {
+            let (a, b) = if i % 2 == 0 {
+                (idle::<false>(rate, len), idle::<true>(rate, len))
+            } else {
+                let b = idle::<true>(rate, len);
+                (idle::<false>(rate, len), b)
+            };
+            assert!(a.1 == b.1, "history changed");
+            if i > 0 {
+                old.push(a.0);
+                new.push(b.0);
+            }
+        }
+        println!(
+            "{rate} Hz, {len} bytes: allocate {:.4}, reuse {:.4} median CPU ms/IQ s",
+            median(&mut old),
+            median(&mut new)
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "idle") {
+        bench_idle();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "preroll") {
+        bench_preroll();
+        return;
+    }
     if std::env::args().any(|arg| arg == "analyze") {
         bench_analyze();
         return;

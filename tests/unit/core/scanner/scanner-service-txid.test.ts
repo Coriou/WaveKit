@@ -10,12 +10,16 @@ import type { LiveObservation } from "../../../../src/core/scanner/job-runner.js
 import {
 	txEndReasonOf,
 	type ScannerRecordingKept,
+	type ScannerIqCapture,
 } from "../../../../src/core/scanner/scanner-service.js"
 import type {
 	AnalogCommitExtra,
 	AnalogInput,
 } from "../../../../src/core/scanner/store/analog-operations.js"
-import type { RecordingCommitPlan } from "../../../../src/core/scanner/store/discovery-store.js"
+import type {
+	DiscoveryStore,
+	RecordingCommitPlan,
+} from "../../../../src/core/scanner/store/discovery-store.js"
 import type {
 	PipelineEvent,
 	TrackSnapshot,
@@ -25,7 +29,10 @@ import {
 	TX_MATCH_HALF_MAX,
 	TX_ROLLOVER_HOLD_MS,
 } from "../../../../src/core/transmissions/index.js"
-import { makeTrack } from "../../../mocks/scanner/observations.js"
+import { wireRecordingLinks } from "../../../../src/core/activity/recording-links.js"
+import { startActivityRuntime } from "../../../../src/core/activity/runtime.js"
+import { logger } from "../activity/storage/helpers.js"
+import { makeObs, makeTrack } from "../../../mocks/scanner/observations.js"
 import { CENTRE, serviceHarness } from "../../../mocks/scanner/service-fakes.js"
 
 type TrackEvent = Extract<
@@ -34,6 +41,8 @@ type TrackEvent = Extract<
 >
 
 interface Internal {
+	store: DiscoveryStore
+	deps: { iqCapture?: ScannerIqCapture }
 	live: Map<string, LiveObservation>
 	rolloverTxSizes(): { rolloverTx: number; rolloverOf: number }
 	onTrack(sourceId: string, ev: TrackEvent): void
@@ -179,6 +188,32 @@ it("two simultaneous tracks 12.5 kHz apart get distinct ids", async () => {
 	}
 })
 
+function recordingPlan(): RecordingCommitPlan {
+	return {
+		metadata: {
+			alias: "d_1~analog-1.wav",
+			discoveryId: "d_1",
+			observationId: "o_1",
+			binding: { sourceId: "rtl", targetHz: HZ },
+			expectedOutput: { outputFrames: 8000, sampleRateHz: 8000 },
+		},
+		observation: { startedAt: "2026-10-12T00:00:00.000Z", centerHz: HZ },
+		discovery: { id: "d_1", frequencyHz: HZ },
+	} as unknown as RecordingCommitPlan
+}
+
+function pageAt(at: number) {
+	return {
+		protocol: "pocsag" as const,
+		identity: { kind: "pocsag-capcode" as const, value: "123456" },
+		metadata: {},
+		origin: "probe" as const,
+		crcClean: true,
+		epoch: 1,
+		at,
+	}
+}
+
 it("the kept event names the file's transmissions and own start, and indexes the file", async () => {
 	const registry = new TransmissionRegistry()
 	const { h, internal, done } = await setup(registry)
@@ -190,17 +225,7 @@ it("the kept event names the file's transmissions and own start, and indexes the
 		const txId = registry.openTxOf(
 			`obs:${observationOf(internal, track.trackId)}`,
 		)!
-		const plan = {
-			metadata: {
-				alias: "d_1~analog-1.wav",
-				discoveryId: "d_1",
-				observationId: "o_1",
-				binding: { sourceId: "rtl", targetHz: HZ },
-				expectedOutput: { outputFrames: 8000, sampleRateHz: 8000 },
-			},
-			observation: { startedAt: "2026-10-12T00:00:00.000Z", centerHz: HZ },
-			discovery: { id: "d_1", frequencyHz: HZ },
-		} as unknown as RecordingCommitPlan
+		const plan = recordingPlan()
 		internal.emitRecordingKept(plan, {
 			txIds: [txId],
 			startedAt: "2026-10-12T00:00:01.000Z",
@@ -217,6 +242,189 @@ it("the kept event names the file's transmissions and own start, and indexes the
 		internal.emitRecordingKept(plan)
 		expect(kept[1]).not.toHaveProperty("txId")
 		expect(kept[1]).not.toHaveProperty("startedAt")
+		expect(kept[1]?.content).toBe("unknown")
+
+		// A page names only its own part and never overrides a spoken reply.
+		const startedAt = "2026-10-12T00:00:01.000Z"
+		const at = Date.parse(startedAt)
+		const page = pageAt(at + 500)
+		plan.observation.sampleRange = { stream: 1, epoch: 1, start: 0 }
+		for (const decode of [
+			page,
+			{ ...page, epoch: 2 },
+			{ ...page, crcClean: false },
+			{ ...page, at: at - 1 },
+			{ ...page, at: at + 1001 },
+		]) {
+			plan.observation.decode = [decode]
+			internal.emitRecordingKept(plan, {
+				txIds: [],
+				startedAt,
+				signal: { startedAt, durationMs: 1000 },
+				content: "speech",
+			})
+			expect(kept.at(-1)?.content).toBe(decode === page ? "unknown" : "speech")
+		}
+		plan.observation.decode = [page]
+		for (const possibleSpeech of [true, false]) {
+			internal.emitRecordingKept(plan, {
+				txIds: [],
+				startedAt,
+				signal: { startedAt, durationMs: 1000 },
+				content: "unknown",
+				possibleSpeech,
+			})
+			expect(kept.at(-1)?.content).toBe(possibleSpeech ? "unknown" : "pocsag")
+		}
+	} finally {
+		await done()
+	}
+})
+
+it("a replay after commit names only the matching part without possible speech", async () => {
+	const { h, internal, done } = await setup(null)
+	const runtime = await startActivityRuntime({
+		enabled: true,
+		stateDir: h.dir,
+		logger,
+		execution: "inline",
+		queryExecution: "inline",
+		limits: { batchWindowMs: 0 },
+		setPublisher: () => undefined,
+	})
+	const links = wireRecordingLinks({
+		links: runtime.recordingLinks!(),
+		scanner: h.service,
+		logger,
+	})
+	try {
+		const plan = recordingPlan()
+		const at = Date.parse(plan.observation.startedAt)
+		const id = plan.metadata.observationId
+		const { discoveryId } = internal.store.ingest(
+			makeObs({
+				id,
+				centreHz: HZ,
+				sourceId: "rtl",
+				startedAt: at,
+				durationMs: 2000,
+				gate: "passed",
+			}),
+		)
+		expect(discoveryId).toBeTruthy()
+		plan.observation.sampleRange = { stream: 1, epoch: 1, start: 0 }
+		const start = at * 2048
+		const keys: string[] = []
+		for (const [part, offset, possibleSpeech, content] of [
+			[1, 0, false, "unknown"],
+			[2, 1000, false, "unknown"],
+			[3, 0, true, "unknown"],
+			[4, 0, true, "speech"],
+		] as const) {
+			const startedAt = new Date(at + offset).toISOString()
+			const alias = `d_1~analog-6f0a2c1e-1111-4222-8333-44445555666${part}.wav`
+			keys.push("scan:" + alias)
+			expect(internal.store.attachRecordings(id, [alias], "linked")).toBe(true)
+			internal.emitRecordingKept(
+				{ ...plan, metadata: { ...plan.metadata, alias } },
+				{
+					txIds: [],
+					startedAt,
+					signal: { startedAt, durationMs: 1000 },
+					signalSamples: {
+						start: start + offset * 2048,
+						end: start + (offset + 1000) * 2048,
+					},
+					possibleSpeech,
+					content,
+				},
+			)
+		}
+		const rows = async () =>
+			(await runtime.service.search({ query: { hasRecording: true } })).items
+		await expect.poll(async () => (await rows()).length).toBe(4)
+		expect((await rows()).every(row => row.category === "voice")).toBe(true)
+		const key = keys[0]!
+		const eventId = links.activityEventId(key)!
+		// The capture finishes inside part one even when all of its IQ preceded it.
+		const replay = (from: number, durationMs: number, finish: number) => {
+			const capture = {
+				captureId: "cap",
+				sourceId: "rtl",
+				epoch: 1,
+				observationId: id,
+				rfHz: HZ,
+			}
+			internal.deps.iqCapture = {
+				view: () => ({
+					...capture,
+					tuningTrust: "commanded",
+					capturedAtMs: at + finish,
+					durationMs,
+					gapSamples: 0,
+					sampleRange: {
+						start: start + from * 2048,
+						end: start + (from + durationMs) * 2048,
+					},
+				}),
+			} as unknown as ScannerIqCapture
+			h.service.applyReplayResult({
+				...capture,
+				decoded: { protocol: "pocsag", identity: pageAt(at).identity },
+				trials: [],
+			})
+			delete internal.deps.iqCapture
+		}
+		const names: string[] = []
+		h.service.on("recording-named", (alias: string) => names.push(alias))
+		replay(-1500, 750, 500)
+		replay(-500, 1400, 900)
+		replay(750, 500, 1250)
+		expect(names).toEqual([])
+		// All three are still discovery evidence. A later, unambiguous replay can
+		// never make an earlier ambiguous replay name another part.
+		expect(
+			internal.store.observations(discoveryId!, null, 1).items[0]?.decode,
+		).toHaveLength(3)
+		replay(0, 800, 800)
+		expect(names).toEqual([key.slice(5)])
+		await expect
+			.poll(() => links.recordingMeasurements(key)?.content)
+			.toBe("pocsag")
+		expect(links.activityEventId(key)).toBe(eventId)
+		expect(await runtime.service.detail(eventId)).toMatchObject({
+			payload: { content: "pocsag" },
+		})
+		const page = await rows()
+		expect(page).toHaveLength(4)
+		expect(page.filter(r => r.category !== "voice")).toMatchObject([
+			{ eventId, category: "paging", title: "POCSAG" },
+		])
+		expect(
+			keys.slice(1).map(k => links.recordingMeasurements(k)?.content),
+		).toEqual(["unknown", "unknown", "speech"])
+	} finally {
+		links.close()
+		await runtime.close()
+		await done()
+	}
+})
+
+it("a page parsed 50 ms after the signal ends cannot name the file", async () => {
+	const { h, internal, done } = await setup(null)
+	const kept: ScannerRecordingKept[] = []
+	h.service.on("recording-kept", (k: ScannerRecordingKept) => kept.push(k))
+	try {
+		const startedAt = "2026-10-12T00:00:01.000Z"
+		const plan = recordingPlan()
+		plan.observation.sampleRange = { stream: 1, epoch: 1, start: 0 }
+		plan.observation.decode = [pageAt(Date.parse(startedAt) + 1050)]
+		internal.emitRecordingKept(plan, {
+			txIds: [],
+			startedAt,
+			signal: { startedAt, durationMs: 1000 },
+		})
+		expect(kept[0]?.content).toBe("unknown")
 	} finally {
 		await done()
 	}

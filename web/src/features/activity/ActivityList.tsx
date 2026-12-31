@@ -25,10 +25,12 @@ import type { ActivityFeed } from "../../data/activity-feed.ts"
 import { compareSeq } from "../../data/activity-feed.ts"
 import { useReadOnly, useServices } from "../../app/context.ts"
 import { useStore } from "../../data/index.ts"
+import { useRecordingNames } from "../../data/recording-names.ts"
 import { useSavedNames } from "../naming.ts"
 import { clockText, useDisplay } from "../display.ts"
 import { useNow } from "../hooks.ts"
 import { MessageCard } from "../messages/MessageCard.tsx"
+import { OlderFoot } from "./OlderFoot.tsx"
 import type { ActivityStack } from "./fold.ts"
 import { foldedOf, heldStacks, spanText } from "./fold.ts"
 import { activityLayout } from "./layout.ts"
@@ -57,13 +59,6 @@ import { recordingStarts, recordStarts, rowTimeOf } from "./row-time.ts"
 
 const HOLD_PX = 8
 const MORE_PX = NEAR_END_PX
-/**
- * Older pages loaded by themselves while the folded list is shorter than the viewport: folding can turn a
- * 100-row page into a handful of stacks (one aircraft at 2 rows/s is 120 rows a minute), so the list asks for
- * more until it fills, at most 10 pages (1 000 rows, a fifth of MAX_ITEMS) per search. Past that, scrolling
- * loads more as before.
- */
-export const AUTO_FILL_PAGES = 10
 
 export interface ActivityListProps {
 	feed: ActivityFeed
@@ -91,14 +86,13 @@ export function ActivityList({
 	const items = useStore(feed, s => s.items)
 	const pendingItems = useStore(feed, s => s.pending)
 	const status = useStore(feed, s => s.status)
-	const more = useStore(feed, s => s.nextPageToken !== null)
+	const more = useStore(feed, s => s.nextPageToken)
 	const loadingMore = useStore(feed, s => s.loadingMore)
-	const full = useStore(feed, s => s.items.length >= feed.capacity)
 	const now = useNow(true, 30_000)
 	const [cursor, setCursor] = useState<string | null>(null)
 	const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
 	const seen = useRef<string | null>(null)
-	const autoPages = useRef(0)
+	const scrolledTo = useRef(0)
 	const cards = useStore(activityLayout, s => s.layout === "cards")
 	const listId = useId()
 	const readOnly = useReadOnly()
@@ -152,8 +146,14 @@ export function ActivityList({
 		keep,
 		// the same search opened again is where it was left
 		restoreKey: `activity:${column ?? "drawer"}:${searchKeyNow ?? ""}`,
-		onScroll: el => feed.setHolding(el.scrollTop > HOLD_PX),
-		onNearEnd: () => void feed.loadMore(),
+		onScroll: el => {
+			feed.setHolding(el.scrollTop > HOLD_PX)
+			// only a scroll down asks for more: the foot going away moves the view up by itself
+			const down = el.scrollTop > scrolledTo.current
+			scrolledTo.current = el.scrollTop
+			if (down && el.scrollHeight - (el.scrollTop + el.clientHeight) < MORE_PX)
+				void feed.loadMore()
+		},
 	})
 	const { scroller, measure, win, viewport, reveal } = virtual
 	const toTopOf = virtual.toTop
@@ -188,27 +188,20 @@ export function ActivityList({
 		if (shownSearch.current !== search) toTopOf()
 		shownSearch.current = search
 		setExpanded(new Set())
-		autoPages.current = 0
 		feed.setHolding(false)
 	}, [search, feed, toTopOf])
 
-	// Folded stacks shorter than the viewport: ask for older pages until it fills (bounded above).
+	// The end near the view after a page came (short or empty ones too): older pages until it is not.
 	useEffect(() => {
 		if (
-			!shouldAutoFill({
-				live: status === "live",
-				more,
-				loadingMore,
-				full,
-				pages: autoPages.current,
+			endIsNear({
 				contentPx: win.total,
+				scrollTop: scroller.current?.scrollTop ?? 0,
 				viewportPx: viewport,
 			})
 		)
-			return
-		autoPages.current += 1
-		void feed.loadMore()
-	}, [status, more, loadingMore, full, win.total, viewport, feed])
+			void feed.loadMore("auto")
+	}, [status, more, loadingMore, win.total, viewport, feed, scroller])
 
 	const onScroll = virtual.onScroll
 
@@ -450,11 +443,11 @@ export function ActivityList({
 						)
 					})}
 				</div>
-				{loadingMore && <p className="wka-foot">Loading older activity…</p>}
+				<OlderFoot feed={feed} />
 				{items.length > 0 && status !== "error" && (
 					<p className="wka-foot">
 						{foldedText(items.length, stacks.length)}
-						{!more && status === "live"
+						{more === null && status === "live"
 							? " That is everything kept for this search."
 							: ""}
 					</p>
@@ -464,23 +457,13 @@ export function ActivityList({
 	)
 }
 
-export interface AutoFillState {
-	live: boolean
-	more: boolean
-	loadingMore: boolean
-	/** The list holds its most items (MAX_ITEMS): a page more would only push old rows out. */
-	full: boolean
-	/** Older pages already loaded by themselves for this search. */
-	pages: number
+/** Whether the list ends within MORE_PX of the view's end, where it is scrolled to. */
+export function endIsNear(s: {
 	contentPx: number
+	scrollTop: number
 	viewportPx: number
-}
-
-/** Whether to load an older page by itself: the folded list ends within MORE_PX of the viewport's end. */
-export function shouldAutoFill(s: AutoFillState): boolean {
-	if (!s.live || !s.more || s.loadingMore || s.full) return false
-	if (s.pages >= AUTO_FILL_PAGES) return false
-	return s.contentPx < s.viewportPx + MORE_PX
+}): boolean {
+	return s.contentPx < s.scrollTop + s.viewportPx + MORE_PX
 }
 
 /** The list's honest count: what is loaded, and how it folded ("312 events in 41 rows, loaded so far."). */
@@ -637,6 +620,7 @@ export const ActivityRow = memo(function ActivityRow({
 }: RowProps) {
 	useDisplay() // the time follows Settings › Display
 	useSavedNames() // a saved name renames the row's channel
+	useRecordingNames() // what a recording holds names it
 	const v = rowView(item, useRowAircraft(item.entityKey))
 	const stacked = stack !== undefined && stack.members.length > 1
 	const channels = channelsText(stack)

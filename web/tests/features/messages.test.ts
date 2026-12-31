@@ -310,8 +310,8 @@ describe("message card view", () => {
 				],
 			}),
 		)
-		expect(v.protocol).toBe("NFM voice")
-		expect(v.sub).toBe("CTCSS 88.5 Hz")
+		expect(v.protocol).toBe("NFM")
+		expect(v.sub).toBe("FM transmission · CTCSS 88.5 Hz")
 		expect(v.large).toBe(false)
 	})
 

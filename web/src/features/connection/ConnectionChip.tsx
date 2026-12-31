@@ -3,13 +3,13 @@
 // top rail on a phone, or in a covering drawer's notice slot. It reports its natural widths (whole, title only) and
 // takes the rectangle the layout gives it, in the shell's guest layer (under the island panels and the palette, and
 // hidden while the palette is open). An always-mounted visually hidden live region speaks its changes, so a change
-// while the palette hides the chip is still announced. It shows while the event socket is down or reconnecting, the core cannot be
-// reached, the core refuses the page's address (the chip links to the other loopback name), or a protected core has
-// no session for this browser (read-only; the chip opens the pairing sheet when the core pairs browsers).
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+// while the palette hides the chip is still announced. It shows while the event socket is down or reconnecting, the
+// core cannot be reached, or the core refuses the page's address (the chip links to the other loopback name). A
+// browser that is not paired gets the pairing page instead of the shell and this chip (PairPage.tsx).
+import { useEffect, useLayoutEffect, useRef } from "react"
 import { createPortal } from "react-dom"
 
-import { isReadOnly, useServices } from "../../app/context.ts"
+import { useServices } from "../../app/context.ts"
 import { useStore } from "../../data/index.ts"
 import {
 	guestPlacement,
@@ -22,7 +22,6 @@ import {
 	statusReports,
 } from "../../shell/layout/stores.ts"
 import { connectionNotice } from "./notice.ts"
-import { PairSheet } from "./PairSheet.tsx"
 
 const ID = "connection"
 
@@ -33,12 +32,10 @@ export function ConnectionChip() {
 	const { placed, docked, state, slot } = useGuestPlace(ID)
 	const shell = useStore(publishedLayout, l => l !== null)
 	const layer = useStore(guestLayer)
-	const [pairing, setPairing] = useState(false)
 	const chip = useRef<HTMLElement | null>(null)
 	const notice = connectionNotice(
 		connection,
 		access,
-		isReadOnly(access),
 		window.location.href,
 		document.referrer,
 	)
@@ -58,9 +55,6 @@ export function ConnectionChip() {
 		})
 	})
 	useEffect(() => () => statusReports.withdraw(ID), [])
-	const sheet = pairing && notice?.pair && (
-		<PairSheet onClose={() => setPairing(false)} />
-	)
 	// in a shell the chip itself may be out of the tree (the palette open): this region stays and speaks
 	const said = notice
 		? [notice.title, notice.detail].filter(Boolean).join(" · ")
@@ -89,46 +83,34 @@ export function ConnectionChip() {
 	const setChip = (el: HTMLElement | null) => {
 		chip.current = el
 	}
-	const content = notice.pair ? (
-		<button
-			type="button"
-			ref={setChip}
-			className="wk-island wkf-conn-chip"
-			data-tone={tone}
-			data-title-only={titleOnly}
-			data-action=""
-			onClick={() => setPairing(true)}
-		>
-			{body}
-		</button>
-	) : notice.href !== undefined ? (
-		<a
-			ref={setChip}
-			className="wk-island wkf-conn-chip"
-			data-tone={tone}
-			data-title-only={titleOnly}
-			data-action=""
-			href={notice.href}
-			title={notice.detail ?? undefined}
-		>
-			{body}
-		</a>
-	) : (
-		<div
-			ref={setChip}
-			className="wk-island wkf-conn-chip"
-			data-tone={tone}
-			data-title-only={titleOnly}
-		>
-			{body}
-		</div>
-	)
+	const content =
+		notice.href !== undefined ? (
+			<a
+				ref={setChip}
+				className="wk-island wkf-conn-chip"
+				data-tone={tone}
+				data-title-only={titleOnly}
+				data-action=""
+				href={notice.href}
+				title={notice.detail ?? undefined}
+			>
+				{body}
+			</a>
+		) : (
+			<div
+				ref={setChip}
+				className="wk-island wkf-conn-chip"
+				data-tone={tone}
+				data-title-only={titleOnly}
+			>
+				{body}
+			</div>
+		)
 	// no shell: its own place at the top centre (features.css)
 	if (!shell)
 		return (
 			<div className="wkf-conn" role="status" aria-live="polite">
 				{content}
-				{sheet}
 			</div>
 		)
 	const guest = (
@@ -144,7 +126,6 @@ export function ConnectionChip() {
 		<>
 			{announcer}
 			{target && createPortal(guest, target)}
-			{sheet}
 		</>
 	)
 }

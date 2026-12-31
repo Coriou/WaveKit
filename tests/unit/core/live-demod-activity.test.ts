@@ -50,6 +50,26 @@ describe("liveDemodOperatorActivity", () => {
 		})
 	})
 
+	it("reads the current engine and listeners without building the public status", () => {
+		const { source } = fake(base)
+		const config = {
+			...source.getStatus().config,
+			squelchMode: "open" as const,
+		}
+		const current = { ...source.getStatus(), config }
+		const full = vi.spyOn(source, "getStatus")
+		const port = liveDemodOperatorActivity(
+			Object.assign(source, { getActivityStatus: () => current }),
+		)
+		current.engine = "rust"
+		expect(port.current().audio).toBe(false)
+		current.engine = "csdr"
+		expect(port.current().audio).toBe(true)
+		current.clientCount = 0
+		expect(port.current().audio).toBe(false)
+		expect(full).not.toHaveBeenCalled()
+	})
+
 	it("does not hold with squelch 0 (open for the whole run)", () => {
 		const { source } = fake({ ...base, squelch: 0 })
 		expect(liveDemodOperatorActivity(source).current().audio).toBe(false)
