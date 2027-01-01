@@ -700,6 +700,9 @@ describe("ScannerPersistence properties", () => {
 						)
 						// The late ingest journals too: settle it before the directory is removed.
 						await Promise.allSettled(writes)
+						// Its append can start a prune of its own: one more turn of the queue, with loose
+						// caps, waits for it before the directory is removed.
+						await p.pruneJournal({ maxBytes: 1e9, maxAgeDays: 1_000 })
 					})
 				},
 			),
