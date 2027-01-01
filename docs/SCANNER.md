@@ -259,6 +259,10 @@ before editing the file.
 On restart, WaveKit registers all saved jobs before saving their updated
 states. An interrupted restart keeps the jobs you paused, too.
 
+Before listening starts, WaveKit also checks every stored recording, 16 at a
+time. A large history makes this start longer. If a recording whose files were
+incomplete is restored before its cleanup, it stays available.
+
 If [scanner status](API.md#get-apiscanner) shows `retentionPaused: true`,
 WaveKit could not read the saved limits in `settings.json`. It keeps existing
 finds and files instead of expiring them under fallback limits. At capacity,
