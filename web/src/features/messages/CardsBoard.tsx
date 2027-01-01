@@ -114,6 +114,7 @@ export function CardsBoard({ feed, label, onOpen }: CardsBoardProps) {
 		if (
 			el.scrollTop > scrolledTo.current &&
 			shown >= items.length &&
+			feed.get().pageError === null && // a failed page waits for Load older
 			el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END_PX
 		)
 			void feed.loadMore()

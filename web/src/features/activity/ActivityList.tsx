@@ -5,7 +5,8 @@
 // is its fold key and the first row it was seen with, kept while it shares a row with the stack before
 // (fold.ts foldedOf), so a live decode, an evicted old row or a loaded older page leaves it mounted. Stacks
 // are ordered by their latest decode: at the top of the list a stack that hears again moves to the top;
-// while the list is scrolled away from the top (or paused) arrivals are held and announced by the "N new"
+// while the list is scrolled away from the top, has the pointer or the focus in it (ui/list-hold.ts), or is
+// paused, arrivals are held and announced by the "N new"
 // pill (counted in stacks), so nothing moves under the pointer. In the Cards layout each stack is its
 // decoded message card (Messages board, feed variant), windowed the same way. Neighbouring recordings without
 // a clear voice are one quiet line at their place (ui/quiet-folds.ts), opened where it is by a press, Enter or →.
@@ -58,6 +59,7 @@ import {
 import { formatMHz } from "../format.ts"
 import { Icon } from "../../ui/Icon.tsx"
 import { QuietFoldLine } from "../../ui/QuietFoldLine.tsx"
+import { useListHold } from "../../ui/list-hold.ts"
 import { quietSpan, useQuietFolds } from "../../ui/quiet-folds.ts"
 import type { QueueRef } from "../playback/service.ts"
 import { ActivityDisc, DiscSlot } from "./ActivityPlayback.tsx"
@@ -149,12 +151,23 @@ export function ActivityList({
 	const [quietOpen, setQuietOpen] = useState<ReadonlySet<string>>(
 		() => new Set(),
 	)
-	const quiet = useQuietFolds(stacks, quietRules, quietOpen, setQuietOpen)
-	const setLine = quiet.setOpen
-	const entries = useMemo(
-		() => stackEntries(stacks, now, expanded, quiet.entries),
-		[stacks, now, display, expanded, quiet.entries], // group labels follow the time setting
+	const searchKeyNow = useStore(feed, s => s.searchKey)
+	const hold = useListHold(
+		useCallback(on => feed.setHolding(on), [feed]),
+		searchKeyNow,
+		stacks.length === 0,
+		() => (scroller.current?.scrollTop ?? 0) > HOLD_PX,
 	)
+	const quiet = useQuietFolds(stacks, quietRules, quietOpen, setQuietOpen, hold)
+	const setLine = quiet.setOpen
+	const { inside, left } = hold
+	// the clock splits "Just now" into minutes: not while the pointer or the focus is in the list
+	const groupedAt = useRef(now)
+	const entries = useMemo(() => {
+		void left // the pointer and the focus left: the groups follow the clock again
+		if (!inside()) groupedAt.current = now
+		return stackEntries(stacks, now, expanded, quiet.entries, groupedAt.current)
+	}, [stacks, now, display, expanded, quiet.entries, inside, left]) // group labels follow the time setting
 	const keys = useMemo(() => entries.map(e => e.key), [entries])
 	// the cursor row stays mounted wherever the scroll is: aria-activedescendant always points at a row
 	const keep = useMemo(() => {
@@ -162,7 +175,6 @@ export function ActivityList({
 		const i = keys.indexOf(cursor)
 		return i < 0 ? [] : [i]
 	}, [cursor, keys])
-	const searchKeyNow = useStore(feed, s => s.searchKey)
 	// Rows and cards measure differently: a layout switch starts from fresh guesses (resetKey), at the top.
 	const virtual = useVirtualRows({
 		keys,
@@ -176,11 +188,15 @@ export function ActivityList({
 		// the same search opened again is where it was left
 		restoreKey: `activity:${column ?? "drawer"}:${searchKeyNow ?? ""}`,
 		onScroll: el => {
-			feed.setHolding(el.scrollTop > HOLD_PX)
+			hold.set("scrolled", el.scrollTop > HOLD_PX)
 			// only a scroll down asks for more: the foot going away moves the view up by itself
 			const down = el.scrollTop > scrolledTo.current
 			scrolledTo.current = el.scrollTop
-			if (down && el.scrollHeight - (el.scrollTop + el.clientHeight) < MORE_PX)
+			if (
+				down &&
+				feed.get().pageError === null && // a failed page waits for Load older
+				el.scrollHeight - (el.scrollTop + el.clientHeight) < MORE_PX
+			)
 				void feed.loadMore()
 		},
 	})
@@ -227,7 +243,6 @@ export function ActivityList({
 		shownSearch.current = search
 		setExpanded(new Set())
 		setQuietOpen(new Set())
-		feed.setHolding(false)
 	}, [search, feed, toTopOf])
 
 	// The end near the view after a page came (short or empty ones too): older pages until it is not.
@@ -244,11 +259,12 @@ export function ActivityList({
 
 	const onScroll = virtual.onScroll
 
+	const holdFor = hold.set
 	const toTop = useCallback(() => {
 		feed.release()
 		toTopOf()
-		feed.setHolding(false)
-	}, [feed, toTopOf])
+		holdFor("scrolled", false)
+	}, [feed, toTopOf, holdFor])
 
 	// The detail folds the same list: tell the controller which one this row came from.
 	const open = useCallback(
@@ -454,7 +470,10 @@ export function ActivityList({
 		)
 
 	return (
-		<div className={className ? `wka-listwrap ${className}` : "wka-listwrap"}>
+		<div
+			className={className ? `wka-listwrap ${className}` : "wka-listwrap"}
+			{...hold.bind}
+		>
 			{pending > 0 && (
 				<button
 					type="button"
@@ -482,7 +501,6 @@ export function ActivityList({
 				data-act-col={column}
 				onScroll={onScroll}
 				onKeyDown={onKeyDown}
-				{...quiet.hold}
 			>
 				<div style={{ height: win.total, position: "relative" }}>
 					<div

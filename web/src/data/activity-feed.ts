@@ -54,7 +54,7 @@ export interface ActivityFeedState {
 	pending: readonly ActivitySummary[]
 	/** The user's Live / Paused toggle. */
 	paused: boolean
-	/** The list is scrolled away from the newest rows: hold arrivals instead of moving rows. */
+	/** Someone is in the list or scrolled away from its newest rows (ui/list-hold.ts): arrivals wait. */
 	holding: boolean
 	nextPageToken: string | null
 	loadingMore: boolean
@@ -631,7 +631,7 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 	setHolding(holding: boolean): void {
 		if (this.get().holding === holding) return
 		this.update(s => ({ ...s, holding }))
-		if (!holding) this.release()
+		if (!holding && !this.get().paused) this.release()
 	}
 
 	/** Moves held records into the list ("N new" clicked, or live again). */
@@ -768,7 +768,8 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		this.inbox = []
 		if (batch.length === 0) return
 		const s = this.get()
-		if (s.paused || s.holding)
+		// an empty list has no row to keep still
+		if (s.paused || (s.holding && s.items.length > 0))
 			this.set({ ...s, pending: mergeNewest(s.pending, batch, this.maxItems) })
 		else this.set({ ...s, items: mergeNewest(s.items, batch, this.maxItems) })
 	}

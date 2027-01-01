@@ -489,6 +489,200 @@ describe("RecordingsStore: refresh and live notices", () => {
 		expect(store.get().heldNew).toBe(0)
 	})
 
+	it("a row that became newer while held hides no row never read between it and its old place", async () => {
+		const grown = { ...rec(3), modifiedAt: at(9) }
+		let head = [rec(3), rec(2)]
+		let next: string | null = null
+		const { api } = scripted(call =>
+			call.url.includes("cursor=")
+				? json(200, page([rec(7), rec(2)]))
+				: json(200, page(head, next)),
+		)
+		const store = new RecordingsStore(api, null, { pageSize: 2 })
+		await store.show({})
+		store.setHolding(true)
+		head = [grown, rec(8)]
+		next = "c1"
+		await store.refresh()
+		store.release()
+		await store.loadMore()
+		expect(store.get().items.map(i => i.modifiedAt)).toEqual(
+			[9, 8, 7, 2].map(at),
+		)
+	})
+
+	it("several refreshes while held leave the rows in order on release, with no row missing below", async () => {
+		const as = (n: number, t: number) => ({ ...rec(n), modifiedAt: at(t) })
+		let head = [as(1, 10), as(2, 8), as(3, 7)]
+		let next: string | null = null
+		const { api } = scripted(call =>
+			call.url.includes("cursor=")
+				? json(200, page([as(3, 9), as(2, 8)]))
+				: json(200, page(head, next)),
+		)
+		const store = new RecordingsStore(api, null, { pageSize: 3 })
+		await store.show({})
+		store.setHolding(true)
+		const shown = store.get().items
+		head = [as(1, 10), as(3, 9), as(2, 8)]
+		await store.refresh()
+		head = [as(4, 12), as(5, 11), as(1, 10)]
+		next = "c1"
+		await store.refresh()
+		expect(store.get().items).toEqual(shown)
+		store.release()
+		await store.loadMore()
+		expect(store.get().items.map(i => [i.id, i.modifiedAt])).toEqual(
+			[as(4, 12), as(5, 11), as(1, 10), as(3, 9), as(2, 8)].map(i => [
+				i.id,
+				i.modifiedAt,
+			]),
+		)
+	})
+
+	/** Three rows a page over a core whose recordings arrive, change and go between the reads. */
+	const livingCore = () => {
+		let clock = 20
+		let next = 6
+		let rows = [5, 4, 3, 2, 1].map(rec)
+		let failing = false
+		const sorted = () =>
+			[...rows].sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : -1))
+		const { api } = scripted(call => {
+			const after = new URL(call.url, "http://core").searchParams.get("cursor")
+			if (failing && after !== null) return json(400, { error: "no" })
+			const left = sorted().filter(r => after === null || r.modifiedAt < after)
+			const shown = left.slice(0, 3)
+			const last = shown.at(-1)?.modifiedAt ?? null
+			return json(200, page(shown, left.length > 3 ? last : null))
+		})
+		return {
+			sorted,
+			failing: (on: boolean) => {
+				failing = on
+			},
+			open: async (maxItems = 10_000) => {
+				const store = new RecordingsStore(api, null, { pageSize: 3, maxItems })
+				await store.show({})
+				await store.loadMore()
+				return store
+			},
+			add: () => {
+				rows = [...rows, { ...rec(next++), modifiedAt: at(clock++) }]
+			},
+			touch: (n: number) => {
+				const time = at(clock++)
+				rows = rows.map((r, i) =>
+					i === n % rows.length ? { ...r, modifiedAt: time } : r,
+				)
+			},
+			remove: (n: number) => {
+				if (rows.length > 0) rows = rows.filter((_, i) => i !== n % rows.length)
+			},
+		}
+	}
+	const pagedToTheEnd = async (store: RecordingsStore) => {
+		while (store.get().nextCursor !== null) await store.loadMore()
+		return store.get().items
+	}
+
+	const windowOf = (store: RecordingsStore) => {
+		const { items, nextCursor, capped, pageError } = store.get()
+		return { items, nextCursor, capped, pageError }
+	}
+
+	it.each([10_000, 8, 6])(
+		"a held list ends as one that was never held, whatever came and went meanwhile (at most %i rows)",
+		async max => {
+			const step = fc.oneof(
+				fc.record({
+					op: fc.constantFrom("add", "touch", "remove"),
+					n: fc.nat(8),
+				}),
+				fc.record({
+					op: fc.constantFrom("read", "more", "fail"),
+					n: fc.constant(0),
+				}),
+			)
+			await fc.assert(
+				fc.asyncProperty(fc.array(step, { maxLength: 16 }), async steps => {
+					const core = livingCore()
+					for (let i = 0; i < 4; i++) core.add()
+					const held = await core.open(max)
+					const free = await core.open(max)
+					held.setHolding(true)
+					let shown = held.get().items
+					for (const { op, n } of [...steps, { op: "read", n: 0 }]) {
+						if (op === "add") core.add()
+						else if (op === "touch") core.touch(n)
+						else if (op === "remove") core.remove(n)
+						else if (op === "read") {
+							await held.refresh()
+							await free.refresh()
+						} else {
+							core.failing(op === "fail")
+							// the held list pages on from the rows it shows: the same page only where both end alike
+							const { nextCursor, capped } = held.get()
+							const same = !capped && nextCursor === free.get().nextCursor
+							await held.loadMore()
+							if (same) await free.loadMore()
+							core.failing(false)
+							expect(held.get().items.slice(0, shown.length)).toEqual(shown)
+							shown = held.get().items
+						}
+						expect(held.get().items).toEqual(shown)
+					}
+					held.setHolding(false)
+					expect(windowOf(held)).toEqual(windowOf(free))
+				}),
+				{ numRuns: 200 },
+			)
+		},
+	)
+
+	it("a row cut at the window's end is read again once there is room", async () => {
+		const core = livingCore()
+		core.add()
+		const store = await core.open(6)
+		expect(store.get().items).toHaveLength(6)
+		store.setHolding(true)
+		core.add()
+		await store.refresh()
+		await store.refresh()
+		store.release()
+		expect(store.get().capped).toBe(true)
+		core.remove(6)
+		await store.refresh()
+		store.setHolding(false)
+		expect(await pagedToTheEnd(store)).toEqual(core.sorted())
+	})
+
+	it("paging down a held list loses and doubles nothing once it is let go", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.array(fc.constantFrom("add", "read", "more", "release"), {
+					maxLength: 20,
+				}),
+				async steps => {
+					const core = livingCore()
+					for (let i = 0; i < 6; i++) core.add()
+					const store = await core.open()
+					store.setHolding(true)
+					for (const op of steps) {
+						if (op === "add") core.add()
+						else if (op === "read") await store.refresh()
+						else if (op === "more") await store.loadMore()
+						else store.release()
+					}
+					await store.refresh()
+					store.setHolding(false)
+					expect(await pagedToTheEnd(store)).toEqual(core.sorted())
+				},
+			),
+			{ numRuns: 200 },
+		)
+	})
+
 	it("follows the recordings channel while open: a new revision or a reconnect re-reads the head", async () => {
 		let revision = 1
 		const { api, calls } = scripted(() =>

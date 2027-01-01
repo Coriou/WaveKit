@@ -617,8 +617,9 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   So the toggle does not show when `copiesTotal` is 0: when the list holds no copy, when every copy
   in it is kept, or with a core older than copies. Copies stay on disk, play and
   download like any recording. New recordings
-  appear on their own (the core announces each change on the socket; nothing polls); while you
-  scroll down or play one from this list, they wait under an `↑ N new` pill.
+  appear on their own (the core announces each change on the socket; nothing polls). While the
+  pointer or the keyboard is in the list, you have scrolled down, or you play one from it, they wait
+  under an `↑ N new` pill and no row moves; they come in when you leave, or when you press the pill.
   If more than a page arrived, choosing the pill restarts paging from the newest
   recordings so the next scroll includes the rows in between.
   A slow core shows the same states as Activity: nothing for the first second,
@@ -1000,8 +1001,10 @@ network's launch skew between transmitters (under 1 s).
 
 Stacks are ordered by their latest decode. At the top of the list, a stack that hears again moves
 to the top and keeps its place in React and stays expanded (its key is kept while it shares a row
-with the stack before, so older rows leaving the list or an older page loading do not reset it); while you are
-scrolled down or Paused, new decodes wait behind the `N new` pill and nothing moves. The pill counts
+with the stack before, so older rows leaving the list or an older page loading do not reset it). While the
+pointer or the keyboard is in the list, you have scrolled down, or it is Paused, new decodes wait behind the
+`N new` pill and nothing moves; they come in when you leave the list, or when you press the pill. Only a fresh
+read of the whole list, after a lost connection, shows everything at once. The pill counts
 rows (stacks), not decodes: one beacon heard five times while you were away is `1 new`, and its
 tooltip says how many decodes are waiting. In the list, ↑ / ↓ move the cursor, → expands the stack
 under it and ← collapses it (on an earlier row, ← collapses its stack and returns to it); where there
@@ -1045,7 +1048,7 @@ older core) shows as before.
   so the number on the last line can grow as you scroll. When folded lines leave the list short of the
   view, it loads the next page by itself: at most 10 pages in Activity, then **Load older**; page by
   page in Recordings, up to its usual limit. If a page fails, Recordings
-  waits for **Try again**; in Activity, scrolling on or **Load older** asks again.
+  waits for **Try again** and Activity for **Load older**.
 - Lines you opened stay open until the page reloads in Recordings, and until you change the search or
   the layout in Activity. The expanded **Cards** view of Activity does not fold them.
 

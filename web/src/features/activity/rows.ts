@@ -574,15 +574,18 @@ function groupBucket(t: number, now: number): string {
  * folded earlier rows (newest first), each keyed by its event so expanding never remounts the stack. A
  * group's label is worked out once per group (by its minute), not once per stack. With `folded` (the stacks
  * through ui/quiet-folds.ts) a run without a clear voice is one line, under the header of its newest stack.
+ * `groupedAt` keeps the groups of an earlier moment, under labels that stay true.
  */
 export function stackEntries(
 	stacks: readonly ActivityStack[],
 	now: number,
 	expanded: ReadonlySet<string>,
 	folded?: readonly QuietEntry<ActivityStack>[],
+	groupedAt = now,
 ): ListEntry[] {
 	const out: ListEntry[] = []
-	const labelAt = groupLabels(now)
+	const labelAt = groupLabels(groupedAt)
+	const labelNow = groupedAt === now ? labelAt : groupLabels(now)
 	const times = groupTimes(
 		stacks.map(s => s.latest),
 		now,
@@ -600,13 +603,13 @@ export function stackEntries(
 		}))
 	for (const e of shown) {
 		const time = times[e.index] as number
-		const bucket = groupBucket(time, now)
+		const bucket = groupBucket(time, groupedAt)
 		if (bucket !== lastBucket) {
 			lastBucket = bucket
 			const label = labelAt(time)
 			if (label !== last) {
 				const at = e.type === "line" ? e.key : e.item.key
-				out.push({ type: "group", key: `g:${at}`, label })
+				out.push({ type: "group", key: `g:${at}`, label: labelNow(time) })
 				last = label
 			}
 		}

@@ -272,7 +272,11 @@ function Channels({
 		if (shownKey.current === searchKey) return
 		shownKey.current = searchKey
 		toTop()
-	}, [searchKey, toTop])
+		// a list too short to scroll would never say it is back at the top
+		setScrolled(false)
+		hold.current.scrolled = false
+		channels.setHolding(hold.current.pointer || hold.current.keyboard)
+	}, [searchKey, toTop, channels])
 	// open on the chosen channel
 	const revealed = useRef(false)
 	useEffect(() => {
@@ -289,6 +293,12 @@ function Channels({
 	}, [chosen, answered, index, items])
 
 	const box = useRef<HTMLDivElement>(null)
+	// a list taken away (a search without a result) leaves nobody in it, and nothing says so
+	useEffect(() => {
+		const h = hold.current
+		if (box.current === null && (h.pointer || h.keyboard || h.scrolled))
+			held({ pointer: false, keyboard: false, scrolled: false })
+	})
 	const focusNext = useRef(false)
 	useEffect(() => {
 		if (!focusNext.current) return

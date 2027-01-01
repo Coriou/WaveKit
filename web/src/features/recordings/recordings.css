@@ -177,7 +177,7 @@
 	.wkr-newpill {
 		position: absolute;
 		z-index: 3;
-		top: 8px;
+		top: 2px; /* over the day label, clear of the first row */
 		left: 50%;
 		transform: translateX(-50%);
 		height: var(--wk-h-sm);

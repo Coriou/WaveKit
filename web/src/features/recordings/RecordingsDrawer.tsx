@@ -7,8 +7,8 @@ import "./recordings.css"
 // with Undo) and one channel link) and the storage footer. Details pushes the Transmission view in place of the
 // list; Back returns to the same search, scroll and open row. Playback is the app's one player (services.playback, its dock
 // the only transport): the row disc toggles it, the open row's waveform seeks it, the playing row is marked.
-// The list follows the catalogue's `recordings` socket notices; arrivals hold while it is scrolled or playing
-// from it ("N new"). Copies (the same audio heard again on another frequency) are listed with a "copy" chip that
+// The list follows the catalogue's `recordings` socket notices; arrivals hold while someone is in it, it is
+// scrolled or playing from it ("N new"). Copies (the same audio heard again on another frequency) are listed with a "copy" chip that
 // opens their original; the footer's Hide copies leaves them out. Names, notes, trim, transcripts, IQ captures and Opus downloads wait for the core
 // (CORE-GAPS "Recordings").
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -38,6 +38,7 @@ import {
 } from "../../ui/Panel.tsx"
 import { panelView } from "../../ui/panel-state.ts"
 import type { PanelNoticeKind } from "../../ui/panel-state.ts"
+import { useListHold } from "../../ui/list-hold.ts"
 import { QuietFoldLine } from "../../ui/QuietFoldLine.tsx"
 import {
 	isQuietLine,
@@ -557,7 +558,21 @@ function List({
 		[openId, cursorId, focusedId, playingId, display], // the days follow the time setting
 	)
 	const quietOpen = useStore(recordingsUi, s => s.quietOpen)
-	const quiet = useQuietFolds(visible, quietRules, quietOpen, setQuietOpen)
+	const searchKey = useStore(recordings, s => s.key)
+	const hold = useListHold(
+		useCallback(on => recordings.setHolding(on), [recordings]),
+		searchKey,
+		visible.length === 0,
+		() => (scroller.current?.scrollTop ?? 0) > HOLD_PX,
+		playing,
+	)
+	const quiet = useQuietFolds(
+		visible,
+		quietRules,
+		quietOpen,
+		setQuietOpen,
+		hold,
+	)
 	const setLine = quiet.setOpen
 	const toggleLine = useCallback(
 		(key: string) => {
@@ -599,7 +614,6 @@ function List({
 		}
 		return out
 	}, [tabId, focusedId, rowIndex])
-	const searchKey = useStore(recordings, s => s.key)
 	const virtual = useVirtualRows({
 		keys,
 		keep,
@@ -611,17 +625,13 @@ function List({
 			if (e.type === "quiet") return QUIET_LINE_PX
 			return e.item.id === openId ? OPEN_PX : ROW_PX
 		},
-		onScroll: el => recordings.setHolding(el.scrollTop > HOLD_PX || playing),
+		onScroll: el => hold.set("scrolled", el.scrollTop > HOLD_PX),
 		onNearEnd: () => {
 			if (asksForMore(recordings.get())) void recordings.loadMore()
 		},
 	})
 	const { scroller, measure, win, viewport } = virtual
-	// something playing holds arrivals too: its row does not move under the ear
-	useEffect(() => {
-		const top = scroller.current?.scrollTop ?? 0
-		recordings.setHolding(top > HOLD_PX || playing)
-	}, [playing, recordings, scroller])
+
 	// a new search starts at the top; the same search opened again is where it was left
 	const toTopOf = virtual.toTop
 	const shownKey = useRef(searchKey)
@@ -629,9 +639,7 @@ function List({
 		if (shownKey.current === searchKey) return
 		shownKey.current = searchKey
 		toTopOf()
-		// the old list's scroll held arrivals; a short new list may never scroll to release them
-		recordings.setHolding(playing)
-	}, [searchKey, toTopOf, recordings, playing])
+	}, [searchKey, toTopOf])
 	// a keyboard move focuses the row it lands on (mounted: it is the tab stop, kept)
 	const focusNext = useRef<string | null>(null)
 	useEffect(() => {
@@ -846,7 +854,7 @@ function List({
 					/>
 				)
 			) : (
-				<div className="wkr-listwrap">
+				<div className="wkr-listwrap" {...hold.bind}>
 					{heldNew > 0 && (
 						<button
 							type="button"
@@ -855,7 +863,7 @@ function List({
 							onClick={() => {
 								recordings.release()
 								virtual.toTop()
-								recordings.setHolding(playing)
+								hold.set("scrolled", false)
 							}}
 						>
 							↑ {countText(heldNew)} new
@@ -869,7 +877,6 @@ function List({
 						aria-busy={view.progress || undefined}
 						onScroll={virtual.onScroll}
 						onKeyDown={onKeyDown}
-						{...quiet.hold}
 						onPointerDown={() => setKb(false)}
 						onFocus={e => {
 							const row = (e.target as HTMLElement).closest<HTMLElement>(

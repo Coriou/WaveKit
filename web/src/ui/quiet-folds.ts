@@ -4,8 +4,9 @@
 // quiet row stays a row. The line counts the whole run, and a row in use (open, playing, under the cursor) is
 // drawn right below it. While the pointer or the focus is in the list, no row it draws folds away. Nothing is
 // taken out of the data: counts, the play queue and paging keep working on every row.
-import { useCallback, useMemo, useRef, useState } from "react"
-import type { FocusEvent } from "react"
+import { useCallback, useMemo, useRef } from "react"
+
+import type { ListHold } from "./list-hold.ts"
 
 /** One line for a run of quiet rows. */
 export interface QuietLine<T> {
@@ -155,40 +156,27 @@ export interface QuietFolds<T> {
 	entries: readonly QuietEntry<T>[]
 	/** Opens or closes a line (null: the other way). */
 	setOpen: (key: string, open: boolean | null) => void
-	/** For the list's element: while the pointer or the focus is in it, no row it draws folds away. */
-	hold: {
-		onPointerEnter: () => void
-		onPointerLeave: () => void
-		onFocus: () => void
-		onBlur: (e: FocusEvent<HTMLElement>) => void
-	}
 }
 
-/** foldQuiet kept over a live list. `rules` must be memoised; `opened` is the list's own state. */
+/**
+ * foldQuiet kept over a live list. `rules` must be memoised; `opened` is the list's own state. While the
+ * pointer or the focus is in the list (`hold`), no row it draws folds away.
+ */
 export function useQuietFolds<T>(
 	items: readonly T[],
 	rules: QuietFoldRules<T>,
 	opened: ReadonlySet<string>,
 	setOpened: (next: ReadonlySet<string>) => void,
+	hold: Pick<ListHold, "inside" | "left">,
 ): QuietFolds<T> {
 	const memory = useRef<QuietMemory>(NOTHING)
-	const inside = useRef({ pointer: false, focus: false })
-	const [left, setLeft] = useState(0)
+	const { inside, left } = hold
 	const entries = useMemo(() => {
 		void left // the pointer and the focus left: what they held folds
-		// an empty list takes its element away: the pointer and the focus leave without saying so
-		if (items.length === 0) inside.current = { pointer: false, focus: false }
-		const { pointer, focus } = inside.current
-		const out = foldQuiet(
-			items,
-			rules,
-			opened,
-			memory.current,
-			pointer || focus,
-		)
+		const out = foldQuiet(items, rules, opened, memory.current, inside())
 		memory.current = out.memory
 		return out.entries
-	}, [items, rules, opened, left])
+	}, [items, rules, opened, inside, left])
 	const setOpen = useCallback(
 		(key: string, want: boolean | null) => {
 			const line = entries.find(e => e.type === "line" && e.key === key)
@@ -210,19 +198,5 @@ export function useQuietFolds<T>(
 		},
 		[entries, opened, rules, setOpened],
 	)
-	const hold = useMemo(() => {
-		const set = (part: "pointer" | "focus", on: boolean) => {
-			inside.current[part] = on
-			if (!inside.current.pointer && !inside.current.focus) setLeft(n => n + 1)
-		}
-		return {
-			onPointerEnter: () => set("pointer", true),
-			onPointerLeave: () => set("pointer", false),
-			onFocus: () => set("focus", true),
-			onBlur: (e: FocusEvent<HTMLElement>) => {
-				if (!e.currentTarget.contains(e.relatedTarget)) set("focus", false)
-			},
-		}
-	}, [])
-	return { entries, setOpen, hold }
+	return { entries, setOpen }
 }

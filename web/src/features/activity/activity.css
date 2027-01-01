@@ -528,7 +528,7 @@
 	.wka-newpill {
 		position: absolute;
 		z-index: 2;
-		top: 8px;
+		top: 2px; /* over the first time label, clear of the first row */
 		left: 50%;
 		transform: translateX(-50%);
 		height: var(--wk-h-sm);

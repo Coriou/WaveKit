@@ -12,8 +12,9 @@
  *   FEED_BUSY_MS), `ready`, `error` (a read failed or ran past its timeout, FEED_STALL_MS), with an
  *   automatic retry on a backoff (FEED_RETRY_MS) and `retry()` for the Try again button. Rows already
  *   read stay through an error, with `asOf`, the time of the last good answer.
- * - While the list is held (scrolled away from the top, or something in it is playing), a refresh only
- *   counts what is new (`heldNew`); `release()` merges it.
+ * - While the list is held (ui/list-hold.ts says why), a refresh changes no row shown: each one is merged
+ *   out of sight exactly as it would have been shown, with a count of what is new (`heldNew`), and
+ *   `release()` shows the result.
  */
 import type { ApiError } from "./api-client.ts"
 import { errorMessage } from "./api-client.ts"
@@ -165,6 +166,14 @@ export function countNew<T>(
 	return n
 }
 
+/** The rows read so far and where paging goes on: what is shown, or what a held list will show. */
+interface FeedWindow<T> {
+	items: readonly T[]
+	nextCursor: string | null
+	capped: boolean
+	pageError: string | null
+}
+
 const isAbort = (error: unknown) =>
 	error instanceof DOMException && error.name === "AbortError"
 
@@ -185,8 +194,8 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 	private failures = 0
 	private inflight: Promise<void> | null = null
 	private again = false
-	/** The newest head read while holding, merged on release. */
-	private held: FeedPage<T, M> | null = null
+	/** What the list would be without the hold: every read since it began, merged. Shown on release. */
+	private held: FeedWindow<T> | null = null
 	/** Head reads started so far: a page knows whether it was asked for after a local write landed. */
 	protected headReads = 0
 
@@ -311,9 +320,10 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 	/** The next (older) page, up to `maxItems` rows. Never rejects. */
 	async loadMore(): Promise<void> {
 		const s = this.get()
+		const cursor = s.nextCursor
 		if (
 			s.query === null ||
-			s.nextCursor === null ||
+			cursor === null ||
 			s.loadingMore ||
 			s.capped ||
 			!s.answered ||
@@ -325,39 +335,24 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 		this.moreAbort = abort
 		this.update(v => ({ ...v, loadingMore: true }))
 		try {
-			const page = await this.fetchPage(s.query, s.nextCursor, abort.signal)
+			const page = await this.fetchPage(s.query, cursor, abort.signal)
 			if (generation !== this.generation) return
-			this.update(v => {
-				// A released head can replace the whole window while this page
-				// loads. Its new cursor must fill the gap before any older rows.
-				if (v.capped || v.nextCursor !== s.nextCursor)
-					return { ...v, loadingMore: false }
-				const ids = new Set(v.items.map(i => this.idOf(i)))
-				const added = page.items.filter(i => !ids.has(this.idOf(i)))
-				const items = [...v.items, ...added]
-				// cut at the window: the cursor pointed past the last row read, so it goes with the cut
-				const cut = items.length > this.maxItems
-				const nextCursor = cut ? null : page.nextCursor
-				return {
-					...v,
-					loadingMore: false,
-					pageError: null,
-					items: cut ? items.slice(0, this.maxItems) : items,
-					nextCursor,
-					capped: items.length >= this.maxItems && (cut || nextCursor !== null),
-				}
-			})
-		} catch (error) {
-			if (generation !== this.generation || isAbort(error)) return
+			if (this.held !== null)
+				this.held = this.withOlder(this.held, page, cursor)
 			this.update(v => ({
 				...v,
+				...this.withOlder(v, page, cursor),
 				loadingMore: false,
-				// A head read may have filled the window or moved the cursor meanwhile.
-				pageError:
-					v.capped || v.nextCursor !== s.nextCursor
-						? null
-						: errorMessage(error),
 			}))
+		} catch (error) {
+			if (generation !== this.generation || isAbort(error)) return
+			const pageError = errorMessage(error)
+			// A head read may have filled the window or moved the cursor meanwhile.
+			const owed = (w: FeedWindow<T>) => ({
+				pageError: !w.capped && w.nextCursor === cursor ? pageError : null,
+			})
+			if (this.held !== null) this.held = { ...this.held, ...owed(this.held) }
+			this.update(v => ({ ...v, loadingMore: false, ...owed(v) }))
 		} finally {
 			if (this.moreAbort === abort) this.moreAbort = null
 		}
@@ -370,15 +365,11 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 		if (!holding) this.release()
 	}
 
-	/** Merges what a held refresh read ("N new" clicked, or back at the top). */
+	/** Shows what the held refreshes read ("N new" clicked, or back at the top). */
 	release(): void {
-		const page = this.held
-		this.held = null
-		if (page === null) {
-			if (this.get().heldNew !== 0) this.update(s => ({ ...s, heldNew: 0 }))
-			return
-		}
-		this.applyHead(page)
+		const held = this.held
+		if (held !== null) this.showWindow(held)
+		else if (this.get().heldNew !== 0) this.update(s => ({ ...s, heldNew: 0 }))
 	}
 
 	/** The panel closed: nothing in flight, no timers; the rows stay for the next open. */
@@ -454,29 +445,34 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 			if (generation !== this.generation) return
 			this.failures = 0
 			this.clearBusy()
-			if (this.get().holding && this.get().items.length > 0) {
-				this.held = page
-				this.update(s => ({
-					...s,
-					status: "ready",
-					busy: false,
-					error: null,
-					errorCode: null,
-					errorStatus: null,
-					asOf: this.now(),
-					meta: page.meta,
-					answered: true,
-					retrying: false,
-					heldNew: countNew(
-						s.items,
-						page.items,
-						i => this.idOf(i),
-						(a, b) => this.compare(a, b),
-					),
-				}))
+			const s = this.get()
+			const next = this.withHead(this.held ?? s, page)
+			const answer = {
+				status: "ready" as const,
+				busy: false,
+				retrying: false,
+				error: null,
+				errorCode: null,
+				errorStatus: null,
+				asOf: this.now(),
+				meta: page.meta,
+				answered: true,
+			}
+			if (!s.holding || s.items.length === 0) {
+				this.showWindow(next, answer)
 				return
 			}
-			this.applyHead(page)
+			this.held = next
+			this.update(v => ({
+				...v,
+				...answer,
+				heldNew: countNew(
+					v.items,
+					next.items,
+					i => this.idOf(i),
+					(a, b) => this.compare(a, b),
+				),
+			}))
 		} catch (error) {
 			if (generation !== this.generation || isAbort(error)) return
 			this.clearBusy()
@@ -522,41 +518,72 @@ export abstract class PagedFeed<T, Q, M> extends Store<
 		)
 	}
 
-	private applyHead(page: FeedPage<T, M>): void {
-		this.update(s => {
-			const merged = mergeHead(
-				s.items,
-				page.items,
-				page.nextCursor === null,
-				i => this.idOf(i),
-				(a, b) => this.compare(a, b),
-			)
-			// older pages already read (the head joined them) page on from where they ended; a cut at the
-			// window drops the cursor, which pointed past the rows cut
-			const pagedPast = merged.length > page.items.length
-			const cut = merged.length > this.maxItems
-			const nextCursor = cut ? null : pagedPast ? s.nextCursor : page.nextCursor
-			const capped =
-				merged.length >= this.maxItems && (cut || nextCursor !== null)
-			return {
-				...s,
-				status: "ready",
-				busy: false,
-				retrying: false,
-				items: cut ? merged.slice(0, this.maxItems) : merged,
-				nextCursor,
-				// A full window reads no older page, so a failed one is no longer owed.
-				pageError: !capped && nextCursor === s.nextCursor ? s.pageError : null,
-				capped,
-				error: null,
-				errorCode: null,
-				errorStatus: null,
-				asOf: this.now(),
-				meta: page.meta,
-				heldNew: 0,
-				answered: true,
-			}
-		})
+	/** `w` after a fresh head. */
+	private withHead(w: FeedWindow<T>, page: FeedPage<T, M>): FeedWindow<T> {
+		const merged = mergeHead(
+			w.items,
+			page.items,
+			page.nextCursor === null,
+			i => this.idOf(i),
+			(a, b) => this.compare(a, b),
+		)
+		// older pages already read (the head joined them) page on from where they ended; a cut at the
+		// window drops the cursor, which pointed past the rows cut
+		const pagedPast = merged.length > page.items.length
+		// rows were cut below the last one and no cursor leads to them: with room again, page from the head
+		const lost = pagedPast && w.capped && w.nextCursor === null
+		if (lost && merged.length < this.maxItems)
+			return this.cutWindow(page.items, page.nextCursor)
+		const next = this.cutWindow(
+			merged,
+			pagedPast ? w.nextCursor : page.nextCursor,
+			lost,
+		)
+		// a failed older page is still owed while paging goes on from the same place
+		if (!next.capped && next.nextCursor === w.nextCursor)
+			next.pageError = w.pageError
+		return next
+	}
+
+	/** `w` with the page read after `cursor`; `w` itself when it no longer ends there (a head replaced it). */
+	private withOlder<W extends FeedWindow<T>>(
+		w: W,
+		page: FeedPage<T, M>,
+		cursor: string,
+	): W | FeedWindow<T> {
+		if (w.capped || w.nextCursor !== cursor) return w
+		const ids = new Set(w.items.map(i => this.idOf(i)))
+		const added = page.items.filter(i => !ids.has(this.idOf(i)))
+		return this.cutWindow([...w.items, ...added], page.nextCursor)
+	}
+
+	/** At most `maxItems` rows; a cut (`lost`: an earlier one) drops the cursor: it pointed past the last row read. */
+	private cutWindow(
+		items: readonly T[],
+		cursor: string | null,
+		lost = false,
+	): FeedWindow<T> {
+		const cut = lost || items.length > this.maxItems
+		const nextCursor = cut ? null : cursor
+		return {
+			items: cut ? items.slice(0, this.maxItems) : items,
+			nextCursor,
+			capped: items.length >= this.maxItems && (cut || nextCursor !== null),
+			pageError: null,
+		}
+	}
+
+	private showWindow(
+		w: FeedWindow<T>,
+		answer: Partial<PagedFeedState<T, Q, M>> = {},
+	): void {
+		this.held = null
+		this.update(s => ({
+			...s,
+			...answer,
+			...w,
+			heldNew: 0,
+		}))
 	}
 
 	private clearBusy(): void {
