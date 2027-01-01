@@ -876,6 +876,15 @@ already on.
 
 ### Scanner observations
 
+During an upgrade, the core logs **Preparing scanner history**. If the
+Scanner drawer shows this message, the backup has stalled. You can listen.
+Wait for **Scanner history is ready** and restart to enable saving.
+
+If Scanner says some history is missing, earlier recordings are protected.
+Check the recovered discoveries and mark anything you want to keep. Choose
+**Accept recovered history and resume cleanup** only when you are ready
+for automatic cleanup to remove older files. See [recovering history](SCANNER.md#recovering-history).
+
 Hit rows show the latest observation duration: milliseconds below one second,
 or **under 1 ms** for shorter observations. An operator label takes priority over
 a matching saved frequency name in both tabs; proof remains visible below it.

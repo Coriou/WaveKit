@@ -1001,6 +1001,12 @@ it("protects originals while a private backup stalls and again when the next sta
 		expect((await http(api, "GET", "/api/spectrum", token)).status).toBe(200)
 		expect(await originals()).toEqual(before)
 		if (outcome === "pending") {
+			expect(
+				await http(api, "GET", "/api/activity/status", token),
+			).toMatchObject({
+				status: 503,
+				body: { message: expect.stringContaining("Preparing scanner history") },
+			})
 			core.child.kill("SIGKILL")
 			await core.exited
 		} else expect(await stop(core)).toBe(0)
@@ -1109,3 +1115,129 @@ it("keeps Activity and listening live when a journal read stalls before migratio
 	expect(await stop(core)).toBe(0)
 	expect(await tree(scanner)).toEqual(before)
 }, 60000)
+
+it.each(["complete", "stop"] as const)(
+	"slow migration can %s in the same process",
+	async mode => {
+		const upstream = await fakeRtlTcp()
+		const root = await mkdtemp(join(tmpdir(), "wk-slow-"))
+		roots.push(root)
+		const state = join(root, "state")
+		const scanner = join(state, "scanner")
+		await mkdir(scanner, { recursive: true })
+		const marker = join(scanner, "state-format.json")
+		const old = JSON.stringify({ ...current, revision: 0 })
+		await writeFile(marker, old)
+		await writeFile(join(scanner, "jobs.json"), '{"version":1,"jobs":[]}')
+		const preload = join(root, "slow.mjs")
+		await writeFile(
+			preload,
+			`
+ import fs from "node:fs/promises"
+ import {syncBuiltinESMExports} from "node:module"
+ const open=fs.open
+ fs.open=async(path,...args)=>{
+  const handle=await open(path,...args)
+  if(String(path).endsWith("/.building/jobs.json")){
+   const sync=handle.sync.bind(handle)
+   handle.sync=async()=>{
+    await new Promise(resolve=>setTimeout(resolve,5600))
+    if(${mode === "stop"}) process.kill(process.pid,"SIGTERM")
+    await new Promise(resolve=>setTimeout(resolve,100))
+    await sync()
+   }
+  }
+  return handle
+ }
+ syncBuiltinESMExports()
+ `,
+		)
+		const storage = await PrivateAccessStorage.open({
+			directory: join(root, "private"),
+			mode: "provision",
+			ownership: "single-host-pid-namespace",
+		})
+		const token = storage.useMachineCredential(value => value)
+		await storage.close()
+		const boot = bootCore(root, upstream.port, state, {
+			enabled: true,
+			protectedMode: true,
+			preload,
+		})
+		if (mode === "stop") {
+			await expect(boot).rejects.toThrow("exited before startup completed")
+			expect(children.at(-1)?.exitCode).toBe(0)
+			expect(await readFile(marker, "utf8")).toBe(old)
+			expect(upstream.connections()).toBe(0)
+			return
+		}
+		const { core, api } = await boot
+		expect(await http(api, "GET", "/api/scanner", token)).toMatchObject({
+			body: { stateBackup: { outcome: "taken" } },
+		})
+		expect(core.stdout()).toContain("Preparing scanner history")
+		expect(await http(api, "GET", "/api/activity/status", token)).toMatchObject(
+			{
+				status: 200,
+				body: { enabled: true },
+			},
+		)
+		expect(
+			(
+				await http(api, "PATCH", "/api/scanner/settings", token, {
+					cpuBudgetCores: 1.25,
+				})
+			).status,
+		).toBe(200)
+		expect((await http(api, "GET", "/api/recordings", token)).status).toBe(200)
+		expect(await stop(core)).toBe(0)
+	},
+	30000,
+)
+
+it("stops a recovery inventory before publishing after shutdown", async () => {
+	const upstream = await fakeRtlTcp()
+	const root = await mkdtemp(join(tmpdir(), "wk-recovery-stop-"))
+	roots.push(root)
+	const state = join(root, "state")
+	const scanner = join(state, "scanner")
+	await mkdir(join(scanner, "recordings", "dv", "d_previous"), {
+		recursive: true,
+	})
+	await writeFile(join(scanner, "state-format.json"), JSON.stringify(current))
+	const preload = join(root, "cancel.mjs")
+	await writeFile(
+		preload,
+		`
+	import fs from "node:fs/promises"
+	import {syncBuiltinESMExports} from "node:module"
+	const read=fs.readdir
+	fs.readdir=async(path,...args)=>{
+		const result=await read(path,...args)
+		if(String(path).endsWith("/dv/d_previous")){
+			process.kill(process.pid,"SIGTERM")
+			await new Promise(resolve=>setTimeout(resolve,150))
+		}
+		return result
+	}
+	syncBuiltinESMExports()
+	`,
+	)
+	const storage = await PrivateAccessStorage.open({
+		directory: join(root, "private"),
+		mode: "provision",
+		ownership: "single-host-pid-namespace",
+	})
+	await storage.close()
+	await expect(
+		bootCore(root, upstream.port, state, {
+			enabled: true,
+			protectedMode: true,
+			preload,
+		}),
+	).rejects.toThrow("exited before startup completed")
+	expect(children.at(-1)?.exitCode).toBe(0)
+	await expect(
+		readFile(join(scanner, ".history-recovery", "hold.json")),
+	).rejects.toMatchObject({ code: "ENOENT" })
+}, 30000)

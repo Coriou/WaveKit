@@ -556,7 +556,11 @@ export class ApiServer {
 					return reply.code(503).send({
 						error: "Service Unavailable",
 						code: stateIssue,
-						message: STATE_ISSUES[stateIssue],
+						message:
+							stateIssue === "state-marker-unavailable" &&
+							this.scanner?.status().stateBackup?.outcome === "pending"
+								? "Preparing scanner history. You can listen while the backup finishes. Restart afterwards to enable saving."
+								: STATE_ISSUES[stateIssue],
 					})
 				}
 			})

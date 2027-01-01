@@ -2266,7 +2266,14 @@ export class ScannerService extends EventEmitter {
 			)
 			if (backup.kind === "pending" || backup.kind === "skipped")
 				this.stateIssue = "state-marker-unavailable"
+			if (backup.kind === "pending")
+				void this.stateBackupSettled()
+					.then(() => this.emitStatus(true))
+					.catch((err: unknown) =>
+						this.log.warn({ err }, "Could not report scanner backup completion"),
+					)
 		}
+		this.stateIssue ??= await this.persistence.secureHistory(this.reading.signal)
 		if (this.stateIssue) {
 			await this.trialMemory.load()
 			// No job starts, leases, timers, recovery or recording listeners. Spectrum keeps its
@@ -2341,7 +2348,8 @@ export class ScannerService extends EventEmitter {
 		]
 		for (const lease of leases) this.persistedLeases.set(lease.sourceId, lease)
 		this.recordingRecoveryHealthy =
-			this.stateLoaded && loaded.recoveryHealth === "healthy"
+			this.stateLoaded && this.persistence.recoveryHealth() === "healthy"
+		this.evidence.recovery = this.persistence.recovery
 		const publicSnapshot = {
 			discoveries: loaded.discoveries,
 			observations: loaded.observations,
@@ -2827,6 +2835,9 @@ export class ScannerService extends EventEmitter {
 			enabled: s.enabled,
 			...(this.stateIssue ? { stateIssue: this.stateIssue } : {}),
 			...(this.persistence.retentionPaused ? { retentionPaused: true } : {}),
+			...(this.persistence.recovery
+				? { historyRecovery: this.persistence.recovery.data.generation }
+				: {}),
 			channelizerAvailable: false,
 			engines,
 			budgets: {
@@ -2880,9 +2891,33 @@ export class ScannerService extends EventEmitter {
 	}
 
 	async patchSettings(
-		patch: RuntimeSettingsOverrides,
+		patch: RuntimeSettingsOverrides | { acceptRecoveredHistory: string },
 	): Promise<ScannerSettingsView> {
 		if (!this.configLoaded) throw this.stateUnavailable()
+		if ("acceptRecoveredHistory" in patch) {
+			if (
+				Object.keys(patch).length !== 1 ||
+				!this.stateLoaded ||
+				this.persistence.recovery?.data.generation !==
+					patch.acceptRecoveredHistory
+			)
+				throw new ScannerApiError(
+					"Scanner history has changed. Refresh and check it again.",
+					"SCANNER_STATE_UNAVAILABLE",
+					409,
+				)
+			try {
+				await this.persistence.acceptHistory(
+					patch.acceptRecoveredHistory,
+					this.store,
+				)
+				this.evidence.recovery = null
+			} catch {
+				throw this.stateUnavailable()
+			}
+			this.emitStatus(true)
+			return this.settingsView()
+		}
 		let next: RuntimeSettingsOverrides
 		try {
 			next = applySettingsPatch(this.overrides, patch)

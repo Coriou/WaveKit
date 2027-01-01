@@ -1405,6 +1405,8 @@ export interface ScannerStateBackupStatus {
 export interface ScannerStatus {
 	/** Saved storage limits could not be read. Automatic expiry and quota eviction are suspended. */
 	retentionPaused?: true
+	/** Opaque incident id. Earlier recordings are protected until history is recovered or accepted. */
+	historyRecovery?: string
 	stateIssue?: "state-too-new" | "state-marker-unavailable" | "state-unreadable"
 	/** The wideband analog recorder's sessions and decisions. Absent on older cores. */
 	recorder?: ScannerRecorderStatus | undefined

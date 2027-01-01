@@ -10,6 +10,7 @@ import { checkItemBytes, rowValidator } from "./snapshot-reader.js"
 
 export type SnapshotParts = Omit<StoreSnapshot, "discoveries" | "observations">
 export interface SnapshotHead {
+	recovered?: true
 	lastSeq: number
 	savedAt: string
 	corrections?: string[]
@@ -94,6 +95,7 @@ export function* snapshotChunks(
 			"SCANNER_PERSIST_FAILED",
 		)
 	yield `{"version":${SCANNER_STATE_FILE_VERSION},"lastSeq":${h.lastSeq},"savedAt":${encode(h.savedAt)}`
+	if (h.recovered) yield ',"recovered":true'
 	for (const key of [
 		"discoveries",
 		"observations",

@@ -11,7 +11,8 @@
  * Earlier builds' partials cannot prove this ordering. Leave those unverified in place.
  * Only noteCleanLoad retires backups. A retirement is durable before recursive removal.
  *
- * Files under `recordings/`, `captures/` and `iq-captures/` are hard links (finished files are
+ * Published scanner evidence and files under `recordings/`, `captures/` and `iq-captures/`
+ * are hard links (finished files are
  * renamed into place, removed by unlink, never rewritten; staging `.tmp` paths excepted), everything
  * else is copied with a copy-on-write clone where the file system supports
  * one (APFS, btrfs, XFS reflink), else a plain copy: the journal is appended to and truncated in
@@ -38,7 +39,6 @@ import {
 	writeFile,
 } from "node:fs/promises"
 import { dirname, join, resolve, sep } from "node:path"
-import { setTimeout as delay } from "node:timers/promises"
 import { z } from "zod"
 import { RECORDING_KEEPS_FILE_NAME } from "@wavekit/api-types"
 import type { ScannerStateBackupStatus } from "@wavekit/api-types"
@@ -78,7 +78,7 @@ export { SCANNER_STATE_FILE_VERSION } from "./state-versions.js"
  * Bump before changing ANY stored format under the state root, including non-scanner
  * stores. See tests/unit/repo/state-formats.test.ts and docs/engineering/scanner-rules.md.
  */
-export const SCANNER_STATE_REVISION = 2
+export const SCANNER_STATE_REVISION = 4
 
 /**
  * Free space the backup must leave on the volume: 2 GiB = 2048 MiB x 1,048,576 B, the scanner's
@@ -167,6 +167,7 @@ export interface StateFormat {
 	fileVersion: number
 	heldJournalFormat: number
 	revision: number
+	prunedThrough?: number | undefined
 }
 
 export const CURRENT_SCANNER_STATE_FORMAT: StateFormat = {
@@ -175,10 +176,13 @@ export const CURRENT_SCANNER_STATE_FORMAT: StateFormat = {
 	revision: SCANNER_STATE_REVISION,
 }
 
-const FormatSchema = z.object({
+const CompatibilitySchema = z.object({
 	fileVersion: z.number().int().min(0).max(1_000_000),
 	heldJournalFormat: z.number().int().min(0).max(1_000_000),
 	revision: z.number().int().min(0).max(1_000_000),
+})
+const FormatSchema = CompatibilitySchema.extend({
+	prunedThrough: z.number().int().nonnegative().safe().optional(),
 })
 
 /** `f<fileVersion>-h<heldJournalFormat>-r<revision>`; validated integers only, never raw input. */
@@ -274,6 +278,9 @@ export interface StatFsLike {
 export interface PreMigrationBackupOptions {
 	/** Process startup must not admit writers unless the marker is durable. */
 	requireMarker?: boolean
+	/** Stop between operations and drain outstanding I/O before releasing ownership. */
+	signal?: AbortSignal
+	progress?: () => void
 	protectedMode?: boolean
 	/** The scanner state directory. */
 	dir: string
@@ -333,10 +340,14 @@ async function readDiskFormat(dir: string): Promise<DiskFormat> {
 		return { kind: "unreadable" }
 	}
 	try {
-		const parsed = FormatSchema.safeParse(JSON.parse(text))
-		return parsed.success
-			? { kind: "format", format: parsed.data }
-			: { kind: "unknown" }
+		const raw: unknown = JSON.parse(text)
+		const parsed = FormatSchema.safeParse(raw)
+		if (parsed.success) return { kind: "format", format: parsed.data }
+		// An invalid watermark must not hide a newer format or be overwritten.
+		const version = CompatibilitySchema.safeParse(raw)
+		if (!version.success) return { kind: "unknown" }
+		const disk = { kind: "format" as const, format: version.data }
+		return isNewer(disk) ? disk : { kind: "unreadable" }
 	} catch {
 		return { kind: "unknown" }
 	}
@@ -401,6 +412,14 @@ const WRITE_ONCE_TREES = ["recordings", "captures", IQ_CAPTURE_DIR]
 
 function writtenOnce(rel: string): boolean {
 	const parts = rel.split(sep)
+	// EvidenceStore syncs each new IQ file, sidecar or replacement PSD before
+	// renaming it into place. A later write never modifies the linked inode.
+	if (parts[0] === "evidence")
+		return (
+			parts.length === 3 &&
+			!!parts[1]?.startsWith("d_") &&
+			/^(?:psd\.json|iq-\d+\.(?:cu8|json))$/.test(parts[2]!)
+		)
 	if (!WRITE_ONCE_TREES.includes(parts[0] ?? "")) return false
 	// Staging (`.tmp/` folders, `*.tmp` files) may still be written in place.
 	return !parts.some(p => p === ".tmp" || p.endsWith(".tmp"))
@@ -423,6 +442,7 @@ async function planTree(opts: PreMigrationBackupOptions): Promise<Plan> {
 	const plan: Plan = { files: [], dirs: [], copyBytes: 0, overflow: false }
 	const stack: string[] = [""]
 	while (stack.length > 0) {
+		opts.progress?.()
 		const rel = stack.pop() ?? ""
 		const entries = await readdir(join(root, rel), { withFileTypes: true })
 		const iq =
@@ -475,6 +495,7 @@ async function planTree(opts: PreMigrationBackupOptions): Promise<Plan> {
 	}
 	const copied = plan.files.filter(f => !f.hardLink)
 	await forEachLimited(copied, BACKUP_IO_CONCURRENCY, async f => {
+		opts.progress?.()
 		f.size = (await lstat(join(root, f.rel))).size
 	})
 	for (const f of copied) plan.copyBytes += f.size
@@ -635,17 +656,32 @@ function taken({ name, receipt: r }: Backup): StateBackupTaken {
 	}
 }
 
-/** Cover the entire check with the listening deadline, including inventory and staging. */
+/** The deadline bounds inactivity, not the size of the store. A stalled disk still permits listening. */
 export async function prepareStateForStartup(
 	opts: PreMigrationBackupOptions,
-	waitMs = 5000,
+	waitMs = 10_000,
 ): Promise<StateBackupOutcome> {
 	const pending: StateBackupPending = {
 		kind: "pending",
 		fromFormat: "unknown",
 		toFormat: formatLabel(opts.format ?? CURRENT_SCANNER_STATE_FORMAT),
 	}
-	const completion = prepare(opts, pending).catch(
+	const idle = Promise.withResolvers<StateBackupPending>()
+	const deadline = Number.isFinite(waitMs)
+		? setTimeout(() => idle.resolve(pending), waitMs).unref()
+		: null
+	const progress = () => {
+		opts.signal?.throwIfAborted()
+		deadline?.refresh()
+	}
+	const notice = setTimeout(
+		() =>
+			opts.logger.info(
+				"Preparing scanner history. Listening and saving will start after the backup.",
+			),
+		5000,
+	).unref()
+	const completion = prepare({ ...opts, progress }, pending).catch(
 		(): StateBackupSkipped => ({
 			kind: "skipped",
 			reason: "copy-failed",
@@ -653,9 +689,13 @@ export async function prepareStateForStartup(
 			toFormat: pending.toFormat,
 		}),
 	)
-	if (!Number.isFinite(waitMs)) return completion
 	pending.completion = completion
-	return Promise.race([completion, delay(waitMs, pending, { ref: false })])
+	try {
+		return await Promise.race([completion, idle.promise])
+	} finally {
+		if (deadline) clearTimeout(deadline)
+		clearTimeout(notice)
+	}
 }
 
 // One startup writer. Reuse a single temporary name even when every process is
@@ -667,18 +707,71 @@ async function stageJson(file: string, data: unknown) {
 	return tmp
 }
 
-async function publishMarker(opts: PreMigrationBackupOptions, fresh = false) {
+export async function prunedThrough(dir: string) {
+	const disk = await readDiskFormat(dir)
+	if (disk.kind === "unreadable")
+		throw new WaveKitError(
+			"Cannot read scanner marker",
+			"STATE_MARKER_UNAVAILABLE",
+		)
+	return disk.kind === "format" ? (disk.format.prunedThrough ?? 0) : 0
+}
+
+/** One writer, on the journal queue. A visible rename is not proof of an earlier sync. */
+export async function requireSnapshot(
+	dir: string,
+	through: number,
+	owns: () => boolean,
+) {
+	if (!through) return
+	const disk = await readDiskFormat(dir)
+	if (
+		disk.kind !== "format" ||
+		formatLabel(disk.format) !== formatLabel(CURRENT_SCANNER_STATE_FORMAT) ||
+		!owns()
+	)
+		throw new WaveKitError(
+			"Cannot advance scanner marker",
+			"STATE_MARKER_UNAVAILABLE",
+		)
+	const file = join(dir, STATE_FORMAT_FILE)
+	if ((disk.format.prunedThrough ?? 0) < through) {
+		const tmp = await stageJson(file, {
+			...disk.format,
+			prunedThrough: through,
+		})
+		if (!owns())
+			throw new WaveKitError(
+				"Scanner ownership lost",
+				"STATE_MARKER_UNAVAILABLE",
+			)
+		await rename(tmp, file)
+	}
+	await defaultFsync(dir, "dir")
+}
+async function publishMarker(
+	opts: PreMigrationBackupOptions,
+	disk: DiskFormat,
+	fresh = false,
+) {
 	const dir = resolve(opts.dir)
 	const current = opts.format ?? CURRENT_SCANNER_STATE_FORMAT
 	if (opts.protectedMode) await mkdir(dir, { recursive: true, mode: 0o700 })
 	const file = join(dir, STATE_FORMAT_FILE)
-	const tmp = await stageJson(file, current)
+	opts.progress?.()
+	const watermark =
+		disk.kind === "format" ? disk.format.prunedThrough : undefined
+	const tmp = await stageJson(
+		file,
+		watermark ? { ...current, prunedThrough: watermark } : current,
+	)
 	// Check after syncing the temporary marker, immediately before replacement.
 	if (await readMarkerIssue(dir, current))
 		throw new WaveKitError(
 			"Cannot safely replace the state format marker",
 			"STATE_MARKER_UNAVAILABLE",
 		)
+	opts.progress?.()
 	await rename(tmp, file)
 	if (opts.requireMarker) {
 		// No store can populate a newly created path until every parent sync succeeds.
@@ -717,6 +810,7 @@ async function prepare(
 			: {}
 	const scratch = join(root, STAGE)
 	const publish = async (b: Backup): Promise<StateBackupTaken> => {
+		opts.progress?.()
 		const name = freeName(
 			inventory.names,
 			`pre-${b.receipt.fromFormat}.${b.receipt.takenAtMs}`,
@@ -750,7 +844,7 @@ async function prepare(
 		} else warning.unverified = true
 	}
 	if (kind === "empty" || fromFormat === toFormat) {
-		await publishMarker(opts, kind === "empty")
+		await publishMarker(opts, disk, kind === "empty")
 		return (
 			resumed ?? {
 				kind: "none",
@@ -768,7 +862,7 @@ async function prepare(
 		}
 		const staged = await stageBackup(opts, inventory, fromFormat, toFormat)
 		if ("kind" in staged) return { ...staged, ...warning }
-		await publishMarker(opts)
+		await publishMarker(opts, disk)
 		return await publish(staged)
 	} catch (err) {
 		log.warn({ err }, "Scanner state backup paused until restart")
@@ -838,6 +932,7 @@ async function stageBackup(
 	await mkdir(scratch, { mode: 0o700 })
 	if (keepsCopied) plan.dirs.push(BACKUP_OUTSIDE_DIR)
 	await forEachLimited(plan.dirs, BACKUP_IO_CONCURRENCY, async d => {
+		opts.progress?.()
 		await mkdir(join(scratch, d), { recursive: true })
 	})
 	if (keepsCopied && opts.keepsFile)
@@ -848,6 +943,7 @@ async function stageBackup(
 	let linkedFiles = 0
 	try {
 		await forEachLimited(plan.files, BACKUP_IO_CONCURRENCY, async f => {
+			opts.progress?.()
 			const src = join(dir, f.rel)
 			const dst = join(scratch, f.rel)
 			if (f.hardLink) {
@@ -873,6 +969,7 @@ async function stageBackup(
 			})
 		throw err
 	}
+	opts.progress?.()
 	const list = JSON.stringify(
 		plan.files.filter(f => f.hardLink).map(f => f.rel),
 	)
@@ -892,9 +989,10 @@ async function stageBackup(
 		linksSha256: createHash("sha256").update(list).digest("hex"),
 	}
 	await write(BACKUP_RECEIPT_FILE, JSON.stringify(receipt) + "\n")
-	await forEachLimited(plan.dirs, BACKUP_IO_CONCURRENCY, d =>
-		syncDirectory(opts, join(scratch, d)),
-	)
+	await forEachLimited(plan.dirs, BACKUP_IO_CONCURRENCY, d => {
+		opts.progress?.()
+		return syncDirectory(opts, join(scratch, d))
+	})
 	await syncDirectory(opts, scratch)
 	const name = freeName(
 		inventory.names,

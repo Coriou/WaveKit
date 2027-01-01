@@ -738,7 +738,13 @@ export const scannerRoutes: FastifyPluginAsync<ScannerRoutesOptions> = async (
 		},
 		async (request, reply) => {
 			try {
-				const patch = ScannerSettingsPatchSchema.parse(request.body)
+				const action = z
+					.object({ acceptRecoveredHistory: z.string().uuid() })
+					.strict()
+					.safeParse(request.body)
+				const patch = action.success
+					? action.data
+					: ScannerSettingsPatchSchema.parse(request.body)
 				return await scanner.patchSettings(patch)
 			} catch (err) {
 				return sendError(reply, err, ScannerSettingsPatchSchema)

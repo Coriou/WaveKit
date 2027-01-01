@@ -49,6 +49,7 @@ import type {
 import {
 	MAX_OPERATION_METADATA_BYTES,
 	MAX_RECOVERY_OPERATIONS,
+	MAX_STORED_OPERATIONS,
 	PreparedRecordingMetadataSchema,
 	RecordingBindingSchema,
 	RecordingIdentitySchema,
@@ -807,6 +808,8 @@ export interface AnalogOperationIo {
 	checkpoint(name: string, operationId: string): Promise<void>
 }
 interface Context {
+	retireFailed?: (err: unknown) => void
+	heldOperation?: (id: string) => boolean
 	root: string
 	adapter: AnalogMetadataAdapter
 	admits(id: string): boolean
@@ -2847,7 +2850,7 @@ export class AnalogOperations {
 		await this.safeDirectory(this.root, true)
 		const base = join(this.root, ".analog-operations")
 		await this.safeDirectory(base, true)
-		const all = await this.children(base, MAX_RECOVERY_OPERATIONS * 2)
+		const all = await this.children(base, MAX_STORED_OPERATIONS * 2)
 		// Cleanups run outside the lock: any listed entry may vanish from here on.
 		await this.checkpoint("inventory-listed", "")
 		const ids = new Map<string, Presence>()
@@ -2875,6 +2878,7 @@ export class AnalogOperations {
 				invalid = true
 				continue
 			}
+			if (this.context.heldOperation?.(id)) continue
 			const entry = presence(id)
 			if (name.startsWith(STAGING_PREFIX)) entry.staging = true
 			else if (name.endsWith(".cleanup")) entry.cleanup = true
@@ -2884,7 +2888,7 @@ export class AnalogOperations {
 		const published = [...ids.values()].filter(
 			entry => entry.cleanup || entry.folder,
 		).length
-		if (published > MAX_RECOVERY_OPERATIONS)
+		if (published > MAX_STORED_OPERATIONS)
 			throw coded("recovery-incomplete", "Operation inventory overflow")
 		return { ids, invalid, setAsidePresent }
 	}
@@ -3210,7 +3214,7 @@ export class AnalogOperations {
 					next,
 				)
 			else this.setAsideHeld = 0
-			if (next.intents.size > MAX_RECOVERY_OPERATIONS) next.unknown = true
+			if (next.intents.size > MAX_STORED_OPERATIONS) next.unknown = true
 		} catch {
 			next.unknown = true
 		}
@@ -3276,7 +3280,7 @@ export class AnalogOperations {
 		// Only a scan that changed some id's share counts (B2): a refused operation's settle
 		// (counts false) and an audit that found everything as it was never ask an early pass.
 		if (counts && changed) this.epoch++
-		if (this.inventory.intents.size > MAX_RECOVERY_OPERATIONS)
+		if (this.inventory.intents.size > MAX_STORED_OPERATIONS)
 			this.inventory.unknown = true
 	}
 	/**
@@ -4025,7 +4029,8 @@ export class AnalogOperations {
 		let removed = false
 		for (const name of names) {
 			const mark = copyMarkIdOf(name)
-			if (mark === null) continue
+			if (mark === null || this.context.heldOperation?.(mark.operationId))
+				continue
 			const path = join(dir, name)
 			if (!mark.temp && this.inventory.intents.has(mark.operationId)) {
 				let facts = await this.readCopyMark(path, mark.operationId)
@@ -4405,8 +4410,9 @@ export class AnalogOperations {
 			try {
 				await this.retire(intent, deleted, stillRetirable)
 			} catch (cause) {
-				if (!(cause instanceof ScannerApiError)) throw cause
-				skipped++
+				if (cause instanceof ScannerApiError) skipped++
+				else if (this.context.retireFailed) this.context.retireFailed(cause)
+				else throw cause
 			}
 		}
 		if (skipped > 0) this.context.keptSkipped?.(skipped)

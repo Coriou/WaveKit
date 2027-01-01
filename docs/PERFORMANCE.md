@@ -1552,3 +1552,44 @@ when the remaining symbols are exactly on time. The wideband scanner fills those
 with silence. The channel recorder marks them and writes only complete 10 ms blocks.
 The raw csdr mixer and filter also retain a short tail at EOF. The probe prints the
 actual counts before and after SoX so this loss can be distinguished from drift.
+
+### Passive gain advice on unsigned 8-bit IQ
+
+[Gain advice](API.md#passive-gain-advice) reads one I or Q byte every 256–767
+bytes on the existing data event. The jitter avoids sampling the same phase of
+a periodic signal. Each eligible source reuses a 256-bin histogram. At 2.4 Msps
+the average is about 9,400 byte reads per second. A metrics tick every five
+seconds counts occupied codes and the four sample ranges. Only a change in advice triggers a
+tuner update.
+
+Run the [offline sweep](../scripts/bench/gain-study.py) with
+`python3 -I scripts/bench/gain-study.py` and NumPy. It compares the same
+synthetic inputs at all 29 R820T gains. Of 2,175 validation cases, 36 met
+the severe clipping rule. Reducing the simulated gain by the available
+amount nearest 6 dB helped in all 36, by less than 1 dB in 16 of them.
+The rule missed 168 of 188 improvements of at least 1 dB. It deliberately
+favours fewer false alarms. No test of a narrow code distribution reliably
+distinguished low gain from a quiet input and converter noise. A separate
+quarter-rate carrier control rounds to both rails without clipping. It uses
+only four codes and fails the minimum spread of 32 codes per interval.
+
+The [cost trial](../scripts/bench/gain-advice.ts) compares the existing signal
+level check alone and with the sampler on the same synthetic 10 ms blocks.
+Its header gives the build and run commands. CPU is process time per signal
+second over seven alternating pairs of 600 unpaced signal seconds per arm,
+after warmup. Loop delay uses three paced pairs of two seconds per arm at
+1 ms resolution. Deltas are medians of paired differences. This isolates
+sampling and event dispatch and excludes the tuner, network and decoders.
+
+Measured on an Intel i5-1038NG7 Mac with Node 25.2.1, in percent of one core.
+
+| Msps | Level alone | With sampler | Added CPU | Added loop p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 2.048 | 0.0022% | 0.0103% | 0.0078% | −0.370 ms |
+| 2.400 | 0.0024% | 0.0099% | 0.0078% | +0.402 ms |
+
+Across both rates the delay differences ranged from −0.567 to +0.569 ms.
+In an earlier trial before the occupied-code check, one 2.048 Msps pair
+reached +2.003 ms. These short trials include scheduler noise and finish
+before the first metrics tick. They cannot establish a worst case or
+measure publication latency. No Pi measurement.

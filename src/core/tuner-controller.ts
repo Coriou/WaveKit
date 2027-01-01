@@ -41,6 +41,7 @@ import type {
 	TunerBandGainOwner,
 	TunerState,
 	TunerStateField,
+	TunerGainAdvice,
 	TunerGainMode,
 	TunerDirectSampling,
 	TunerControlMode,
@@ -3741,6 +3742,12 @@ export class TunerController extends EventEmitter {
 		return this.lastChangeRuns.get(sourceId)
 	}
 
+	private gainAdviceOf?: (state: TunerState) => TunerGainAdvice
+
+	setGainAdviceSource(read: (state: TunerState) => TunerGainAdvice): void {
+		this.gainAdviceOf = read
+	}
+
 	private tuneStatus: TuneStatusOf | null = null
 
 	/** Where `restore` and `lastTune` of the published state come from. */
@@ -3748,7 +3755,7 @@ export class TunerController extends EventEmitter {
 		this.tuneStatus = status
 	}
 
-	/** Publishes the state again after `restore` or `lastTune` changed. */
+	/** Publishes the state again after a tune status or gain advice change. */
 	publishState(sourceId: string): void {
 		this.emitStateChanged(sourceId)
 	}
@@ -5079,7 +5086,7 @@ export class TunerController extends EventEmitter {
 		const lastChange = this.lastChanges.get(state.sourceId)
 		const proof = this.proofOf(state)
 		const resumeOutcome = this.resumeOutcomeOf(state.sourceId)
-		return {
+		const snapshot: TunerState = {
 			...fields,
 			...this.tuneStatus?.(state.sourceId),
 			...(lastChange
@@ -5096,6 +5103,8 @@ export class TunerController extends EventEmitter {
 			...(proof ? { proof } : {}),
 			...(resumeOutcome ? { resumeOutcome } : {}),
 		}
+		if (this.gainAdviceOf) snapshot.gainAdvice = this.gainAdviceOf(snapshot)
+		return snapshot
 	}
 
 	/**

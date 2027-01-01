@@ -140,7 +140,7 @@ import {
 	PreparedRecordingMetadataSchema,
 	PreparedRecordingOperationsSchema,
 	UUIDSchema,
-	MAX_RECOVERY_OPERATIONS,
+	MAX_STORED_OPERATIONS,
 	samePreparedRecording,
 } from "./recording-operation.js"
 import type {
@@ -3891,7 +3891,7 @@ export class DiscoveryStore
 		if (
 			(existing !== undefined && !samePreparedRecording(existing, metadata)) ||
 			(existing === undefined &&
-				this.recordingOperations.size >= MAX_RECOVERY_OPERATIONS)
+				this.recordingOperations.size >= MAX_STORED_OPERATIONS)
 		)
 			throw new WaveKitError(
 				"Recording operation conflict or overflow",
@@ -8809,7 +8809,7 @@ export class DiscoveryStore
 					)
 				next.set(recording.operationId, recording)
 			}
-			if (next.size > MAX_RECOVERY_OPERATIONS)
+			if (next.size > MAX_STORED_OPERATIONS)
 				throw new WaveKitError(
 					"Prepared recording journal overflow",
 					"SCANNER_JOURNAL_INVALID",

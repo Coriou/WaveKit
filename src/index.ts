@@ -114,6 +114,7 @@ import { createRegionalRegistry } from "./core/regional/registry.js"
 import { createRegionalRegistration } from "./core/regional/data.js"
 import { createReceiverCapabilitiesProvider } from "./core/tuner-capabilities/provider.js"
 import { BandGainSettingsService } from "./core/band-gain.js"
+import { wireGainAdvice } from "./core/gain-advice-wiring.js"
 import { wireTunerControl } from "./core/tuner-wiring.js"
 import { LiveDemodulator } from "./core/live-demodulator.js"
 import type {
@@ -1394,9 +1395,16 @@ async function main(): Promise<void> {
 					logger,
 					now: Date.now,
 					requireMarker: true,
+					signal: reading.signal,
 					protectedMode,
 					keepsFile: join(config.stateDir, RECORDING_KEEPS_FILE_NAME),
 				})
+				if (startupBackup.kind === "pending") {
+					const completion = startupBackup.completion
+					own(1, async () => {
+						await completion
+					})
+				}
 				if (
 					startupBackup.kind === "skipped" ||
 					startupBackup.kind === "pending"
@@ -1406,7 +1414,13 @@ async function main(): Promise<void> {
 				stateIssue = "state-marker-unavailable"
 			}
 		}
-		if (stateIssue)
+		stateIssue ??= await persistence.secureHistory(reading.signal)
+		if (stopping) return
+		if (startupBackup?.kind === "pending")
+			log.warn(
+				"Preparation of scanner history stalled. Listening is available. Restart after the backup completes to enable saving.",
+			)
+		else if (stateIssue)
 			log.warn({ code: stateIssue }, backup.STATE_ISSUES[stateIssue])
 		const readOnly = stateIssue !== undefined
 		checkpoint()
@@ -1546,7 +1560,8 @@ async function main(): Promise<void> {
 		// below (until then, and without a known table, the configured value is written unsnapped;
 		// rtl_tcp then sets the tuner's nearest gain step itself).
 		let gainStepsOf: ((id: string) => readonly number[] | null) | null = null
-		tunerController.setGainStepsResolver(id => gainStepsOf?.(id) ?? null)
+		const resolveGainSteps = (id: string) => gainStepsOf?.(id) ?? null
+		tunerController.setGainStepsResolver(resolveGainSteps)
 		const { config: liveDemodConfig, publicOrigin: legacyAudioOrigin } =
 			splitLiveDemodConfig(LiveDemodConfigSchema.parse(config.liveDemod ?? {}))
 		const liveDemodOrigin = liveDemodAdvertisedOrigin(
@@ -1785,12 +1800,18 @@ async function main(): Promise<void> {
 			coverageGeneration++
 		}
 		liveDemod.on("config-changed", bumpCoverage)
-		// One caps-changed listener for the entry point's own consumers, in this order: the
-		// VFO, coverage, and the sources WebSocket broadcast once the API exists (step 11b).
+		const resetGainAdvice = wireGainAdvice(
+			sourceManager,
+			tunerController,
+			resolveGainSteps,
+		)
+		// One caps-changed listener for gain advice, the VFO, coverage and
+		// the sources WebSocket broadcast once the API exists (step 11b).
 		// SourceManager keeps one listener per subsystem (SOURCE_MANAGER_MAX_LISTENERS).
 		let broadcastCaps: ((sourceId: string, caps: SourceCaps) => void) | null =
 			null
 		const onSourceCaps = (sourceId: string, caps: SourceCaps) => {
+			resetGainAdvice(sourceId)
 			updateVfoOnCaps(sourceId)
 			bumpCoverage()
 			broadcastCaps?.(sourceId, caps)
@@ -2150,10 +2171,12 @@ async function main(): Promise<void> {
 				dsdFmeDirs: recordingDsdFmeDirs(decoderManager, dvCallsDir).map(
 					d => d.dir,
 				),
-				scannerRecordingsDir: await scannerDeleteSweepDir(
-					config.stateDir,
-					config.scanner.storage.dir,
-				),
+				scannerRecordingsDir: persistence.recovery
+					? null
+					: await scannerDeleteSweepDir(
+							config.stateDir,
+							config.scanner.storage.dir,
+						),
 				protection: keeps,
 				logger,
 			})

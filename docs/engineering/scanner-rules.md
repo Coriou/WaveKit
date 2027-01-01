@@ -762,10 +762,14 @@ WaveKit reads the snapshot and all journal parts before backup, cleanup or repai
 A failed listing, an I/O error, a length mismatch or five seconds without read
 progress reports `state-unreadable`. Scanner state stays read-only until restart.
 A missing snapshot or journal directory is normal on a fresh install.
-WaveKit leaves the files in place if the snapshot is corrupt. Without a
-snapshot, a gap in the journal, an invalid complete line or conflicting
-entries with the same sequence also make history read-only. A torn final
-append alone can still be repaired. Assigning the last safe journal number
+A corrupt snapshot stays in place and makes history read-only. A missing
+snapshot with signs of earlier history, a journal gap, an invalid complete
+line or conflicting entries can instead start [protected recovery](../SCANNER.md#recovering-history).
+WaveKit preserves the originals before repair, protects earlier recordings
+and accepts new entries. If it cannot secure the recovery copy, history
+stays read-only. A torn final append alone can still be repaired.
+
+Assigning the last safe journal number
 immediately blocks further discovery edits, including deletion and evidence
 cleanup. History stays read-only on restart. WaveKit can show finds from the readable
 journal, but this list may be incomplete. Restore a verified copy before editing.
@@ -1260,10 +1264,10 @@ This version and later ones take that backup themselves. Before changing the sta
 Protected installs leave disposable IQ captures and their temporary files out of the
 backup. Only files eligible for the startup capture sweep are excluded by this rule.
 
-The noise quarantine (`quarantine/`) is not copied: it is bounded discarded audio, not state, and a copy would take up to 500 MiB again and outlive its 7-day limit. The recording Keeps live outside that directory, in `recording-keeps.json` in the core's state directory; the backup holds a copy of that file in its `outside/` folder. Recordings are hard links, other files copy-on-write clones where the file system has them, else copies; a recording whose hard link the file system refuses is copied instead, and that copy counts against the free-space margin below.
+The noise quarantine (`quarantine/`) is not copied: it is bounded discarded audio, not state, and a copy would take up to 500 MiB again and outlive its 7-day limit. The recording Keeps live outside that directory, in `recording-keeps.json` in the core's state directory; the backup holds a copy of that file in its `outside/` folder. Finished recordings, captures and scanner evidence (`psd.json`, IQ snippets and their sidecars) use hard links. WaveKit replaces these files by renaming a new file into place. Never edit them in place, because that would also change the backup. Other files use copy-on-write clones where supported or ordinary copies. If a link fails, the copy counts against the free-space margin below.
 
 WaveKit builds one private copy in `.backups/.building`. It links or copies every
-recording, saves the recording list in `links.json` and stores its SHA-256 digest in
+recording and evidence file, saves the list of link candidates in `links.json` and stores its SHA-256 digest in
 `backup.json`. It flushes the files and folders before naming the copy
 `.pre-<old format>.partial-<time in ms>`. Once that name is durable, WaveKit updates
 and syncs the format marker. It then renames the copy to its final `pre-` name.
@@ -1288,7 +1292,8 @@ Do not use a partial for rollback. Recovery assumes the contents of `.backups` h
 not been changed or restored by hand.
 
 Check [scanner status](../API.md#get-apiscanner) for `stateBackup`. If the backup check
-or copy takes over five seconds, startup continues read-only with `pending`. Wait for `taken` or `none` and restart
+or copy takes over five seconds, the log says `Preparing scanner history`. Listening and saving start together when it finishes.
+After ten seconds without progress, startup continues read-only with `pending`. Wait for `taken` or `none` and restart
 to enable saving. A failed check or copy reports `skipped`. WaveKit leaves the originals
 protected and retries on restart. Live listening and spectrum remain available. Scans,
 new recordings, saved edits, deletion, sweeps and automatic retention stay paused.
@@ -1315,7 +1320,7 @@ for manual recovery. A failed cleanup of `.retired` is retried after a clean loa
 It does not block saving.
 
 The log records removal as `Removed an expired scanner state backup`.
-Deleting a recording from the scanner frees its space only after the last hard link
+Deleting a recording or evidence file from the scanner frees its space only after the last hard link
 is gone. Before removing a completed backup manually, stop WaveKit and verify that
 you have another usable rollback copy. Never delete a pending backup to free space.
 

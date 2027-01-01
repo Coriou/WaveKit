@@ -29,6 +29,7 @@ import {
 	truncate,
 	unlink,
 } from "node:fs/promises"
+import { HistoryRecovery, hasDiscoveryFiles } from "./history-recovery.js"
 import { readJournalFiles } from "./journal-reader.js"
 import { readAliasHistory } from "./alias-history.js"
 import { DQ_CONSOLIDATE_GROUP_MAX } from "../detection-quality-contract.js"
@@ -37,6 +38,8 @@ import { z } from "zod"
 import { WaveKitError } from "../../../utils/errors.js"
 import {
 	prepareStateForStartup,
+	requireSnapshot,
+	prunedThrough,
 	readMarkerIssue,
 	noteCleanLoad,
 	SCANNER_STATE_FILE_VERSION,
@@ -68,7 +71,7 @@ import { TRIAL_MEMORY_VERSION } from "../../state-versions.js"
 import { TRIAL_MEMORY_FILE } from "../trial-memory.js"
 import { DEFAULT_CAPTURE } from "../evidence/capture-spec.js"
 import {
-	MAX_RECOVERY_OPERATIONS,
+	MAX_STORED_OPERATIONS,
 	samePreparedRecording,
 } from "./recording-operation.js"
 import type { PreparedRecordingMetadata } from "./recording-operation.js"
@@ -705,7 +708,7 @@ interface JournalBatch {
 interface SnapshotSlot {
 	reset?: ReturnType<SnapshotWriter["beginReset"]>
 	capture: CapturedSnapshot | null
-	worker: { id: number; store: SnapshotStore } | null
+	worker: { id: number; store: SnapshotStore; recovered: boolean } | null
 	lastSeq: number
 	/** The newer write that superseded this one; its settlement is this one's. */
 	successor: Promise<void> | null
@@ -826,6 +829,120 @@ export class ScannerPersistence {
 	private mainRestUntil = Number.NEGATIVE_INFINITY
 	private readonly buildClock: () => number
 	private loaded = false
+	recovery: HistoryRecovery | null = null
+	private recoveryPrepared = false
+	private readonly damagedParts = new Set<string>()
+	private readonly frozenParts = new Set<string>()
+
+	/** Called only after migration, before any repair, cleanup or recording writer. */
+	secureHistory(signal?: AbortSignal): Promise<StateIssue | undefined> {
+		return this.preserveHistory(signal).catch((err: unknown) => {
+			this.log.warn({ err }, "Could not preserve scanner recovery history")
+			return "state-unreadable" as const
+		})
+	}
+
+	private async preserveHistory(signal?: AbortSignal): Promise<undefined> {
+		if (this.recoveryPrepared || !this.staged) return
+		const { snapshot, journal, missing, floor } = this.staged
+		const owns = () => !signal?.aborted && this.canPublish()
+		const existing = await HistoryRecovery.read(this.root, owns)
+		const top = Math.max(snapshot.lastSeq, journal.maxSeq)
+		if (
+			existing &&
+			!journal.incomplete &&
+			!snapshot.recovered &&
+			!missing &&
+			this.snapshotBytes &&
+			(await existing.repaired(top)) &&
+			keepsSurviveReplay(snapshot, journal.entries)
+		) {
+			await existing.release(owns)
+			this.recovery = null
+		} else if (
+			existing ||
+			journal.incomplete ||
+			missing ||
+			snapshot.recovered
+		) {
+			let through = Math.max(snapshot.lastSeq + 1, top, floor)
+			for (const max of this.fileMaxSeq.values())
+				through = Math.max(through, max)
+			if (through >= Number.MAX_SAFE_INTEGER) throw notLoaded()
+			const frozen = new Set(existing?.data.parts)
+			const another =
+				existing &&
+				((top < existing.through && existing.through > existing.data.through) ||
+					[...this.damagedParts].some(name => !frozen.has(name)) ||
+					(journal.gap &&
+						journal.entries.some(
+							({ seq }, i, entries) =>
+								seq - 1 > existing.data.through &&
+								seq - 1 > (entries[i - 1]?.seq ?? snapshot.lastSeq),
+						)))
+			this.recovery =
+				existing && !another
+					? existing
+					: await HistoryRecovery.create(
+							this.root,
+							Math.max(through, existing?.through ?? 0),
+							[...this.fileBytes.keys()],
+							owns,
+							existing,
+						)
+			for (const name of this.recovery.data.parts) {
+				this.frozenParts.add(name)
+				// Pruning may have removed every part for this day. Never give a
+				// new edit the name of a part already covered by the hold.
+				this.notePart(name)
+			}
+			this.log.warn(
+				"Scanner history is incomplete. Earlier recordings are protected until recovery.",
+			)
+		}
+		this.recoveryPrepared = true
+	}
+
+	async acceptHistory(generation: string, store: SnapshotStore): Promise<void> {
+		await this.enqueue(async () => {
+			const hold = this.recovery
+			if (
+				!hold ||
+				hold.data.generation !== generation ||
+				!this.loaded ||
+				!this.canPublish()
+			)
+				throw notLoaded()
+			// Publish the accepted state while the directory still protects it.
+			// A crash after release must not revive the incident from the header.
+			const capture = this.buildSnapshot(store)
+			delete capture.head.recovered
+			await this.writeSnapshotFile(
+				join(this.root, SNAPSHOT_FILE),
+				capture,
+				capture.head.lastSeq,
+				this.journalBytes,
+				undefined,
+			)
+			await requireSnapshot(this.root, this.durableLastSeq, this.canPublish)
+			// A covered line without a readable sequence would otherwise start a new incident.
+			for (const name of this.frozenParts) {
+				if (!this.fileBytes.has(name)) continue
+				if (
+					!this.canPublish() ||
+					(this.fileMaxSeq.get(name) ?? 0) > this.durableLastSeq
+				)
+					throw notLoaded()
+				await rm(join(this.root, JOURNAL_DIR, name), { force: true })
+				this.forgetFile(name)
+			}
+			if (this.frozenParts.size)
+				await syncSnapshotDirectory(join(this.root, JOURNAL_DIR))
+			await hold.release(this.canPublish)
+			this.recovery = null
+			this.frozenParts.clear()
+		})
+	}
 	private authorityHealth: "healthy" | "degraded" = "degraded"
 	/** The pre-migration backup check runs before the first repair or write. */
 	private backupOutcome: StateBackupOutcome | null = null
@@ -944,6 +1061,9 @@ export class ScannerPersistence {
 			this.progress = progress
 			try {
 				delete this.staged
+				this.recoveryPrepared = false
+				this.frozenParts.clear()
+				this.damagedParts.clear()
 				this.salvage = null
 				const history = await this.readHistory()
 				if (history.invalid) {
@@ -978,13 +1098,18 @@ export class ScannerPersistence {
 			)
 		let loaded: LoadedState
 		try {
+			await this.preserveHistory()
 			loaded = await this.loadState()
 		} catch (err) {
 			this.authorityHealth = "degraded"
 			this.loaded = false
 			throw err
 		}
-		if (this.authorityHealth === "healthy" && !this.cleanLoadNoted) {
+		if (
+			!this.recovery &&
+			this.authorityHealth === "healthy" &&
+			!this.cleanLoadNoted
+		) {
 			this.cleanLoadNoted = true
 			if (this.exclusive && (this.snapshotBytes || this.journalBytes))
 				await this.removeSnapshotTemps()
@@ -1079,9 +1204,12 @@ export class ScannerPersistence {
 		)
 		const invalid =
 			damaged ||
-			(!this.snapshotBytes && journal.incomplete) ||
 			Math.max(snapshot.lastSeq, journal.maxSeq) >= Number.MAX_SAFE_INTEGER
-		return { snapshot, journal, invalid }
+		const floor = await prunedThrough(this.root)
+		const missing =
+			(!this.snapshotBytes && (await hasDiscoveryFiles(this.root))) ||
+			Math.max(snapshot.lastSeq, journal.maxSeq) < floor
+		return { snapshot, journal, invalid, missing, floor }
 	}
 
 	private async loadState(): Promise<LoadedState> {
@@ -1089,6 +1217,7 @@ export class ScannerPersistence {
 		delete this.staged
 		for (const repair of this.repairs) await repair()
 		this.repairs.length = 0
+		if (this.recovery) this.authorityHealth = "healthy"
 		this.validateRecordingReplay(
 			snapshot.recordingOperations ?? [],
 			journal.entries,
@@ -1097,7 +1226,9 @@ export class ScannerPersistence {
 		const settings = await this.readSettings()
 		const engines = await this.readEngines()
 		this.durableLastSeq = snapshot.lastSeq
-		this.nextSeq = Math.max(snapshot.lastSeq, journal.maxSeq) + 1
+		this.nextSeq =
+			Math.max(snapshot.lastSeq, journal.maxSeq, this.recovery?.through ?? 0) +
+			1
 		this.loaded = true
 		this.log.info(
 			{
@@ -1127,7 +1258,7 @@ export class ScannerPersistence {
 				? { heldRecordings: snapshot.heldRecordings }
 				: {}),
 			...(snapshot.heldOverflow ? { heldOverflow: snapshot.heldOverflow } : {}),
-			recoveryHealth: this.authorityHealth,
+			recoveryHealth: journal.incomplete ? "degraded" : this.authorityHealth,
 			...(journal.gap ? { journalGap: journal.gap } : {}),
 		}
 	}
@@ -1188,6 +1319,13 @@ export class ScannerPersistence {
 		const uncovered =
 			this.refusedMax !== null &&
 			(this.coverSeq === null || this.coverSeq < this.refusedMax)
+		// Failed deletions or a failed snapshot must never grow a recovery journal indefinitely.
+		if (
+			this.recovery &&
+			this.diskJournalBytes >=
+				Math.max(128 * 1024 ** 2, 2 * (this.journalCaps?.maxBytes ?? 0))
+		)
+			return this.refuse(seq)
 		if (overCap || uncovered) return this.refuse(seq)
 		const day = dayStamp(this.now())
 		let batch = this.openBatch
@@ -1344,6 +1482,15 @@ export class ScannerPersistence {
 		this.pruneIfOverCap()
 	}
 
+	private notePart(name: string): void {
+		const parsed = parseJournalName(name)
+		if (parsed)
+			this.dayPart.set(
+				parsed.day,
+				Math.max(this.dayPart.get(parsed.day) ?? 0, parsed.part),
+			)
+	}
+
 	/**
 	 * The part of `day` the next batch goes to: the day's last part, or a new one once that holds
 	 * a segment (`journalSegmentBytes` of the last prune's cap). A batch is appended whole, so a
@@ -1355,13 +1502,15 @@ export class ScannerPersistence {
 		const name = journalPartName(day, part)
 		const segment = journalSegmentBytes(this.journalCaps?.maxBytes ?? null)
 		if (
-			(!this.protectedParts?.has(name) &&
+			(!this.frozenParts.has(name) &&
+				!this.protectedParts?.has(name) &&
 				(this.fileBytes.get(name) ?? 0) < segment) ||
-			part >= JOURNAL_MAX_PART
+			(part >= JOURNAL_MAX_PART && !this.frozenParts.has(name))
 		) {
 			this.dayPart.set(day, part)
 			return name
 		}
+		if (part >= JOURNAL_MAX_PART) return null
 		this.dayPart.set(day, part + 1)
 		return journalPartName(day, part + 1)
 	}
@@ -1436,11 +1585,12 @@ export class ScannerPersistence {
 			return this.writeMainSnapshot(store, writer, defer)
 		const lastSeq = this.nextSeq - 1
 		const head = snapshotHeadOf(store.snapshotParts(), lastSeq, this.now())
+		if (this.recovery) head.recovered = true
 		const id = writer.request(head, store.recordCounts())
 		if (id === null) return this.writeMainSnapshot(store, writer, defer)
 		return this.queueSnapshot({
 			capture: null,
-			worker: { id, store },
+			worker: { id, store, recovered: !!head.recovered },
 			lastSeq,
 			successor: null,
 			deferWithinMainRest: defer,
@@ -1582,10 +1732,11 @@ export class ScannerPersistence {
 		const started = this.buildClock()
 		try {
 			const seq = this.nextSeq - 1
-			return (
+			const capture =
 				store.captureSnapshot?.(seq, this.now()) ??
 				captureSnapshot(store.snapshot(), seq, this.now())
-			)
+			if (this.recovery) capture.head.recovered = true
+			return capture
 		} finally {
 			const ended = this.buildClock()
 			this.mainBuilds += 1
@@ -1625,6 +1776,10 @@ export class ScannerPersistence {
 				return
 			}
 			if (worker === null) return
+			// An intervening acceptance invalidates the worker's captured header.
+			if (worker.recovered && !this.recovery)
+				return this.writeFallback(file, worker.store, slot, "history-accepted")
+			await this.recovery?.cover(slot.lastSeq)
 			const writer = this.writer
 			const result =
 				writer === null
@@ -1668,6 +1823,9 @@ export class ScannerPersistence {
 	): Promise<void> {
 		let bytes: number
 		try {
+			// A fallback can capture a later sequence than the worker requested.
+			await this.recovery?.cover(lastSeq)
+			if (!this.recovery) delete body.head.recovered
 			// The persistence queue serializes main writes, including worker fallbacks.
 			// Only reclaim our PID's name, even when there is no exclusive startup sweep.
 			if (!this.canPublish())
@@ -2056,24 +2214,41 @@ export class ScannerPersistence {
 	}): Promise<{ deleted: string[] }> {
 		const dir = join(this.root, JOURNAL_DIR)
 		const deleted: string[] = []
-		const deletable = (name: string): boolean =>
-			!this.protectedParts?.has(name) &&
-			(this.fileMaxSeq.get(name) ?? 0) <= this.durableLastSeq
-		const remove = async (name: string): Promise<void> => {
-			await rm(join(dir, name), { force: true })
-			this.forgetFile(name)
-			deleted.push(name)
-		}
 		const cutoff = dayStamp(this.now() - caps.maxAgeDays * DAY_MS)
+		let marked = 0
+		// Expired parts precede all other candidates in day order.
 		for (const name of journalNamesInOrder([...this.fileMaxSeq.keys()])) {
-			const day = parseJournalName(name)?.day
-			if (day !== undefined && day < cutoff && deletable(name))
-				await remove(name)
-		}
-		for (const name of journalNamesInOrder([...this.fileMaxSeq.keys()])) {
-			if (this.diskJournalBytes <= caps.maxBytes) break
-			if (!deletable(name)) continue
-			await remove(name)
+			if (!this.canPrune()) break
+			const seq = this.fileMaxSeq.get(name) ?? 0
+			if (seq > this.durableLastSeq || this.protectedParts?.has(name)) continue
+			if (
+				parseJournalName(name)!.day >= cutoff &&
+				this.diskJournalBytes <= caps.maxBytes
+			)
+				break
+			if (seq > marked) {
+				try {
+					await requireSnapshot(this.root, seq, this.canPrune)
+					marked = seq
+				} catch (err) {
+					this.log.warn(
+						{ err },
+						"Keeping scanner journal until the marker is durable",
+					)
+					break
+				}
+			}
+			if (!this.canPrune()) break
+			try {
+				await rm(join(dir, name), { force: true })
+				this.forgetFile(name)
+				deleted.push(name)
+			} catch (err) {
+				this.log.warn(
+					{ err, name },
+					"Could not remove a covered scanner journal part",
+				)
+			}
 		}
 		if (deleted.length > 0)
 			this.log.info(
@@ -2109,7 +2284,9 @@ export class ScannerPersistence {
 		return aside
 	}
 
-	private async readSnapshot(): Promise<StoreSnapshot & { lastSeq: number }> {
+	private async readSnapshot(): Promise<
+		StoreSnapshot & { lastSeq: number; recovered?: true }
+	> {
 		const file = join(this.root, SNAPSHOT_FILE)
 		const empty = {
 			discoveries: [],
@@ -2206,22 +2383,24 @@ export class ScannerPersistence {
 		if (read.files.length !== names.length)
 			throw new WaveKitError("Missing journal part", "SCANNER_PERSIST_FAILED")
 		if (read.degraded) this.authorityHealth = "degraded"
+		// With earlier media on disk, a lost final newline can hide a Keep.
+		// Preserve the original before cutting the tail and reserve its sequence.
+		const protectTail =
+			read.files.some(file => file.tornSeq !== undefined) &&
+			(await hasDiscoveryFiles(this.root))
 		for (const file of read.files) {
-			this.fileMaxSeq.set(file.name, file.maxSeq)
+			const torn = protectTail ? file.tornSeq : undefined
+			if (file.invalid || torn !== undefined) this.damagedParts.add(file.name)
+			this.fileMaxSeq.set(file.name, Math.max(file.maxSeq, torn ?? 0))
 			this.setFileBytes(file.name, file.bytes)
-			const parsed = parseJournalName(file.name)
-			if (parsed !== null)
-				this.dayPart.set(
-					parsed.day,
-					Math.max(this.dayPart.get(parsed.day) ?? 0, parsed.part),
-				)
+			this.notePart(file.name)
 		}
 		this.journalBytes += read.uncoveredBytes
 		return {
 			entries: read.entries,
 			maxSeq: read.maxSeq,
 			dropped: read.dropped,
-			incomplete: read.incomplete,
+			incomplete: read.incomplete || protectTail,
 			gap:
 				read.gap === null
 					? null
@@ -2279,7 +2458,7 @@ export class ScannerPersistence {
 				}
 				next.set(record.operationId, record)
 			}
-			if (next.size > MAX_RECOVERY_OPERATIONS) {
+			if (next.size > MAX_STORED_OPERATIONS) {
 				this.authorityHealth = "degraded"
 				return
 			}
@@ -2413,6 +2592,23 @@ function snapshotDeferred(): WaveKitError {
 		"Snapshot deferred: the main thread is resting after its last snapshot build",
 		SCANNER_SNAPSHOT_DEFERRED_CODE,
 	)
+}
+
+// A later edit is a whole discovery, possibly based on a missing Keep.
+// Never let replay silently turn a repaired Keep into permission to delete.
+function keepsSurviveReplay(snapshot: StoreSnapshot, entries: JournalEntry[]) {
+	const kept = new Set(
+		snapshot.discoveries.filter(d => d.operator?.keep).map(d => d.id),
+	)
+	for (const entry of entries) {
+		const change = entry.payload as StoreMutation
+		for (const d of change.discoveries) {
+			if (d.operator?.keep) kept.add(d.id)
+			else if (kept.has(d.id)) return false
+		}
+		if (change.deleted.some(id => kept.has(id))) return false
+	}
+	return true
 }
 
 function notLoaded(): WaveKitError {

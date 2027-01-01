@@ -124,6 +124,16 @@ formats[2] = {
 	],
 }
 
+formats[3] = {
+	...formats[2]!,
+	rootEntries: [3, ...(rootEntries!.slice(1) as string[])],
+}
+
+formats[4] = {
+	...formats[3]!,
+	rootEntries: [4, ...(rootEntries!.slice(1) as string[])],
+}
+
 const instruction =
 	"Stored format changed. Raise SCANNER_STATE_REVISION, append a row in state-formats.test.ts and register the writer. Publish the marker before writing the new format."
 

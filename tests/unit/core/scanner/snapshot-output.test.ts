@@ -255,16 +255,22 @@ describe("bounded snapshot publication", () => {
 		fault = "directory sync"
 		await expect(p.writeSnapshot(empty)).rejects.toThrow()
 		expect(p.writeStats().compactions).toBe(1)
-		expect(await p.pruneJournal(caps)).toEqual({
-			deleted: ["observations-20261017.jsonl"],
-		})
+		// Even the older part needs a durable pruning marker in this directory.
+		expect(await p.pruneJournal(caps)).toEqual({ deleted: [] })
 		const blocked = create()
 		expect(await blocked.checkHistory()).toBe("state-unreadable")
 		expect(await blocked.pruneJournal(caps)).toEqual({ deleted: [] })
-		expect(await readdir(join(dir, "journal"))).toEqual([
+		expect((await readdir(join(dir, "journal"))).sort()).toEqual([
+			"observations-20261017.jsonl",
 			"observations-20261018.jsonl",
 		])
 		fault = ""
+		expect(await p.pruneJournal(caps)).toEqual({
+			deleted: ["observations-20261017.jsonl"],
+		})
+		expect(await readdir(join(dir, "journal"))).toEqual([
+			"observations-20261018.jsonl",
+		])
 		const reopened = create()
 		expect((await reopened.load()).lastSeq).toBe(2)
 		expect(await reopened.pruneJournal(caps)).toEqual({

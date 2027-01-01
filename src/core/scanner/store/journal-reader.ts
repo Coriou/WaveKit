@@ -69,6 +69,9 @@ export interface JournalFileInfo {
 	maxSeq: number
 	/** Bytes on disk after any torn-tail truncation. */
 	bytes: number
+	invalid?: true
+	/** An unterminated line could have been a completed edit before truncation. */
+	tornSeq?: number
 }
 
 export interface JournalRead {
@@ -135,6 +138,7 @@ export async function readJournalFiles(
 	let outOfOrder = false
 	/** Highest seq of the files read so far (out-of-order detection). */
 	let previousMax = 0
+	let previousHeld = 0
 
 	for (const name of o.names) {
 		const path = join(o.dir, name)
@@ -143,6 +147,8 @@ export async function readJournalFiles(
 		let fileHeld = 0
 		let fileMin = Number.POSITIVE_INFINITY
 		let invalid = 0
+		let conflicting = false
+		let tornSeq: number | null = null
 		const handleLine = (line: Buffer): void => {
 			const prefixed = prefixSeq(line)
 			if (prefixed !== null && prefixed <= o.fromSeq) {
@@ -153,6 +159,10 @@ export async function readJournalFiles(
 			const parsed = o.parseLine(line.toString("utf8"))
 			if (prefixed !== null) fileHeld = Math.max(fileHeld, prefixed)
 			if (parsed === null || (prefixed !== null && parsed.seq !== prefixed)) {
+				// Even when a damaged line lost its prefix, do not reuse the next
+				// number in this part for the first edit after recovery.
+				if (prefixed === null)
+					fileHeld = Math.max(fileHeld, fileMax, previousHeld) + 1
 				invalid++
 				return
 			}
@@ -164,6 +174,7 @@ export async function readJournalFiles(
 				bySeq.set(parsed.seq, parsed)
 				uncoveredBytes += line.length + 1
 			} else if (JSON.stringify(previous) !== JSON.stringify(parsed)) {
+				conflicting = true
 				// The same seq twice with different content: neither is trusted more; keep the first.
 				dropped++
 			}
@@ -199,9 +210,10 @@ export async function readJournalFiles(
 					if (nl < 0) break
 					lastNewlineEnd = size + nl + 1
 					const piece = data.subarray(start, nl)
-					if (carryOversize || carryBytes + piece.length > maxLineBytes)
+					if (carryOversize || carryBytes + piece.length > maxLineBytes) {
+						fileHeld = Math.max(fileHeld, fileMax, previousHeld) + 1
 						invalid++
-					else if (carryBytes + piece.length > 0)
+					} else if (carryBytes + piece.length > 0)
 						handleLine(
 							carryBytes === 0
 								? piece
@@ -227,6 +239,12 @@ export async function readJournalFiles(
 				size += bytesRead
 			}
 			if (carryBytes > 0 || carryOversize) {
+				// Inspect only the bounded sequence prefix, even when split across reads.
+				const prefixBytes = SEQ_PREFIX.length + PREFIX_MAX_DIGITS + 1
+				if (!carryOversize)
+					tornSeq = prefixSeq(
+						Buffer.concat(carry, Math.min(carryBytes, prefixBytes)),
+					)
 				tornTails++
 				dropped++
 				o.log.warn(
@@ -250,8 +268,15 @@ export async function readJournalFiles(
 		}
 		if (fileMin < previousMax) outOfOrder = true
 		previousMax = Math.max(previousMax, fileMax)
+		previousHeld = Math.max(previousHeld, fileMax, fileHeld)
 		maxSeq = Math.max(maxSeq, fileMax)
-		files.push({ name, maxSeq: Math.max(fileMax, fileHeld), bytes: size })
+		files.push({
+			name,
+			maxSeq: Math.max(fileMax, fileHeld),
+			bytes: size,
+			...(tornSeq !== null && tornSeq > o.fromSeq ? { tornSeq } : {}),
+			...(invalid || conflicting ? { invalid: true as const } : {}),
+		})
 	}
 
 	let seqs = [...bySeq.keys()]

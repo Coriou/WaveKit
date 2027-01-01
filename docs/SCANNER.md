@@ -284,12 +284,57 @@ lasts long enough or rises far enough above the noise to become a discovery.
 When the tuning is unverified, treat the frequency as uncertain. The scanner
 waits for reliable tuning before recording analog audio.
 
+## Recovering history
+
+If the snapshot disappears after cleanup, WaveKit can detect the loss from
+the sequence saved before pruning. Older installations can also show signs
+of earlier history in discovery folders or a snapshot set aside during repair.
+An older store with no remaining traces looks like a first start.
+
+When the snapshot is missing or an entry is damaged after the last good snapshot, Scanner
+shows a warning and protects recordings already on disk. Listening and new
+recordings can continue. The recording limits apply separately to new files.
+The free space limit still applies to the whole disk. If a torn final entry has
+a newer sequence number and discovery files remain, WaveKit protects them
+before trimming the entry. A fragment without a sequence number alone
+does not raise the warning.
+
+Stop WaveKit and preserve the entire scanner directory before attempting a
+repair. The original journal and any surviving snapshot are in `.history-recovery/`.
+Restore the original base and the corrected journal together, including the
+newer parts written since the incident. Restart to verify the repair.
+The warning clears automatically when the original snapshot matches,
+the journal covers the missing entries and newer changes, and replay
+preserves the Keeps. If no original snapshot survived, WaveKit cannot
+verify a replacement from its sequence number alone. An edit made during
+recovery can also overwrite a restored Keep on the same discovery. In
+either case, protection stays on. Check the Keeps before accepting.
+
+If you cannot recover everything, check the discoveries and mark the ones
+you still want to keep. **Accept recovered history and resume cleanup** in
+Scanner removes the recovery copy and allows older unkept files to expire.
+Acceptance saves a new snapshot before releasing protection. If cleanup
+is interrupted, WaveKit retries removal on restart. Ordinary settings
+changes leave the warning in place. Earlier analog
+operations can be reviewed again after restart.
+
+Each copy contains the available snapshot, journal and a list of protected
+names. It does not duplicate recordings. WaveKit requests copy-on-write
+clones where supported and keeps the copies independent of repairs to
+the originals. Each copy is limited to 12 GiB and requires at least 2 GiB
+free after copying. Interrupted copies are discarded on restart.
+The scanner area in [storage status](API.md#get-apistorage) includes
+recovery files in its total. A second incident protects newer recordings in a second copy
+and invalidates the earlier acceptance action. A verified repair of both
+incidents clears the warning. If WaveKit cannot secure the copies, it opens
+history read-only. Free space or restore a verified copy and restart. Never remove the recovery directory to dismiss the warning.
+
 ## Troubleshooting
 
 If Scanner says **WaveKit could not read scanner history**, check that WaveKit
 can read `discoveries.json`, list `journal/` and read every part inside it.
-Check the disk if reads time out. Leave these files in place and restart when
-access returns. Scans, saved changes, backups and scanner cleanup wait until
+Check free space for a recovery copy and check the disk if reads time out.
+Leave these files in place and restart when access returns. Scans, saved changes, backups and scanner cleanup wait until
 then. You can still listen, view spectrum and follow live decodes in Activity.
 
 Large histories now load and save in parts. On the first upgrade, leave room
@@ -352,7 +397,9 @@ Use these links to look up a specific result or setting.
   <a name="noise-quarantine"></a>[Noise quarantine](engineering/scanner-rules.md#noise-quarantine) ·
   <a name="iq-capture-on-detection"></a>[Automatic IQ capture](engineering/scanner-rules.md#iq-capture-on-detection) ·
   <a name="burst-iq-capture-fixtures"></a>[Burst files](engineering/scanner-rules.md#burst-iq-capture-fixtures)
-- **Maintenance** · If a state backup pauses scanning, check
+- **Maintenance** · If the log says **Preparing scanner history**, wait for the backup.
+  Listening, Activity and recording start automatically when it finishes.
+  If WaveKit starts with saving paused, check
   [scanner status](API.md#get-apiscanner) and follow the
   [backup recovery steps](engineering/scanner-rules.md#upgrade-and-rollback).
   If the marker could not be read, restore access and restart WaveKit.

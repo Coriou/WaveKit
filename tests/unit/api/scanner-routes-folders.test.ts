@@ -25,6 +25,22 @@ describe("GET /api/scanner folders", () => {
 		return app
 	}
 
+	it("only forwards a recovery action on its own with a generation id", async () => {
+		const patchSettings = vi.fn(async () => ({}))
+		app = Fastify({ logger: false })
+		await app.register(scannerRoutes, {
+			scanner: { patchSettings } as unknown as ScannerRouteService,
+		})
+		const action = {
+			acceptRecoveredHistory: "b61904b9-cf77-44bf-9000-115004414f07",
+		}
+		const send = (payload: object) =>
+			app!.inject({ method: "PATCH", url: "/api/scanner/settings", payload })
+		expect((await send({ ...action, cpuBudgetCores: 1 })).statusCode).toBe(400)
+		expect((await send({ acceptRecoveredHistory: true })).statusCode).toBe(400)
+		expect((await send(action)).statusCode).toBe(200)
+		expect(patchSettings).toHaveBeenCalledExactlyOnceWith(action)
+	})
 	it("passes the counts through", async () => {
 		const server = await build({
 			enabled: true,

@@ -80,3 +80,32 @@ describe("GET /api/tuner proof serialisation", () => {
 		expect(JSON.parse(one.body) as TunerState).not.toHaveProperty("proof")
 	})
 })
+
+describe("GET tuner gain advice", () => {
+	it.each([
+		{ state: "none" },
+		{
+			state: "too-high",
+			since: "2026-01-02T03:04:05.000Z",
+			durationMs: 120000,
+			sampledComponents: 952317,
+			lowRailPercent: 14.34,
+			highRailPercent: 14.78,
+			shoulderPercent: 25.89,
+			centerPercent: 5.12,
+		},
+	] as const)("keeps $state on list and detail", async gainAdvice => {
+		const s = {
+			...state(),
+			gainMode: "manual" as const,
+			agcMode: false,
+			gain: 496,
+			gainAdvice,
+		}
+		const a = await build(s)
+		const all = await a.inject({ method: "GET", url: "/api/tuner" })
+		const one = await a.inject({ method: "GET", url: "/api/tuner/rtl-1" })
+		expect(all.json<unknown[]>()[0]).toMatchObject({ gainAdvice })
+		expect(one.json<unknown>()).toMatchObject({ gainAdvice })
+	})
+})

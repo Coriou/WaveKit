@@ -31,7 +31,10 @@ import {
 } from "../../../src/core/state-backup.js"
 import type { StateFormat, StatFsLike } from "../../../src/core/state-backup.js"
 import { snapshotTemp } from "../../../src/core/scanner/store/snapshot-output.js"
-import { ScannerPersistence } from "../../../src/core/scanner/store/persistence.js"
+import {
+	atomicWrite,
+	ScannerPersistence,
+} from "../../../src/core/scanner/store/persistence.js"
 import { createLogger } from "../../../src/utils/logger.js"
 
 const logger = createLogger({ level: "fatal" })
@@ -1158,4 +1161,26 @@ describe("pre-migration backup: link fallbacks and durability", () => {
 		})
 		expect(out).toMatchObject({ kind: "taken" })
 	})
+})
+
+it("links published scanner evidence while isolating temporary and unknown files", async () => {
+	const folder = join("evidence", "d_sample")
+	const originals = ["psd.json", "iq-123.cu8", "iq-123.json"]
+	const copied = ["psd.json.1.tmp", "other.json"]
+	await mkdir(join(dir, folder), { recursive: true })
+	for (const name of [...originals, ...copied])
+		await writeFile(join(dir, folder, name), "before", { flush: true })
+	const result = await backUp({ dir, logger, now: () => NOW, statfs: roomy })
+	expect(result).toMatchObject({ kind: "taken", linkedFiles: originals.length })
+	const saved = join(dir, BACKUPS_DIR, `pre-unmarked.${NOW}`, folder)
+	for (const name of copied)
+		expect((await stat(join(saved, name))).ino).not.toBe(
+			(await stat(join(dir, folder, name))).ino,
+		)
+	for (const name of originals) {
+		const file = join(dir, folder, name)
+		expect((await stat(join(saved, name))).ino).toBe((await stat(file)).ino)
+		await atomicWrite(file, "after")
+		expect(await readFile(join(saved, name), "utf8")).toBe("before")
+	}
 })

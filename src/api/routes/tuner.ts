@@ -227,9 +227,25 @@ const fieldProofSchema = {
 	required: ["state", "writer", "session"],
 } as const
 
+const gainAdviceSchema = {
+	type: "object",
+	properties: {
+		state: { type: "string", enum: ["none", "too-high"] },
+		since: { type: "string", format: "date-time" },
+		durationMs: { type: "integer" },
+		sampledComponents: { type: "integer" },
+		lowRailPercent: { type: "number" },
+		highRailPercent: { type: "number" },
+		shoulderPercent: { type: "number" },
+		centerPercent: { type: "number" },
+	},
+	required: ["state"],
+} as const
+
 const tunerStateSchema = {
 	type: "object",
 	properties: {
+		gainAdvice: gainAdviceSchema,
 		sourceId: { type: "string" },
 		frequency: { type: "integer" },
 		sampleRate: { type: "integer" },

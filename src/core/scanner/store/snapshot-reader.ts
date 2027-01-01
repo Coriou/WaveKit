@@ -9,7 +9,7 @@ import {
 	HeldRecordingEntrySchema,
 } from "./held-recordings.js"
 import {
-	MAX_RECOVERY_OPERATIONS,
+	MAX_STORED_OPERATIONS,
 	PreparedRecordingMetadataSchema,
 } from "./recording-operation.js"
 import {
@@ -35,6 +35,7 @@ const rows = {
 }
 type Column = keyof typeof rows
 const scalars = {
+	recovered: z.literal(true),
 	version: z.literal(SCANNER_STATE_FILE_VERSION),
 	lastSeq: z.number().int().nonnegative(),
 	savedAt: z.string(),
@@ -68,7 +69,7 @@ export function rowValidator(key: Column) {
 		}
 		if (key === "recordingOperations") {
 			const record = PreparedRecordingMetadataSchema.parse(value, { path })
-			if (index > MAX_RECOVERY_OPERATIONS || ids.has(record.operationId))
+			if (index > MAX_STORED_OPERATIONS || ids.has(record.operationId))
 				invalid("too many or duplicate recording operations")
 			ids.add(record.operationId)
 			return record

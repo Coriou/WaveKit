@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
@@ -7,7 +7,7 @@ import { DiscoveryStore } from "../../../../src/core/scanner/store/discovery-sto
 import type { JournalEntry } from "../../../../src/core/scanner/store/discovery-store.js"
 import { ScannerPersistence } from "../../../../src/core/scanner/store/persistence.js"
 import {
-	MAX_RECOVERY_OPERATIONS,
+	MAX_STORED_OPERATIONS,
 	PreparedRecordingMetadataSchema,
 	PreparedRecordingOperationsSchema,
 	recordingAlias,
@@ -230,7 +230,7 @@ describe("Task42 private prepared metadata", () => {
 		).toBe(false)
 		expect(
 			PreparedRecordingOperationsSchema.safeParse(
-				Array.from({ length: MAX_RECOVERY_OPERATIONS + 1 }, () => metadata),
+				Array.from({ length: MAX_STORED_OPERATIONS + 1 }, () => metadata),
 			).success,
 		).toBe(false)
 		store.prepareRecording(metadata)
@@ -258,7 +258,7 @@ describe("Task42 private prepared metadata", () => {
 
 	it("rejects aggregate overflow across journal entries before touching public records", () => {
 		const { store, metadata } = setup()
-		const records = Array.from({ length: MAX_RECOVERY_OPERATIONS }, () => {
+		const records = Array.from({ length: MAX_STORED_OPERATIONS }, () => {
 			const id = randomUUID()
 			return {
 				...metadata,
@@ -285,7 +285,7 @@ describe("Task42 private prepared metadata", () => {
 		).toThrow()
 		expect(store.get(metadata.discoveryId)).toEqual(before)
 		expect(store.preparedRecordingOperations()).toHaveLength(
-			MAX_RECOVERY_OPERATIONS,
+			MAX_STORED_OPERATIONS,
 		)
 	})
 
@@ -412,8 +412,32 @@ describe("Task42 persistence authority health", () => {
 				"bad\n{torn",
 			)
 			const damaged = new ScannerPersistence({ dir, logger, now })
-			await expect(damaged.load()).rejects.toThrow()
-			expect(damaged.recoveryHealth()).toBe("degraded")
+			expect(await damaged.load()).toMatchObject({
+				recoveryHealth: "degraded",
+				droppedLines: 2,
+				entries: [],
+			})
+			expect(damaged.recovery?.data.parts).toEqual([
+				"observations-20231114.jsonl",
+			])
+			expect(
+				await readFile(
+					join(
+						dir,
+						".history-recovery",
+						"journal",
+						"observations-20231114.jsonl",
+					),
+					"utf8",
+				),
+			).toBe("bad\n{torn")
+			expect(
+				await damaged.append({
+					at: "later",
+					op: "observation",
+					payload: { discoveries: [], observations: [], deleted: [] },
+				}),
+			).toBeGreaterThan(1)
 		}))
 
 	it("marks conflicting prepared journal authority degraded without overwriting it in replay", async () =>

@@ -23,6 +23,7 @@ import {
 	STATE_FORMAT_FILE,
 	CURRENT_SCANNER_STATE_FORMAT as current,
 	backupStatusOf,
+	formatLabel,
 	prepareStateForStartup,
 	noteCleanLoad,
 	readMarkerIssue,
@@ -135,6 +136,24 @@ it.skipIf(process.getuid?.() === 0).each([newer, old])(
 	},
 )
 
+it.each([current.revision, current.revision + 1])(
+	"rejects an invalid pruning watermark at revision %i",
+	async revision => {
+		const { marker, opts, dir } = await fixture()
+		const bad = JSON.stringify({ ...current, revision, prunedThrough: "bad" })
+		await writeFile(marker, bad)
+		expect(await readMarkerIssue(dir)).toBe(
+			revision > current.revision
+				? "state-too-new"
+				: "state-marker-unavailable",
+		)
+		expect(await prepareStateForStartup(opts)).toMatchObject({
+			kind: "skipped",
+		})
+		expect(await readFile(marker, "utf8")).toBe(bad)
+	},
+)
+
 it("rejects a newer marker before staging, even when called directly", async () => {
 	const { marker, dir, opts } = await fixture()
 	await writeFile(marker, newer)
@@ -236,7 +255,7 @@ describe("private stage recovery", () => {
 			else await writeFile(list, text)
 			expect(backupStatusOf(await prepareStateForStartup(opts))).toEqual({
 				outcome: "none",
-				toFormat: "f1-h3-r2",
+				toFormat: formatLabel(current),
 				reason: "same-format",
 				unverified: true,
 			})
@@ -529,3 +548,36 @@ it.each(["fallback", "hard link", "expiry"] as const)(
 	},
 	120000,
 )
+
+it("keeps waiting while each stage of the migration is making progress", async () => {
+	const { opts } = await fixture()
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+	try {
+		const result = await prepareStateForStartup({
+			...opts,
+			fsync: async path => {
+				if (path.endsWith("jobs.json") || path.endsWith("recordings"))
+					vi.advanceTimersByTime(6000)
+			},
+		})
+		if (result.kind === "pending") await result.completion
+		expect(result.kind).toBe("taken")
+	} finally {
+		vi.useRealTimers()
+	}
+})
+
+it("drains in-flight copies on shutdown and leaves the marker for retry", async () => {
+	const { marker, opts } = await fixture()
+	const controller = new AbortController()
+	const result = await prepareStateForStartup({
+		...opts,
+		signal: controller.signal,
+		fsync: async path => {
+			if (path.endsWith(".building/jobs.json")) controller.abort()
+		},
+	})
+	expect(result.kind).toBe("skipped")
+	expect(await readFile(marker, "utf8")).toBe(old)
+	expect((await prepareStateForStartup(opts)).kind).toBe("taken")
+})

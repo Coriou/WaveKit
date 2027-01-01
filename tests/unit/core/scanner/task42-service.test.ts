@@ -429,32 +429,46 @@ describe("Task42 real startup recovery", () => {
 			if (fault === "snapshot")
 				expect(h.service.status().stateIssue).toBe("state-unreadable")
 			expect(h.service.getDiscovery(fixture.discoveryId)).toBeDefined()
-			expect(h.internals.persistence.recoveryHealth()).toBe("degraded")
-			expect(h.internals.recordingRecoveryHealthy).toBe(false)
-			expect(h.internals.evidence.analogAuthorityReady).toBe(false)
-			expect(() => h.service.recordingPath(fixture.alias)).toThrow(
-				"Scanner recording evidence is unavailable",
-			)
-			const denied = h.internals.evidence.beginAnalog({
-				discoveryId: fixture.discoveryId,
-				observationId: "o_recovery",
-				binding: {
-					sourceId: null,
-					engineInstanceId: null,
-					stream: null,
-					epoch: null,
-					channelId: null,
-					channelGeneration: null,
-					inputFormat: null,
-					inputSampleRateHz: null,
-					groupDelayInputSamples: null,
-					targetHz: null,
-					captureCentreHz: null,
-					tuningTrust: null,
-				},
-			})
-			await expect(denied.ready).rejects.toThrow()
-			await denied.settled
+			expect(existsSync(join(fixture.operationDir, "intent.json"))).toBe(true)
+			if (fault === "journal") {
+				// Earlier intents stay untouched and unavailable. New ones have their own authority.
+				expect(h.service.status().historyRecovery).toBeTruthy()
+				expect(
+					h.internals.persistence.recovery?.operations.has(fixture.operationId),
+				).toBe(true)
+				expect(h.internals.store.preparedRecordingOperations()).toMatchObject([
+					{ operationId: fixture.operationId },
+				])
+				expect(h.internals.evidence.analogAuthorityReady).toBe(true)
+				expect(h.service.recordingPath(fixture.alias)).toBeNull()
+			} else {
+				expect(h.internals.persistence.recoveryHealth()).toBe("degraded")
+				expect(h.internals.recordingRecoveryHealthy).toBe(false)
+				expect(h.internals.evidence.analogAuthorityReady).toBe(false)
+				expect(() => h.service.recordingPath(fixture.alias)).toThrow(
+					"Scanner recording evidence is unavailable",
+				)
+				const denied = h.internals.evidence.beginAnalog({
+					discoveryId: fixture.discoveryId,
+					observationId: "o_recovery",
+					binding: {
+						sourceId: null,
+						engineInstanceId: null,
+						stream: null,
+						epoch: null,
+						channelId: null,
+						channelGeneration: null,
+						inputFormat: null,
+						inputSampleRateHz: null,
+						groupDelayInputSamples: null,
+						targetHz: null,
+						captureCentreHz: null,
+						tuningTrust: null,
+					},
+				})
+				await expect(denied.ready).rejects.toThrow()
+				await denied.settled
+			}
 			const evidenceDir = join(h.dir, "evidence", fixture.discoveryId)
 			await mkdir(evidenceDir, { recursive: true })
 			await writeFile(join(evidenceDir, "psd.json"), "{}")

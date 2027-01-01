@@ -84,7 +84,25 @@ export type TunerStateField =
 	| "tunerIfGain"
 	| "testMode"
 
+/** Passive CU8 evidence. A direction to try, never a command or a gain target. */
+// prettier-ignore
+export type TunerGainAdvice =
+	| { readonly state: "none" }
+	| {
+		readonly state: "too-high"
+		/** UTC time when the warning was raised. Figures cover the qualifying run. */
+		readonly since: string
+		readonly durationMs: number
+		readonly sampledComponents: number
+		readonly lowRailPercent: number
+		readonly highRailPercent: number
+		readonly shoulderPercent: number
+		readonly centerPercent: number
+	}
+
 export interface TunerState {
+	/** Absent on older cores. Silence does not establish a good gain. */
+	gainAdvice?: TunerGainAdvice
 	ratePolicy?: TunerRatePolicy
 	sourceId: string
 	frequency: number // Hz

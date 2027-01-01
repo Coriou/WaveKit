@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto"
 import { z } from "zod"
 
 export const MAX_RECOVERY_OPERATIONS = 4096
+// Two protected inventories plus the separately admitted generation, including after release.
+export const MAX_STORED_OPERATIONS = 3 * MAX_RECOVERY_OPERATIONS
 export const MAX_OPERATION_METADATA_BYTES = 16 * 1024
 export const UUIDSchema = z.string().uuid()
 export const RecordingIdentitySchema = z
@@ -94,7 +96,7 @@ export type PreparedRecordingMetadata = Readonly<
 >
 export const PreparedRecordingOperationsSchema = z
 	.array(PreparedRecordingMetadataSchema)
-	.max(MAX_RECOVERY_OPERATIONS)
+	.max(MAX_STORED_OPERATIONS)
 	.superRefine((records, ctx) => {
 		if (
 			new Set(records.map(record => record.operationId)).size !== records.length

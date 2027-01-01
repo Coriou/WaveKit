@@ -34,6 +34,7 @@ import { performance } from "node:perf_hooks"
 import { setTimeout as pause } from "node:timers/promises"
 import { z } from "zod"
 import { SCANNER_DISCOVERY_HOLDS_KEPT_CODE } from "@wavekit/api-types"
+import type { HistoryRecovery } from "./history-recovery.js"
 import type { RecordingProtection } from "../../recordings/contract.js"
 import { RecordingKeepError } from "../../recordings/contract.js"
 import {
@@ -499,6 +500,7 @@ export class EvidenceStore {
 	private readonly isDiscoveryLive: (id: string) => boolean
 	/** The operator keeps the discovery now (analog admission eviction's live keep); absent: none. */
 	private readonly isDiscoveryKept: ((id: string) => boolean) | undefined
+	recovery: HistoryRecovery | null = null
 	private analog: AnalogOperations | null = null
 	private readonly analogIo: AnalogOperationIo | undefined
 	/** WG9 req 2.5: the deletion decision; absent keeps today's behaviour. */
@@ -888,6 +890,12 @@ export class EvidenceStore {
 				"SCANNER_ANALOG_ADMISSION_DENIED",
 			)
 		this.analog = new AnalogOperations({
+			retireFailed: err =>
+				this.log.warn(
+					{ err },
+					"Could not retire analog recording. Will retry on the next pass.",
+				),
+			heldOperation: id => this.recovery?.operations.has(id) ?? false,
 			root: this.root,
 			adapter,
 			admits: id => this.admits(id),
@@ -1457,7 +1465,10 @@ export class EvidenceStore {
 		if (discoveryId === undefined || file === undefined) return "not-found"
 		const gate = this.deletionGate()
 		if (gate) await gate
-		if (/^analog-[0-9a-f-]{36}\.wav$/i.test(file))
+		if (
+			this.recovery?.files.has(recordingId) ||
+			/^analog-[0-9a-f-]{36}\.wav$/i.test(file)
+		)
 			throw new RecordingKeepError(
 				"RECORDING_DELETE_UNSUPPORTED",
 				RECORDING_DELETE_UNSUPPORTED_TEXT,
@@ -1571,6 +1582,7 @@ export class EvidenceStore {
 					// any kind, however old its observation) or of a marked folder: they and the folder
 					// stay; never a delete path to them. Asked again before each unlink, never cached.
 					const keeps = (name: string): boolean =>
+						this.recovery?.files.has(id + "~" + name) ||
 						this.removalKeeps(id, name, removing)
 					if (this.protection) {
 						await this.removeGuarded(id, keeps)
@@ -1580,7 +1592,10 @@ export class EvidenceStore {
 					for (const kind of RECORDING_KINDS) {
 						const kept = await this.removeFolder(
 							join(this.root, "recordings", kind, id),
-							(name, top) => (top ? keeps(name) : this.heldFolderUnknown(id)),
+							(name, top) =>
+								top
+									? keeps(name)
+									: !!this.recovery || this.heldFolderUnknown(id),
 						)
 						this.noteKeptUnknown(id, kept)
 					}
@@ -1791,7 +1806,8 @@ export class EvidenceStore {
 				dir,
 				chain,
 				(name, atTop) => {
-					if (!atTop) return this.heldFolderUnknown(discoveryId)
+					if (!atTop)
+						return !!this.recovery || this.heldFolderUnknown(discoveryId)
 					if (keeps(name)) return true
 					let protectedFile = true
 					try {
@@ -1937,7 +1953,15 @@ export class EvidenceStore {
 			// first): a listing, a folder mark, a split or a Keep that landed during an await of
 			// this pass keeps the file.
 			if (isProtected(f)) return false
-			await unlinkGone(f.path)
+			try {
+				await unlinkGone(f.path)
+			} catch (err) {
+				this.log.warn(
+					{ err },
+					"Could not remove expired scanner file. Will retry on the next pass.",
+				)
+				return false
+			}
 			if (f.category === "evidence") this.forgetEvidence(f.discoveryId)
 			gone.add(f.path)
 			deleted.push(f.rel)
@@ -2184,6 +2208,11 @@ export class EvidenceStore {
 							const rel = relative(this.root, path)
 							// The operation inventory already accounts for its own media.
 							const owner = category === "recordings" ? this.analog : null
+							if (
+								category === "recordings" &&
+								this.recovery?.files.has(discoveryId + "~" + name)
+							)
+								continue
 							if (owner?.ownsArtifact(rel)) continue
 							const s = guarded ? await lstat(path) : await stat(path)
 							if (s.isFile() && !owner?.ownsArtifact(rel))

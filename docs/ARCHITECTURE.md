@@ -440,6 +440,12 @@ client such as SDR++).
 **Responsibilities**:
 
 - Maintain per-source tuner state (frequency, gain, PPM, etc.)
+- Report [passive gain advice](API.md#passive-gain-advice) from
+  `src/core/gain-advice-wiring.ts`. It subsamples CU8 on existing source data events and
+  checks the histogram on metrics ticks. The controller adds a snapshot to REST and the
+  tuner channel. A tuning write, session end or tuning doubt invalidates the
+  run before the new state is published, even when the reported centre stays the same.
+  The monitor has no command path.
 - Send RTL-TCP control commands upstream via `SourceManager.writeToSource()`
 - Toggle control mode (internal/external) for an external tuner client
 - Apply relay command updates so the API state stays in sync with relay clients
@@ -461,16 +467,30 @@ The main writer reuses `discoveries.json.<pid>.tmp`. The worker adds
 writer's staged snapshot. Each removes its own previous file before
 opening the name exclusively. After a clean history load, the protected
 core checks the state lock before removing each abandoned snapshot file.
-`prepareStateForStartup` stages the files and recording links together. It flushes
-the tree and a receipt containing a digest of the recording list before changing
+`prepareStateForStartup` stages the files and links together. Published IQ and
+PSD evidence uses the same hard-link fallback as recordings. The backup flushes
+the tree and a receipt containing a digest of the link list before changing
 the format marker. An interruption before the marker change restarts the copy.
 Afterwards, only the final rename needs to resume. Legacy partials, receiptless cleanup
 remnants and mismatched lists remain unverified. Only `noteCleanLoad` retires backups, updating status
 at retirement even when recursive cleanup fails.
 
-The five-second wait includes inventory, staging and publication. A blocked or slow backup uses the existing
-read-only startup path, keeping reception available without admitting new recordings or
-running cleanup. See [upgrade and rollback](engineering/scanner-rules.md#upgrade-and-rollback).
+The core logs preparation after five seconds. Progress during the walk, staging
+and publication renews a ten-second inactivity deadline. Listening waits with
+the writers because source state, Activity and recording services choose their
+write permissions at construction. Only a failed or stalled backup starts the
+core read-only. Shutdown stops the copy between operations and drains outstanding
+writes before releasing the private lock. See [upgrade and rollback](engineering/scanner-rules.md#upgrade-and-rollback).
+
+Before deleting a covered journal part, the writer advances `prunedThrough`
+in `state-format.json` and syncs its directory. Startup carries this number
+through migrations. A recovered snapshot is tagged so writing one cannot
+by itself prove that missing history has returned.
+
+After backup and before repairs, incomplete scanner replay freezes the names
+of existing recordings and analog operations in a synced recovery directory.
+Both admission and cleanup exclude that inventory. The active journal can
+compact and rotate independently. See [recovering history](SCANNER.md#recovering-history).
 
 ### TunerRelay
 

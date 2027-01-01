@@ -2336,6 +2336,7 @@ curl http://localhost:9000/api/tuner
 		"frequency": 144800000,
 		"sampleRate": 2400000,
 		"gainMode": "agc",
+		"gainAdvice": { "state": "none" },
 		"gain": 0,
 		"ppm": 0,
 		"agcMode": true,
@@ -2366,6 +2367,47 @@ There is no `GET /api/tuner/status`: the path segment is a source id, so a sourc
 `TUNER_SOURCE_NOT_FOUND` with `routes` (`GET /api/tuner`, `GET /api/tuner/:sourceId`,
 `GET /api/agent/status`, the routes that carry tuner status) and `sourceIds`, the
 configured tuner source ids.
+
+##### Passive gain advice
+
+Both tuner GET routes include `gainAdvice` (absent on older cores).
+`{"state":"none"}` means there is no suggestion. It says nothing about whether
+the gain is optimal. `too-high` means the sample distribution suggests sustained
+clipping. A lower manual gain might help. WaveKit never changes gain in response
+and gives no target value. Check the signal you care about before keeping a change.
+
+```json
+{
+	"state": "too-high",
+	"since": "2026-01-02T03:04:05.000Z",
+	"durationMs": 120000,
+	"sampledComponents": 952317,
+	"lowRailPercent": 14.34,
+	"highRailPercent": 14.78,
+	"shoulderPercent": 25.89,
+	"centerPercent": 5.12
+}
+```
+
+`since` is when the suggestion appeared (UTC). The figures describe the
+qualifying interval ending then. Each sampled I or Q byte counts once.
+The percentages give the shares at 0 and 255, in the shoulders (16–63 or
+192–239) and near the centre (120–135). Each of at least 24 consecutive
+five-second intervals spanning at least two minutes must contain at least
+32 distinct byte values, ≥12% on each rail, ≤70% on both combined, ≥10% in the
+shoulders and ≤10% near the centre. The spread check rejects sparse patterns
+such as an unclipped carrier that rounds to both rails.
+The suggestion clears after 30 seconds of relief. Short bursts pause that
+count. Only 30 consecutive seconds of overload reset it. A tuning write,
+control handover, reconnect, tuning doubt or missing data resets the observation.
+
+Only live rtl_tcp unsigned 8-bit IQ under internal control qualifies. The
+core must know the manual gain, that digital AGC is off and that the tuner's
+advertised table has a lower usable step. If a gain index is also present, it
+must agree with the gain rounded to that table. A high noise floor alone is common
+on busy bands. Clipping before the converter and short bursts can go undetected.
+Few codes alone cannot reliably identify low gain, so there is no low-gain
+suggestion.
 
 #### POST /api/tuner/:sourceId/tune
 
@@ -4342,6 +4384,11 @@ its path does not exist; the service answers 404 `SCANNER_JOB_NOT_FOUND` or
 
 #### GET /api/scanner
 
+When present, `historyRecovery` is the UUID of an incomplete history recovery.
+Earlier recordings are protected from cleanup. New recordings use a separate
+quota. Check the [recovery instructions](SCANNER.md#recovering-history)
+before accepting a recovered history.
+
 `retentionPaused: true` means saved scanner settings are unreadable. Automatic
 age and size limits pause for existing data. The configured disk reserve still
 applies. Restore `settings.json` and restart, or PATCH all eight runtime
@@ -4349,9 +4396,10 @@ applies. Restore `settings.json` and restart, or PATCH all eight runtime
 original file alongside them. Partial settings changes return 503 while paused.
 
 `"stateIssue": "state-unreadable"` means the scanner could not read the
-snapshot or journal completely. Saved edits and discovery requests return
+snapshot or journal completely or could not secure a recovery copy.
+Saved edits and discovery requests return
 503 with that code. Spectrum, listening, live decoding and Activity remain
-available. Restore read access and restart with the same state directory.
+available. Restore access or free disk space and restart with the same state directory.
 
 A successful response includes `"stateIssue": "state-too-new"` when a newer WaveKit
 saved the state. This takes precedence over `enabled`, which still reports the configuration.
@@ -4466,7 +4514,8 @@ a backup left without a receipt by an older cleanup.
 It can appear alongside a complete copy. The `path` on `taken` always identifies a
 complete backup. Preserve the originals and avoid using partials for recovery.
 
-If the check or copy fails or takes over five seconds, `stateIssue` is `state-marker-unavailable`. Saved changes
+Startup logs history preparation after five seconds and continues automatically on success.
+If the check or copy fails or makes no progress for ten seconds, `stateIssue` is `state-marker-unavailable`. Saved changes
 and deletes return 503. Listening remains available. Restart after the copy completes or
 after fixing the reported problem. A restart either takes a fresh copy from the old
 format or finishes publishing a verified copy if the marker has already changed.
@@ -4740,6 +4789,12 @@ the config file or env), `runtime` (a PATCH, persisted in `settings.json`) and
 `provenance`, but `passive.<sourceId>` in `bounds` and in the PATCH body.
 
 #### PATCH /api/scanner/settings
+
+To accept recovered history, send only `{"acceptRecoveredHistory":"<UUID>"}`
+using the current `historyRecovery` from scanner status. A stale or missing
+incident returns 409. On success the response is the settings view.
+The action releases earlier files for normal cleanup and does not change
+settings. A regular settings save cannot release protected history.
 
 Runtime-safe keys only: `passive` per source, `cpuBudgetCores`, `maxProbes`,
 `detection.integrationMs` / `sensitivity` / `faTargetPerMhzMin` /
@@ -9410,6 +9465,13 @@ further `source:status` or `source:disconnected` follows for that `sourceId`
 	}
 }
 ```
+
+#### tuner:state-changed
+
+On the `tuner` channel, `data` contains `{ sourceId, state }`. The state includes
+the same [passive gain advice](#passive-gain-advice) as the tuner GET routes.
+A suggestion appearing or clearing sends a state change without a tuner command.
+The five-second observations themselves send no events.
 
 #### tuner:command-sent
 

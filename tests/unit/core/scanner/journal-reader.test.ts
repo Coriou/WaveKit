@@ -144,7 +144,12 @@ describe("readJournalFiles", () => {
 		)
 		expect(read.files).toEqual([
 			{ name: DAY1, maxSeq: 2, bytes: Buffer.byteLength(line(1) + line(2)) },
-			{ name: DAY2, maxSeq: 9, bytes: Buffer.byteLength(corrupt) },
+			{
+				name: DAY2,
+				maxSeq: 9,
+				bytes: Buffer.byteLength(corrupt),
+				invalid: true,
+			},
 		])
 		expect(read.maxSeq).toBe(2)
 		expect(read.dropped).toBe(1)

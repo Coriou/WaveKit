@@ -874,7 +874,7 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 	)
 
 	it.each(["corrupt", "missing"])(
-		"keeps a %s base with a pruned prefix read-only through two restarts",
+		"protects a %s base with a pruned prefix through two restarts",
 		async kind => {
 			await withDir(async dir => {
 				const clock = { now: T0 }
@@ -901,6 +901,23 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 						logger,
 						now: () => clock.now,
 					})
+					if (kind === "missing") {
+						const loaded = await p.load()
+						expect(loaded.entries.map(e => e.seq)).toEqual(tail)
+						expect(p.recovery).toBeTruthy()
+						expect(
+							await readFile(
+								join(
+									dir,
+									".history-recovery",
+									"journal",
+									"observations-20261010.jsonl",
+								),
+							),
+						).toEqual(before)
+						expect(await p.pruneJournal(caps)).toEqual({ deleted: [] })
+						continue
+					}
 					expect(await p.checkHistory()).toBe("state-unreadable")
 					expect(p.takeSalvage()?.entries.map(e => e.seq)).toEqual(tail)
 					await expect(p.append(entry(clock.now))).rejects.toThrow()
@@ -909,9 +926,7 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 					).rejects.toThrow()
 					expect(await p.pruneJournal(caps)).toEqual({ deleted: [] })
 					expect(await readFile(part)).toEqual(before)
-					if (kind === "corrupt")
-						expect(await readFile(path, "utf8")).toBe("{not json")
-					else expect(await readdir(dir)).not.toContain("discoveries.json")
+					expect(await readFile(path, "utf8")).toBe("{not json")
 				}
 			})
 		},
@@ -936,20 +951,19 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 				const before = await readFile(path)
 				for (let i = 0; i < 2; i++) {
 					const next = create()
-					expect(await next.checkHistory()).toBe("state-unreadable")
-					expect(next.takeSalvage()?.entries.map(e => e.seq)).toEqual([1])
+					expect(await next.checkHistory()).toBeUndefined()
 					await expect(next.append(entry(T0))).rejects.toThrow()
-					await expect(
-						next.writeSnapshot({
-							discoveries: [],
-							observations: [],
-							corrections: [],
-						}),
-					).rejects.toThrow()
+					const loaded = await next.load()
+					expect(loaded.entries.map(e => e.seq)).toEqual([1])
+					expect(next.recovery).toBeTruthy()
+					expect(
+						await readFile(join(dir, ".history-recovery", "journal", part!)),
+					).toEqual(before)
 					expect(
 						await next.pruneJournal({ maxAgeDays: 0, maxBytes: 0 }),
 					).toEqual({ deleted: [] })
-					expect(await readFile(path)).toEqual(before)
+					if (i === 1)
+						expect(await next.append(entry(T0))).toBeGreaterThan(bad.seq)
 					expect(await readdir(dir)).not.toContain("discoveries.json")
 				}
 			})
@@ -979,7 +993,7 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 		})
 	})
 
-	it("requires a complete journal from the first sequence when there is no snapshot", async () => {
+	it("protects an incomplete journal from the first sequence when there is no snapshot", async () => {
 		await withDir(async dir => {
 			const create = () =>
 				new ScannerPersistence({ dir, logger, now: () => T0 })
@@ -994,10 +1008,16 @@ describe("ScannerPersistence journal salvage past a gap", () => {
 			)
 			const before = await readFile(path)
 			const next = create()
-			expect(await next.checkHistory()).toBe("state-unreadable")
-			expect(next.takeSalvage()?.entries.map(e => e.seq)).toEqual([1, 3])
+			expect(await next.checkHistory()).toBeUndefined()
 			await expect(next.append(entry(T0))).rejects.toThrow()
 			expect(await readFile(path)).toEqual(before)
+			const loaded = await next.load()
+			expect(loaded.entries.map(e => e.seq)).toEqual([1, 3])
+			expect(next.recovery).toBeTruthy()
+			expect(
+				await readFile(join(dir, ".history-recovery", "journal", part!)),
+			).toEqual(before)
+			expect(await next.append(entry(T0))).toBe(4)
 		})
 	})
 

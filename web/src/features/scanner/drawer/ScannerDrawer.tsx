@@ -4,7 +4,7 @@ import "./scanner-drawer.css"
 // band · ×", Watch here as one row (or Show plan / Hide plan while a sweep runs, with its live hit log),
 // the discoveries list with typed-chip search and sort, and a footer honest about coverage (results land in the app toast).
 // The 2 Hz sweep progress is read only by the header count and the footer.
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { useDisplay } from "../../display.ts"
 import { useReadOnly, useServices } from "../../../app/context.ts"
@@ -60,6 +60,9 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 	}
 
 	const issue = useStore(scanner, s => s.status?.stateIssue)
+	const backup = useStore(scanner, s => s.status?.stateBackup?.outcome)
+	const ready = backup === "taken" || backup === "none"
+	const recovery = useStore(scanner, s => s.status?.historyRecovery)
 	const paused = useStore(scanner, s => s.status?.retentionPaused)
 	const missing = statusCode === "NOT_FOUND"
 	const disabled = statusCode === "SCANNER_DISABLED" || enabled === false
@@ -74,10 +77,27 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 			closeLabel="Close scanner"
 			actions={<HeaderActions usable={usable && !readOnly} />}
 		>
+			{!issue && recovery && (
+				<HistoryRecovery
+					key={recovery}
+					generation={recovery}
+					readOnly={readOnly}
+				/>
+			)}
 			{issue === "state-unreadable" ? (
 				<Unavailable
 					title="WaveKit could not read scanner history"
 					text="Check access to the snapshot and journal, then restart. You can still listen and use Activity."
+				/>
+			) : issue === "state-marker-unavailable" && backup === "pending" ? (
+				<Unavailable
+					title="Preparing scanner history"
+					text="You can listen now. If the backup stalled, restart after it finishes to enable saving."
+				/>
+			) : issue === "state-marker-unavailable" && ready ? (
+				<Unavailable
+					title="Scanner history is ready"
+					text="Restart WaveKit to resume scanning and saving. You can still listen."
 				/>
 			) : issue === "state-marker-unavailable" ? (
 				<Unavailable
@@ -476,6 +496,53 @@ function Unavailable({
 				>
 					Try again
 				</button>
+			)}
+		</div>
+	)
+}
+
+function HistoryRecovery({
+	generation,
+	readOnly,
+}: {
+	generation: string
+	readOnly: boolean
+}) {
+	const { data } = useServices()
+	const [state, setState] = useState<"idle" | "saving" | "failed">("idle")
+	const accept = async () => {
+		setState("saving")
+		try {
+			await data.api.patch("/api/scanner/settings", {
+				acceptRecoveredHistory: generation,
+			})
+			await data.scanner.loadStatus()
+			setState("idle")
+		} catch {
+			setState("failed")
+			void data.scanner.loadStatus()
+		}
+	}
+	return (
+		<div className="wks-top">
+			<p role="status" className="wks-banner">
+				Some scanner history is missing. Earlier recordings are protected. Check
+				your Keeps before allowing cleanup to delete older files.
+			</p>
+			{!readOnly && (
+				<button
+					type="button"
+					className="wk-btn"
+					disabled={state === "saving"}
+					onClick={() => void accept()}
+				>
+					Accept recovered history and resume cleanup
+				</button>
+			)}
+			{state === "failed" && (
+				<span role="alert">
+					Could not resume cleanup. Check scanner status and try again.
+				</span>
 			)}
 		</div>
 	)
