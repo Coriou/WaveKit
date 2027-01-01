@@ -8,6 +8,9 @@
  *   left out nor counted); 400
  *   RECORDINGS_QUERY_INVALID otherwise. Scanner analog items carry `copyOf` (null, or the original's
  *   key and the copy's evidence: one seeded ghost pair).
+ * - `sort` (`date`, `frequency`, `duration`), `groupBy=frequency` (a page of channels in `groups`, `sort`
+ *   `latest`, `count` or `frequency`) and `groupHz` (one channel, or `unknown`), as the core. Simplified: every
+ *   channel is the nearest multiple of 6.25 kHz, where the core asks the band plan for its centres.
  * - GET /api/recordings/:id/file: the WAV (synthetic speech-like bursts, 8 kHz 16-bit mono),
  *   `Content-Disposition: attachment`, no ranges.
  * - PUT / DELETE /api/recordings/:id/keep, DELETE /api/recordings/:id with the core's codes:
@@ -28,23 +31,29 @@ import {
 	RECORDINGS_PAGE_LIMIT_DEFAULT,
 	RECORDINGS_IN_PROGRESS_MS,
 	RECORDINGS_PAGE_LIMIT_MAX,
+	recordingCategory,
 } from "@wavekit/api-types"
 import type {
 	RecordingContent,
 	RecordingCut,
+	RecordingFrequencyGroup,
 	RecordingSpeech,
 	RecordingInventoryItem,
 	RecordingInventoryKind,
 	RecordingInventoryPage,
+	RecordingsChangedEventData,
 } from "@wavekit/api-types"
 import type {
 	RecordingFacts,
 	RecordingTone,
 } from "../src/features/transmission/contract.ts"
 import { DISCOVERY_SEEDS, seedDiscoveryId } from "./data.ts"
+import { manyRecordings } from "./recordings-many.ts"
 
 const RATE = 8000
 export const NEW_CALL_MS = 60_000
+/** The same with the large catalogue: a busier receiver. */
+export const MANY_NEW_CALL_MS = 15_000
 
 interface Seed {
 	kind: RecordingInventoryKind
@@ -330,6 +339,8 @@ interface Rec {
 	 * `callClear`): listed and served without its call's row. Seeded kept call files have it.
 	 */
 	callClear?: boolean
+	/** A call file listed without its Activity row: the large catalogue's, which seeds no history. */
+	unlinked?: boolean
 	/**
 	 * As the core's catalogue: a file still being written (modified under RECORDINGS_IN_PROGRESS_MS ago) is
 	 * neither listed nor served (404) until then, though its Activity row already links it. Only new calls.
@@ -626,10 +637,15 @@ export interface RecordingsMock {
 export interface RecordingsState {
 	readonly started: number
 	readonly recs: Map<string, Rec>
+	/** Channel names by Hz (the large catalogue's); a channel without one has none here. */
+	readonly names: ReadonlyMap<number, string>
+	/** The large catalogue (recordings-many.ts) is in. */
+	readonly many: boolean
 }
 
 export function createRecordingsState(
 	now: () => number = Date.now,
+	options: { many?: boolean } = {},
 ): RecordingsState {
 	const started = now()
 	const recs = new Map<string, Rec>()
@@ -658,7 +674,85 @@ export function createRecordingsState(
 			},
 		}
 	}
-	return { started, recs }
+	const many = options.many === true ? manyRecordings() : null
+	for (const m of many?.recordings ?? []) {
+		const r = makeRec(
+			{ ...m, tone: false },
+			new Date(started - m.agoMin * 60_000),
+		)
+		r.unlinked = true
+		if (m.content !== undefined) r.item = { ...r.item, content: m.content }
+		recs.set(r.item.id, r)
+	}
+	return {
+		started,
+		recs,
+		names: many?.names ?? new Map<number, string>(),
+		many: many !== null,
+	}
+}
+
+/** The mock's channel of a frequency: the nearest multiple of 6.25 kHz (the core asks the band plan). */
+export function mockChannelHz(hz: number | null): number | null {
+	return hz === null ? null : Math.round(hz / 6250) * 6250
+}
+
+/** The channels of a listing, as the core counts them. */
+function frequencyGroups(
+	list: readonly RecordingInventoryItem[],
+	nameOf: (hz: number) => string | null,
+): RecordingFrequencyGroup[] {
+	const groups = new Map<number | null, RecordingFrequencyGroup>()
+	for (const item of list) {
+		const hz = mockChannelHz(item.frequencyHz)
+		let g = groups.get(hz)
+		if (g === undefined) {
+			g = {
+				frequencyHz: hz,
+				name: hz === null ? null : nameOf(hz),
+				count: 0,
+				analog: 0,
+				digital: 0,
+				data: 0,
+				kept: 0,
+				durationMs: 0,
+				unknownDurations: 0,
+				latest: item.modifiedAt,
+			}
+			groups.set(hz, g)
+		}
+		g.count++
+		if (item.kept === true) g.kept++
+		if (item.kind !== "scanner-analog") g.digital++
+		else if (recordingCategory(item.content) === "voice") g.analog++
+		else g.data++
+		if (item.durationMs === null) g.unknownDurations++
+		else g.durationMs += item.durationMs
+		if (item.modifiedAt > g.latest) g.latest = item.modifiedAt
+	}
+	return [...groups.values()]
+}
+
+const LAST_HZ = Number.MAX_SAFE_INTEGER
+
+/** The groups' orders, as the core: ties by increasing frequency, null last. */
+const GROUP_ORDER: Record<
+	string,
+	(a: RecordingFrequencyGroup, b: RecordingFrequencyGroup) => number
+> = {
+	latest: (a, b) => b.latest.localeCompare(a.latest),
+	count: (a, b) => b.count - a.count,
+	frequency: () => 0,
+}
+
+/** The rows' orders, as the core: unknown values last, ties newest first. */
+const ROW_ORDER: Record<
+	string,
+	(a: RecordingInventoryItem, b: RecordingInventoryItem) => number
+> = {
+	date: () => 0,
+	frequency: (a, b) => (a.frequencyHz ?? LAST_HZ) - (b.frequencyHz ?? LAST_HZ),
+	duration: (a, b) => (b.durationMs ?? -1) - (a.durationMs ?? -1),
 }
 
 /** The seeded recordings, oldest first. */
@@ -680,6 +774,7 @@ function callFileShown(r: Rec): boolean {
 	const item = r.item
 	if (item.kind !== "dsd-fme-call" && item.kind !== "dv-call") return true
 	if (item.kept && r.callClear === true) return true
+	if (r.unlinked === true) return true
 	return (
 		typeof item.activityEventId === "string" && item.activityEventId.length > 0
 	)
@@ -709,12 +804,30 @@ export function registerRecordingsMock(
 		state?: RecordingsState
 		/** A new call's Activity row (a `call_end` with its link); returns its eventId. */
 		onRecording?: (item: RecordingInventoryItem) => string | null
+		/** The catalogue changed (the `recordings` socket channel's `recordings:changed`). */
+		onChanged?: (event: RecordingsChangedEventData) => void
+		/** A channel's saved name; the large catalogue's own names come after it. */
+		nameOf?: (hz: number) => string | null
 	} = {},
 ): RecordingsMock {
 	const now = options.now ?? Date.now
 	const state = options.state ?? createRecordingsState(now)
 	const recs = state.recs
 	const files = new Map<string, Buffer>()
+	const nameOf = (hz: number) =>
+		options.nameOf?.(hz) ?? state.names.get(hz) ?? null
+	let revision = recs.size
+	const changed = (what: "added" | "removed" | "changed") => {
+		revision += 1
+		options.onChanged?.({
+			revision,
+			added: what === "added" ? 1 : 0,
+			removed: what === "removed" ? 1 : 0,
+			changed: what === "changed" ? 1 : 0,
+			indexing: false,
+		})
+	}
+	const settling = new Set<ReturnType<typeof setTimeout>>()
 	const settled = (r: Rec) => r.listedAt === undefined || now() >= r.listedAt
 	const sorted = () =>
 		[...recs.values()]
@@ -749,18 +862,42 @@ export function registerRecordingsMock(
 		},
 	]
 	let fresh = 0
+	/** The large catalogue's arrivals: an analog file on one of its named channels, in turn. */
+	const manyHz = [...state.names.keys()]
+	const nextSeed = (): Seed | undefined => {
+		const n = fresh++
+		const hz = manyHz[(n * 37) % Math.max(1, manyHz.length)]
+		return hz === undefined
+			? (NEW_CALLS[n % NEW_CALLS.length] ?? NEW_CALLS[0])
+			: {
+					kind: "scanner-analog",
+					agoMin: 0,
+					durationS: 6 + (n % 20),
+					mhz: hz / 1e6,
+					tone: false,
+				}
+	}
 	const addCall = () => {
-		const s = NEW_CALLS[fresh++ % NEW_CALLS.length] ?? NEW_CALLS[0]
+		const s = nextSeed()
 		if (!s) throw new Error("no new call seed")
 		const r = makeRec(s, new Date(now() - s.durationS * 1000 - 2000))
 		// linked at once (its call row), served only once quiet: the web shows "Saving", then Play
 		r.listedAt = now() + RECORDINGS_IN_PROGRESS_MS
 		recs.set(r.item.id, r)
+		const listed = setTimeout(() => {
+			settling.delete(listed)
+			changed("added")
+		}, RECORDINGS_IN_PROGRESS_MS)
+		listed.unref()
+		settling.add(listed)
 		const eventId = options.onRecording?.(r.item) ?? null
 		if (eventId !== null) r.item = { ...r.item, activityEventId: eventId }
 		return r.item
 	}
-	const timer = setInterval(addCall, options.newCallMs ?? NEW_CALL_MS)
+	const timer = setInterval(
+		addCall,
+		options.newCallMs ?? (state.many ? MANY_NEW_CALL_MS : NEW_CALL_MS),
+	)
 	timer.unref()
 
 	const lookup = (id: unknown): Rec | null => {
@@ -804,6 +941,9 @@ export function registerRecordingsMock(
 			until?: string
 			q?: string
 			copies?: string
+			sort?: string
+			groupBy?: string
+			groupHz?: string
 		}
 	}>("/api/recordings", async (request, reply) => {
 		const q = request.query
@@ -825,6 +965,9 @@ export function registerRecordingsMock(
 			"until",
 			"q",
 			"copies",
+			"sort",
+			"groupBy",
+			"groupHz",
 		])
 		const invalid = () =>
 			error(
@@ -842,15 +985,32 @@ export function registerRecordingsMock(
 			if (limit < 1 || limit > RECORDINGS_PAGE_LIMIT_MAX) return invalid()
 		}
 		if (q.kind !== undefined && !KINDS.includes(q.kind)) return invalid()
-		let after: { m: string; i: string } | null = null
+		const grouped = q.groupBy !== undefined
+		if (grouped && (q.groupBy !== "frequency" || q.groupHz !== undefined))
+			return invalid()
+		if (
+			q.groupHz !== undefined &&
+			q.groupHz !== "unknown" &&
+			!/^\d{1,13}$/.test(q.groupHz)
+		)
+			return invalid()
+		const sort = q.sort ?? (grouped ? "latest" : "date")
+		if (!Object.hasOwn(grouped ? GROUP_ORDER : ROW_ORDER, sort))
+			return invalid()
+		const groupHz =
+			q.groupHz === undefined || q.groupHz === "unknown"
+				? null
+				: Number(q.groupHz)
+		let after: { i: string } | null = null
 		if (q.cursor !== undefined) {
 			try {
 				const parsed = JSON.parse(
 					Buffer.from(q.cursor, "base64url").toString("utf8"),
 				) as unknown
-				const c = parsed as { m?: unknown; i?: unknown }
-				if (typeof c.m !== "string" || typeof c.i !== "string") return invalid()
-				after = { m: c.m, i: c.i }
+				const c = parsed as { s?: unknown; i?: unknown }
+				// a cursor belongs to its order
+				if (c.s !== sort || typeof c.i !== "string") return invalid()
+				after = { i: c.i }
 			} catch {
 				return invalid()
 			}
@@ -865,7 +1025,7 @@ export function registerRecordingsMock(
 		const scope = recordingsChannelScope(q)
 		if (scope === "invalid") return invalid()
 		const all = sorted()
-		let list = all.filter(
+		const list = all.filter(
 			r =>
 				(q.kind === undefined || r.kind === q.kind) &&
 				(q.decoderId === undefined || r.decoderId === q.decoderId) &&
@@ -883,6 +1043,7 @@ export function registerRecordingsMock(
 					(r.frequencyHz !== null &&
 						r.frequencyHz >= scope.minHz &&
 						r.frequencyHz <= scope.maxHz)) &&
+				(q.groupHz === undefined || mockChannelHz(r.frequencyHz) === groupHz) &&
 				(q.since === undefined || r.modifiedAt >= q.since) &&
 				(q.until === undefined || r.modifiedAt <= q.until) &&
 				(text === undefined ||
@@ -893,31 +1054,44 @@ export function registerRecordingsMock(
 						.includes(text)),
 		)
 		const matched = list.length
-		if (after) {
-			const a = after
-			list = list.filter(
-				r => compare(r, { ...r, modifiedAt: a.m, id: a.i }) > 0,
+		const channels = matchedByChannel(list)
+		const rowOrder = ROW_ORDER[sort]
+		if (rowOrder) list.sort((a, b) => rowOrder(a, b) || compare(a, b))
+		const groups = grouped ? frequencyGroups(list, nameOf) : []
+		const groupOrder = GROUP_ORDER[sort]
+		if (groupOrder)
+			groups.sort(
+				(a, b) =>
+					groupOrder(a, b) ||
+					(a.frequencyHz ?? LAST_HZ) - (b.frequencyHz ?? LAST_HZ),
 			)
-		}
-		const items = list.slice(0, limit)
-		const last = items[items.length - 1]
+		const keys = grouped
+			? groups.map(g => String(g.frequencyHz ?? "unknown"))
+			: list.map(r => r.id)
+		// simplified: a cursor names the last row or channel read; one gone since starts over
+		const from = after === null ? 0 : keys.indexOf(after.i) + 1
+		const last = keys[from + limit - 1]
 		const page: RecordingInventoryPage = {
-			items,
+			...(grouped
+				? {
+						groups: groups.slice(from, from + limit),
+						matchedGroups: groups.length,
+					}
+				: {}),
+			items: grouped ? [] : list.slice(from, from + limit),
 			nextCursor:
-				list.length > limit && last
-					? Buffer.from(
-							JSON.stringify({ m: last.modifiedAt, i: last.id }),
-						).toString("base64url")
+				keys.length > from + limit && last !== undefined
+					? Buffer.from(JSON.stringify({ s: sort, i: last })).toString(
+							"base64url",
+						)
 					: null,
 			scannedFiles: all.length,
 			truncated: false,
 			scannedAt: new Date(now()).toISOString(),
-			revision: recs.size,
+			revision,
 			indexing: false,
 			matched,
-			...(q.nearHz === undefined
-				? {}
-				: { matchedByChannel: matchedByChannel(list) }),
+			...(q.nearHz === undefined ? {} : { matchedByChannel: channels }),
 			counts: {
 				total: all.length,
 				kept: all.filter(r => r.kept === true).length,
@@ -962,13 +1136,14 @@ export function registerRecordingsMock(
 		async (request: { params: { id: string } }, reply: FastifyReply) => {
 			const r = lookup(request.params.id)
 			if (!r) return notFound(reply)
-			const changed = r.item.kept !== kept
+			const isChange = r.item.kept !== kept
 			r.item = { ...r.item, kept }
 			// A Keep is reached only while the file is shown (lookup): it records the verdict.
 			r.callClear = kept
+			if (isChange) changed("changed")
 			return reply
 				.header("Cache-Control", "no-store")
-				.send({ id: r.item.id, kept, changed })
+				.send({ id: r.item.id, kept, changed: isChange })
 		}
 	app.put<{ Params: { id: string } }>("/api/recordings/:id/keep", keep(true))
 	app.delete<{ Params: { id: string } }>(
@@ -999,6 +1174,7 @@ export function registerRecordingsMock(
 				)
 			recs.delete(r.item.id)
 			files.delete(r.item.id)
+			changed("removed")
 			return reply
 				.header("Cache-Control", "no-store")
 				.send({ id: r.item.id, deleted: true })
@@ -1007,6 +1183,9 @@ export function registerRecordingsMock(
 
 	return {
 		addCall,
-		stop: () => clearInterval(timer),
+		stop: () => {
+			clearInterval(timer)
+			for (const t of settling) clearTimeout(t)
+		},
 	}
 }

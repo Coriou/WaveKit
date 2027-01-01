@@ -61,7 +61,7 @@ import {
 	summaryHzQuery,
 	withAdsbBudget,
 } from "./decoder-summary.ts"
-import { registerReceiverMock } from "./receiver.ts"
+import { mockGainTooHigh, registerReceiverMock } from "./receiver.ts"
 import { registerSourceFeedMock, withSourcePaused } from "./source-feed.ts"
 import type { SourceFeedMock } from "./source-feed.ts"
 import type { ReceiverMockControls } from "./receiver.ts"
@@ -204,8 +204,15 @@ export interface MockServerOptions {
 	 * buildMockServer().
 	 */
 	activityFloods?: boolean
+	/**
+	 * The tuner starts with a "gain may be too high" advice (WAVEKIT_MOCK_GAIN_ADVICE=1). Without it the tuner
+	 * state has no `gainAdvice`, as an older core's.
+	 */
+	gainAdvice?: boolean
 	/** The scanner engine starts with its front-end overload hint (WAVEKIT_MOCK_OVERLOAD_HINT=1). */
 	overloadHint?: boolean
+	/** The scanner starts with part of its history missing (WAVEKIT_MOCK_HISTORY_RECOVERY=1). */
+	historyRecovery?: boolean
 	/** How long a receiver resume dials before it answers, ms (./source-feed.ts). Default 400. */
 	resumeMs?: number
 	/** The next this many receiver resumes fail with 503 (WAVEKIT_MOCK_RESUME_FAILURES). Default 0. */
@@ -228,6 +235,11 @@ export interface MockServerOptions {
 	 * pause / resume only (no decoders, spectrum or tuner writes), to try which receiver the UI acts on.
 	 */
 	secondSource?: boolean
+	/**
+	 * A large recordings catalogue (WAVEKIT_MOCK_MANY_RECORDINGS=1): about 500 channels and 4,000 files,
+	 * and a new one every 15 s. Default: the 30-odd seeded recordings.
+	 */
+	manyRecordings?: boolean
 	/**
 	 * The Activity store is not open yet: Activity reads answer the core's 503 and
 	 * `GET /api/activity/status` reports `opening` (WAVEKIT_MOCK_ACTIVITY_STORE=opening) or
@@ -370,6 +382,7 @@ const CHANNELS = new Set([
 	"scanner",
 	"spectrum",
 	"operator-data",
+	"recordings",
 	"bandplans",
 	"vessels",
 	"aprs",
@@ -763,6 +776,7 @@ export async function buildMockServer(
 		controlMode: "internal",
 		lastCommandAt: new Date(startedAt).toISOString(),
 		commandCount: 3,
+		...(options.gainAdvice ? { gainAdvice: mockGainTooHigh() } : {}),
 	}
 	const secondTuner: TunerState | null = options.secondSource
 		? {
@@ -1408,7 +1422,9 @@ export async function buildMockServer(
 	}
 
 	// Recordings (./recordings.ts) are seeded before the history so their Activity rows are in it.
-	const recordingsState = createRecordingsState()
+	const recordingsState = createRecordingsState(Date.now, {
+		many: options.manyRecordings === true,
+	})
 	/**
 	 * A recording's Activity row, as the core writes it: a dsd-fme call's `call_end` row (YSF), a
 	 * call recorder call's (P25; D-STAR titled MY → UR; a core links no DMR call recording yet), or a
@@ -2206,6 +2222,13 @@ export async function buildMockServer(
 			pushActivity(summary)
 			return summary.eventId
 		},
+		onChanged: event => broadcast("recordings", "recordings:changed", event),
+		nameOf: hz =>
+			operatorData
+				.readDto()
+				.snapshot.savedFrequencies.find(
+					f => Math.abs(f.frequencyHz - hz) < 6250,
+				)?.name ?? null,
 	})
 	// GET /api/access/bootstrap is deliberately not mounted: a legacy core answers it with 404.
 
@@ -2254,6 +2277,7 @@ export async function buildMockServer(
 		}
 		// the core drops a reported band gain before every frequency write
 		delete tuner.bandGain
+		if (tuner.gainAdvice) tuner.gainAdvice = { state: "none" }
 		tuner.frequency = hz
 		if (tuner.unknownFields) {
 			const rest = tuner.unknownFields.filter(f => f !== "frequency")
@@ -2293,6 +2317,7 @@ export async function buildMockServer(
 		...(options.bandFixtures ? { bandFixtures: true } : {}),
 		...(options.retuneSweep ? { retuneSweep: true } : {}),
 		...(options.overloadHint ? { overloadHint: true } : {}),
+		...(options.historyRecovery ? { historyRecovery: true } : {}),
 		lastActivity: hz => {
 			for (let i = activity.length - 1; i >= 0; i--) {
 				const a = activity[i]
@@ -2515,6 +2540,21 @@ export async function buildMockServer(
 		},
 	})
 	// --- Receiver controls. End. ---
+
+	app.post<{ Body: { state: "none" | "too-high" } }>(
+		"/__mock/gain-advice",
+		{
+			schema: {
+				body: {
+					type: "object",
+					properties: { state: { type: "string", enum: ["none", "too-high"] } },
+					required: ["state"],
+					additionalProperties: false,
+				},
+			},
+		},
+		async request => receiver.gainAdvice(request.body.state),
+	)
 
 	// --- Link advisories (./link-advisories.ts): GET /api/resources, resources:snapshot, a scenario control. ---
 	const linkAdvisory = createLinkAdvisoryMock(MOCK_SOURCE_ID)
@@ -3547,8 +3587,12 @@ async function main(): Promise<void> {
 		...(Number(env["WAVEKIT_MOCK_RESOURCES_MS"]) > 0
 			? { resourcesIntervalMs: Number(env["WAVEKIT_MOCK_RESOURCES_MS"]) }
 			: {}),
+		...(env["WAVEKIT_MOCK_GAIN_ADVICE"] === "1" ? { gainAdvice: true } : {}),
 		...(env["WAVEKIT_MOCK_OVERLOAD_HINT"] === "1"
 			? { overloadHint: true }
+			: {}),
+		...(env["WAVEKIT_MOCK_HISTORY_RECOVERY"] === "1"
+			? { historyRecovery: true }
 			: {}),
 		...(isActivity429Mode(activity429Env)
 			? { activity429: activity429Env }
@@ -3568,6 +3612,9 @@ async function main(): Promise<void> {
 			: {}),
 		...(env["WAVEKIT_MOCK_SECOND_SOURCE"] === "1"
 			? { secondSource: true }
+			: {}),
+		...(env["WAVEKIT_MOCK_MANY_RECORDINGS"] === "1"
+			? { manyRecordings: true }
 			: {}),
 		...(env["WAVEKIT_MOCK_TAKE_BACK"] === "blocked"
 			? { takeBackRefusal: "TUNER_TAKE_BACK_BLOCKED" as const }

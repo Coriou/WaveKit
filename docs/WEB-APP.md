@@ -568,6 +568,10 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   confirmed (for example just after a restart).
   **Automatic cleanup paused** means WaveKit couldn't read the saved storage limits.
   [Restore the settings](SCANNER.md#settings) to resume cleanup.
+  **Part of the scanner's history is missing** means WaveKit is protecting your earlier recordings
+  from cleanup. Check the ones you want are marked Keep, then press **Resume cleanup…**; it asks once
+  more, because older recordings that are not kept may then be deleted. See
+  [Recovering history](SCANNER.md#recovering-history) first if you have a backup.
   **A newer WaveKit saved this state** means scanning and saving are paused. You can
   still listen. [Install the newer version again](DOCKER-RUNTIME.md#when-wavekit-says-a-newer-version-saved-the-state)
   to resume. If WaveKit could not save the state format, check storage and restart.
@@ -626,6 +630,19 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   `Scanner folder: 214 MB. Auto-clean keeps scanner recordings under 537 MB. IQ captures: 96.0 MB of
 640 MB (new captures are refused at the limit). Kept items are never removed (12). 41.2 GB free
 on disk.`
+  **Frequencies**, in the drawer's header, opens the recordings by frequency beside the list: one line
+  per channel with its frequency and name, what was recorded there (`analog`, `digital`, `data`),
+  when it was last heard and how many recordings it holds. **Latest**, **Number** and **Frequency**
+  set the order. Choose a line and the list beside it shows that channel's recordings only; the
+  choice is a `Channel` chip in the search, so it adds to the other chips, the typed text and
+  **Kept**. **All frequencies**, always the first line, brings every recording back, and so does the
+  chip's ×. Recordings with no known frequency are under **Unknown frequency**. The lines follow the
+  search: search `DMR` and only the channels with a match stay. The search does not look in channel
+  names. While the pointer or the keyboard is in the lines, or you have scrolled, they keep their
+  places and only their numbers and times change. The lines are one Tab stop: the arrows, Page Up and
+  Down, Home and End move, Enter or Space chooses, Esc hides them. In a narrow window or on a phone
+  they take the drawer's place, **‹ Recordings** goes back, and choosing a line goes back too. A core
+  that cannot group recordings yet says so there; the list works as before.
 - **Settings:** station, receiver, decoders (each one starts **auto**, **always** or **off**), band
   plans, spectrum and waterfall, map, units and time, theme, density and motion. **Audio** uses the
   Listen words: **Squelch** (Auto, Manual, Open), **Voice only** under Auto on NFM, **Squelch level**
@@ -654,6 +671,12 @@ on disk.`
   core's own message shows under the row if it refuses the save. **Per-band gain for my tuning**
   (off by default) saves at once: on, your own retunes also set the band's gain and give yours
   back outside the bands. See [Per-band gain](API.md#per-band-gain-get-and-put-apituner-band-gain).
+- **Gain hint.** When strong signals may be overloading the receiver, the line under the Receiver's gain
+  slider reads **Gain may be too high**, and the gain in the island's title takes the same tone. Open it
+  for one action, **Try one step lower**, and the figures behind it. WaveKit never changes the gain
+  for this: only your click does, and **Go back** restores the gain you had. The `×` puts the hint
+  aside for the band you are in, in this browser, until the overload has ended and come back. It
+  needs a manual gain, and a core that reports [`gainAdvice`](API.md#tuner).
 - **Receiver › Pause** stops pulling IQ from the receiver without removing it: the core closes the
   receiver connection, the waterfall stops on its last rows with a `Receiver paused` label on the
   top row (beside the Receiver),
@@ -728,12 +751,13 @@ scanner tunes` (or `· for your tuning` with the switch on). It shows the gain t
 
 Everything known about one transmission, in the drawer you are in: **Details** on an open
 Recordings row, a transmission's row in Activity or in a pinned column (a scanner recording, a live
-analog transmission, a call with audio; other rows keep their event detail), **Details** on such an
-event's detail, one of the tuned card's earlier rows, or the player's title (in Recordings or
+analog transmission, a call with audio; other rows keep their event detail), a link to such an
+event (`#/activity/<event id>`, which the address bar shows while the view is open there), one of
+the tuned card's earlier rows, or the player's title (in Recordings or
 Activity when one of them is open, else in Activity; played from an Activity list, it opens on that
 row). **‹ Back** (or `Esc` anywhere in the drawer) names where you came from and returns there in
 one step: the same list, search, scroll and open row, or the event detail it was opened from
-(focus on that detail's Back), with focus on that row or, when the row is no longer on screen, on
+(focus on that detail's Back; a link goes back to the list), with focus on that row or, when the row is no longer on screen, on
 the list. When the view opened the drawer, Back closes it again, reopens the drawer that was open
 before (when there was one) and puts focus back on what you clicked; closing the drawer another way
 (`Esc` from outside it, such as from the player, or its close button) also reopens that drawer. Opening it never changes another panel's search,
@@ -779,7 +803,8 @@ only the facts under the actions differ, one tile each:
   transmission never says `No tone heard`: the live demodulator stores the same empty reading when
   the audio was too short, its detector failed, or the core predates the check.
 - **Talkgroup** (when the title is not already it) and **Radio**, for a digital call.
-- **Signal**: `Strong`, `Clear` or `Weak` with bars and the dB over the noise, only when it was measured.
+- **Signal**: `Strong`, `Medium` or `Weak` with bars and the dB over the noise, only when it was measured.
+  It is the strength of the signal alone: a strong one can still carry a voice nobody understands.
 
 For a scanner analog recording the scanner marked as a copy, a link **Copy of 156.8 MHz** opens its
 original; an original lists each copy as **Also heard on 156.9137 MHz (copy)** (at most 8, then

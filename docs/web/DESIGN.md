@@ -1262,6 +1262,27 @@ Condensed + Noto Sans, Tabler-based icons).
   found**) instead of History and Open in Scanner; **Technical details**, collapsed, holds every other
   fact (ended, why kept, ids, JSON). *Why:* the owner found the page crowded and two of its three
   doors unclear; tone, strength and download are what a listener comes for.
+- **Recordings by frequency (2027-01-01).** Recordings is the third user of "drawer + attached pane":
+  **Frequencies** in its header opens one line per channel (frequency, name, what was recorded, last heard,
+  number) beside the list, which neither moves nor changes width. The pane is a way to filter, not a second
+  list: a chosen line is a `Channel` chip of the drawer's own search, next to the other chips, the text and
+  Kept, and the lines answer to that same search without the chosen channel. **All frequencies**, pinned
+  first with the total, is the way back; the chip's × does the same where the pane is not shown.
+  - *Lines, not tiles:* both were drawn with about 500 channels and 4,000 recordings. Tiles fit a few more
+    channels on the screen (about 19 against 15 at 1440 by 900), but they break the column of frequencies
+    the eye runs down, make latest-first a zigzag, and their text stands at another height when a channel
+    has no name. Lines keep every frequency, time and number in its column without rules or column heads.
+  - *Analog, digital and data* are the same small words in one place, most first; no colour, no icon.
+  - *Recordings that tell no frequency* are one line of their own, **Unknown frequency**, ordered like the
+    others by latest or number and last by frequency.
+  - *Nothing moves under the pointer:* while the pointer or the keyboard is in the lines, or they are
+    scrolled, each keeps its place and only its figures change; leaving them lets the new order in.
+  - *Narrow windows and phones:* the lines are a screen of the drawer with **‹ Recordings**, on two lines
+    each; choosing one goes back to the filtered list. On a phone the Recordings header gives its figures
+    up for the button, and **All frequencies** shows the total; under 390 px the button is its icon.
+    Open or not is not remembered: it is a way in, not a layout.
+  - *One header for list panes* (`web/src/ui/PaneHead.tsx`), shared with Activity's columns. A later
+    grouping of recordings would take the same pane and the same chip, not another surface.
 - **One player model (2026-11-23).** The dock is the one transport and never shrinks under an open
   row: an expanded Recordings row, an open Activity event and the Transmission view only drive it
   (their disc toggles it, their waveform seeks it; no surface holds row state in the player any
@@ -1276,14 +1297,35 @@ Condensed + Noto Sans, Tabler-based icons).
   (`web/src/features/playback/service.ts`) and is tested cell by cell. *Why:* one thing that plays
   should look like one thing everywhere, and a control that can play must also say what plays and
   let you stop it.
+- **Gain hint (2027-01-01).** When the core advises that the gain may be too high, the hint takes the
+  place of the quiet line under the gain slider, same height, so its coming and going moves nothing;
+  the gain in the Receiver's head takes the soft amber, with no mark. Closed it is four words; open it
+  is one sentence, one action (**Try one step lower**, with both gains beside it) and the figures,
+  folded. Its words say *may*: the core sees clipped samples, not what the listener hears. After the
+  click the box stays as it is and offers **Go back** where the action was, because lowering the gain
+  can also lose a weak signal and only the listener knows. `×` puts it aside for the band, until the
+  advice has ended and come back; a retune, which makes the core observe from scratch, is not its end.
+  It replaces the scanner's overload line while it holds: one hint at a time. Not an (i) bubble (those
+  explain a label and carry no live state), not a notice (nothing needs the user now).
+- **Missing scanner history (2027-01-01).** One neutral box at the top of the Scanner, no alarm colour:
+  nothing is lost by waiting, and the earlier recordings are protected meanwhile. **Resume cleanup…**
+  confirms inside the same box, which keeps its size; Cancel takes the place of the button just
+  pressed, so a double click never confirms. The confirmation says what may be deleted, not what the
+  system calls it.
+- **One page per transmission, by link too (2027-01-01).** A link to a transmission's event opened the
+  older event sheet while a click opened the Transmission view. The event detail is now for decoded
+  messages only: opened by an id that turns out to be a transmission, it hands over to the view, and
+  the address bar keeps that event's link while the view is open. Signal reads Strong, Medium or Weak:
+  *Clear* promised a voice one can understand, and the number only measures strength. The channel's
+  door says **First heard 12 Nov** instead of *Heard 349522 times*: the count was the scanner's
+  checks, not transmissions.
 
 ## Open questions and next topics
 
 - Auto band map: answered by the Scanner decisions (discoveries tag the spectrum).
 - Activity follow-ups: unread state and watched talkgroups/capcodes, real time-range
   picker and jump-to-time, bulk actions (export, copy, audio clip). Columns pane: whether a
-  column can have its own Live/Pause and audio follow (auto-play new calls in one column only);
-  whether Recordings wants the pane (a player and trim beside the list?).
+  column can have its own Live/Pause and audio follow (auto-play new calls in one column only).
 - Right-click menus on signals (Listen, Decode as…, Save): built 2026-10-17 in the web app
   (`web/src/plot/SignalMenu.tsx`), its rows run the palette's actions. Identify first, then
   Decode as…, Listen here, Save frequency, Show in Activity, Copy frequency; acting on another

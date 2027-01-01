@@ -1,6 +1,6 @@
 // The Receiver island (docs/web/canvas/Receiver.dc.html): the source, then its tuner settings as
 // controls: sample rate (confirmed inline, the core restarts the stream), gain on the tuner's own gain
-// table or auto (with the core-confirmed band gain and the scanner's overload hint under it), RTL AGC,
+// table or auto (with the "may be too high" hint, the core-confirmed band gain and the scanner's overload hint under it), RTL AGC,
 // bias-T, offset tuning, frequency correction and, under Advanced, direct sampling. Values are the
 // core's (TunerState); a control shows its target only while its write is in flight. When the tuner
 // cannot be changed (read-only access, an external client has it, offline) the panel says why and
@@ -65,10 +65,13 @@ import {
 import {
 	centreText,
 	rateDoubtNote,
+	gainText,
 	rateText,
 	receiverSummary,
 	sourceTitle,
 } from "./summary.ts"
+import { GainHint, GainTonedSummary } from "./GainHint.tsx"
+import { gainTooHigh } from "./gain-hint.ts"
 import { LinkLossMarker, ReceiverConditions } from "./LinkStatus.tsx"
 import { ratePolicyNote } from "./notices.ts"
 import { offersTakeBack, takeTuningBack } from "./take-back.ts"
@@ -389,7 +392,13 @@ function ReceiverHead({ open, trigger }: Parameters<IslandSlot["head"]>[0]) {
 			/>
 			<b>{sourceTitle(source, tuner)}</b>
 			<span className="wk-shell-sub" data-paused={paused || undefined}>
-				{state ?? receiverSummary(tuner, source, listed)}
+				{state ?? (
+					<GainTonedSummary
+						summary={receiverSummary(tuner, source, listed)}
+						gain={tuner ? gainText(tuner) : ""}
+						tuner={tuner}
+					/>
+				)}
 			</span>
 			<LinkLossMarker sourceId={sourceId} />
 			<span className="wk-sr">
@@ -565,7 +574,12 @@ function Gain({ tuner, caps, locked, status, dismiss }: SectionProps) {
 	const engines = useStore(data.scanner, s => s.status?.engines)
 	// Only the core's confirmed band gain (it is absent whenever the tuner may not have it).
 	const inBand = auto ? undefined : tuner.bandGain
-	const overload = auto ? null : overloadHintText(engines ?? [], tuner.sourceId)
+	// The gain advice is measured and names a step: one hint at a time, and put aside means both.
+	const overload =
+		auto || gainTooHigh(tuner)
+			? null
+			: overloadHintText(engines ?? [], tuner.sourceId)
+	const slider = useRef<HTMLInputElement>(null)
 	return (
 		<div className="wkf-field">
 			<div className="wkf-rx-row">
@@ -614,6 +628,7 @@ function Gain({ tuner, caps, locked, status, dismiss }: SectionProps) {
 				</div>
 				<div className="wk-slider-knob" />
 				<input
+					ref={slider}
 					type="range"
 					min={0}
 					max={steps.valuesTenthsDb.length - 1}
@@ -627,9 +642,15 @@ function Gain({ tuner, caps, locked, status, dismiss }: SectionProps) {
 					onChange={e => setGain(gainAt(steps, Number(e.target.value)))}
 				/>
 			</div>
-			<span className="wkf-quiet wkf-small">
-				{avail.enabled ? gainHint(steps) : avail.reason}
-			</span>
+			<GainHint
+				key={tuner.sourceId}
+				tuner={tuner}
+				steps={steps}
+				disabled={disabled}
+				pending={pending}
+				resting={avail.enabled ? gainHint(steps) : avail.reason}
+				onLeave={() => slider.current?.focus()}
+			/>
 			{inBand && (
 				<span className="wkf-quiet wkf-small" data-band-gain="">
 					{bandGainText(inBand)}

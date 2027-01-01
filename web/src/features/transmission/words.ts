@@ -200,11 +200,14 @@ export function startText(
 	return sameDay(iso, now) ? time : `${dateText(iso)}, ${time}`
 }
 
-/** "Strong, 24 dB over the noise": one rounded number, what it is relative to. */
+/**
+ * "Strong, 24 dB over the noise": one rounded number, what it is relative to. The word is the signal's strength
+ * alone: it never says whether the voice on it can be understood.
+ */
 export function signalText(snrDb: number | null | undefined): string | null {
 	if (typeof snrDb !== "number" || !Number.isFinite(snrDb)) return null
 	const db = Math.round(snrDb)
-	const word = db >= 20 ? "Strong" : db >= 10 ? "Clear" : "Weak"
+	const word = db >= 20 ? "Strong" : db >= 10 ? "Medium" : "Weak"
 	return `${word}, ${db} dB over the noise`
 }
 
@@ -431,7 +434,7 @@ function wordField(
  * transmission started and how long the file is instead. It holds no start of the file itself: its
  * observationStartedAt is the transmission's (a second over or a later part of the same session shares it), so it
  * is labelled as such and never passed off as the file's. Ids, the measured Hz and the ISO times are expert data
- * (recordingChangeDetails).
+ * (the Transmission view's Technical details).
  */
 export function recordingChangeFields(
 	p: RecordingChangePayload,
@@ -481,18 +484,6 @@ export function recordingRowFields(s: ActivitySummary): DecodeField[] {
 	]
 }
 
-/** One row of a kept recording's expert Details: an id or number (code), or a time with its UTC under it. */
-export interface RecordingDetailRow {
-	term: string
-	value: string
-	/** A time's same instant in UTC (null on the UTC clock, or not a time). */
-	hint: string | null
-	/** A time's ISO instant (the <time> element's dateTime). */
-	iso: string | null
-	/** An id or raw number, shown as code. */
-	code: boolean
-}
-
 /** What a recording change record says happened (its `change` code). */
 export const RECORDING_CHANGE_WORDS: Readonly<Record<string, string>> = {
 	finalized: "Kept: the file was saved",
@@ -502,59 +493,6 @@ export const RECORDING_CHANGE_WORDS: Readonly<Record<string, string>> = {
 export function recordingChangeText(change: string | null | undefined): string {
 	if (typeof change !== "string" || change === "") return ""
 	return RECORDING_CHANGE_WORDS[change] ?? humanCode(change)
-}
-
-/**
- * The expert Details of a kept recording's record, in a fixed order, the important first: what happened, the
- * channel's exact frequency and the measured one in MHz, the times on the chosen clock with UTC under them, how
- * long the signal lasted (when the record says) and the file's own length in words (as Transmission's Details), then every id, labelled, as code.
- */
-export function recordingChangeDetails(
-	p: RecordingChangePayload,
-): RecordingDetailRow[] {
-	const channelHz = p.channel?.frequencyHz ?? null
-	const word = (term: string, value: string | null): RecordingDetailRow[] =>
-		value === null || value === ""
-			? []
-			: [{ term, value, hint: null, iso: null, code: false }]
-	const code = (term: string, value: string | null): RecordingDetailRow[] =>
-		value === null || value === ""
-			? []
-			: [{ term, value, hint: null, iso: null, code: true }]
-	const time = (term: string, iso: string | null): RecordingDetailRow[] => {
-		const value = dateTimeText(iso)
-		if (value === "" || iso === null) return []
-		// on the UTC clock (Settings › Display) the value already is UTC: no second line
-		const hint = value.endsWith("Z") ? null : utcText(iso)
-		return [{ term, value, hint, iso, code: false }]
-	}
-	return [
-		...word("Change", recordingChangeText(p.change)),
-		...word(
-			"Channel frequency",
-			channelHz !== null && Number.isFinite(channelHz)
-				? `${formatMHz(channelHz)} MHz`
-				: null,
-		),
-		...word(
-			"Measured",
-			p.frequencyHz !== null ? measuredText(p.frequencyHz, channelHz) : null,
-		),
-		...(p.signal ? time("Started", p.signal.startedAt) : []),
-		...time(TRANSMISSION_STARTED, p.observationStartedAt),
-		...time("Kept", p.finalizedAt),
-		...(p.signal
-			? [
-					...word("Duration", durationWords(p.signal.durationMs)),
-					...word("File length", durationWords(p.durationMs)),
-				]
-			: word("Duration", durationWords(p.durationMs))),
-		...code("Recording", p.recordingId),
-		...code("Receiver", p.sourceId),
-		...code("Discovery", p.discoveryId),
-		...code("Owner discovery", p.channel?.discoveryId ?? null),
-		...code("Observation", p.observationId),
-	]
 }
 
 // ---- copies (the same audio heard again on another frequency)

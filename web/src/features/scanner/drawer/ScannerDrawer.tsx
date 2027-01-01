@@ -4,7 +4,7 @@ import "./scanner-drawer.css"
 // band · ×", Watch here as one row (or Show plan / Hide plan while a sweep runs, with its live hit log),
 // the discoveries list with typed-chip search and sort, and a footer honest about coverage (results land in the app toast).
 // The 2 Hz sweep progress is read only by the header count and the footer.
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef } from "react"
 
 import { useDisplay } from "../../display.ts"
 import { useReadOnly, useServices } from "../../../app/context.ts"
@@ -17,6 +17,7 @@ import { useNow, useTunerState } from "../../hooks.ts"
 import { ResumeScan } from "../ResumeScan.tsx"
 import { closePlan, openDiscovery, openPlan, scannerUi } from "../ui-store.ts"
 import { DiscoveryList } from "./DiscoveryList.tsx"
+import { HistoryNotice } from "./HistoryNotice.tsx"
 import { HitLog } from "./HitLog.tsx"
 import { ScanIcon } from "./icons.tsx"
 import { closeMoreMenu, MoreMenu } from "./MoreMenu.tsx"
@@ -78,7 +79,7 @@ export function ScannerDrawer({ onClose }: { onClose: () => void }) {
 			actions={<HeaderActions usable={usable && !readOnly} />}
 		>
 			{!issue && recovery && (
-				<HistoryRecovery
+				<HistoryNotice
 					key={recovery}
 					generation={recovery}
 					readOnly={readOnly}
@@ -496,53 +497,6 @@ function Unavailable({
 				>
 					Try again
 				</button>
-			)}
-		</div>
-	)
-}
-
-function HistoryRecovery({
-	generation,
-	readOnly,
-}: {
-	generation: string
-	readOnly: boolean
-}) {
-	const { data } = useServices()
-	const [state, setState] = useState<"idle" | "saving" | "failed">("idle")
-	const accept = async () => {
-		setState("saving")
-		try {
-			await data.api.patch("/api/scanner/settings", {
-				acceptRecoveredHistory: generation,
-			})
-			await data.scanner.loadStatus()
-			setState("idle")
-		} catch {
-			setState("failed")
-			void data.scanner.loadStatus()
-		}
-	}
-	return (
-		<div className="wks-top">
-			<p role="status" className="wks-banner">
-				Some scanner history is missing. Earlier recordings are protected. Check
-				your Keeps before allowing cleanup to delete older files.
-			</p>
-			{!readOnly && (
-				<button
-					type="button"
-					className="wk-btn"
-					disabled={state === "saving"}
-					onClick={() => void accept()}
-				>
-					Accept recovered history and resume cleanup
-				</button>
-			)}
-			{state === "failed" && (
-				<span role="alert">
-					Could not resume cleanup. Check scanner status and try again.
-				</span>
 			)}
 		</div>
 	)

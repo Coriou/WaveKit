@@ -69,6 +69,97 @@
 		background: rgba(var(--wk-accent-rgb), 0.6);
 	}
 
+	/* the gain hint (GainHint.tsx): one line in the quiet line's place and height; open, a box of steady size */
+	.wkf-gh-tone {
+		color: var(--wk-amber-soft);
+	}
+	.wkf-gh-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.wkf-gh-toggle,
+	.wkf-gh-close {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		color: var(--wk-text-3);
+		cursor: pointer;
+	}
+	.wkf-gh-toggle {
+		gap: 4px;
+		text-align: left;
+	}
+	.wkf-gh-toggle[data-live] {
+		color: var(--wk-amber-soft);
+	}
+	.wkf-gh-toggle:hover,
+	.wkf-gh-close:hover {
+		color: var(--wk-text);
+	}
+	/* the line stays as short as text; the targets reach past it */
+	.wkf-gh-toggle::after,
+	.wkf-gh-close::after {
+		content: "";
+		position: absolute;
+		inset: -4px -6px;
+	}
+	@media (pointer: coarse) {
+		.wkf-gh-toggle::after,
+		.wkf-gh-close::after {
+			inset: -13px -15px;
+		}
+	}
+	.wkf-gh-chev {
+		flex: none;
+		transition: transform var(--wk-dur-3) var(--wk-ease-out);
+	}
+	.wkf-gh-chev[data-open] {
+		transform: rotate(180deg);
+	}
+	.wkf-gh-body {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding-top: 6px;
+		color: var(--wk-text-2);
+	}
+	/* two lines and the button row are kept whatever they say: a click never moves what is under it */
+	.wkf-gh-text {
+		min-height: 2.9em;
+	}
+	.wkf-gh-act {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: var(--wk-h-sm);
+	}
+	.wkf-gh-figures > summary {
+		width: fit-content;
+		color: var(--wk-text-3);
+		cursor: pointer;
+	}
+	.wkf-gh-figures > dl {
+		display: grid;
+		gap: 4px;
+		margin: 6px 0 0;
+	}
+	.wkf-gh-figures > dl > div {
+		display: flex;
+		justify-content: space-between;
+		gap: 10px;
+		color: var(--wk-text-3);
+	}
+	.wkf-gh-figures dd {
+		margin: 0;
+		color: var(--wk-text-2);
+	}
+
 	/* switch rows and the correction stepper */
 	.wkf-rx-toggles {
 		display: flex;

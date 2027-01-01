@@ -2109,6 +2109,8 @@ export interface ScannerMockContext {
 	retuneSweep?: boolean
 	/** Starts with the engine's front-end overload hint shown (WAVEKIT_MOCK_OVERLOAD_HINT=1). */
 	overloadHint?: boolean
+	/** Starts with an incomplete history recovery (WAVEKIT_MOCK_HISTORY_RECOVERY=1). */
+	historyRecovery?: boolean
 	/** The newest Activity event heard at `hz` (seeded discoveries with calls name it as `lastActivity`). */
 	lastActivity?: (hz: number) => { eventId: string; producedAt: string } | null
 }
@@ -2221,6 +2223,7 @@ export function registerScannerMock(
 	const timers = new Set<ReturnType<typeof setTimeout>>()
 	let idCounter = 0
 	let observationSeq = 0
+	let historyRecovery = ctx.historyRecovery ? randomUUID() : null
 	let overloadBlanked: number | null = ctx.overloadHint ? 7.5 : null
 
 	const newId = (prefix: string) => {
@@ -2786,6 +2789,7 @@ export function registerScannerMock(
 		const holder = leaseHolder()
 		return {
 			enabled: settings.enabled,
+			...(historyRecovery ? { historyRecovery } : {}),
 			channelizerAvailable: false,
 			engines: [
 				{
@@ -3305,6 +3309,22 @@ export function registerScannerMock(
 		"/api/scanner/settings",
 		{ schema: { body: { type: "object" } } },
 		async (request, reply) => {
+			// accepting a recovered history is its own body, answered apart from the settings (scanner-service.ts)
+			const accepted = z
+				.object({ acceptRecoveredHistory: z.string().uuid() })
+				.strict()
+				.safeParse(request.body)
+			if (accepted.success) {
+				if (accepted.data.acceptRecoveredHistory !== historyRecovery)
+					return reply.code(409).send({
+						error: "ScannerApiError",
+						code: "SCANNER_STATE_UNAVAILABLE",
+						message: "Scanner history has changed. Refresh and check it again.",
+					})
+				historyRecovery = null
+				offer("status", "scanner:status", status(), 0)
+				return settingsView()
+			}
 			try {
 				const patch = SettingsPatchSchema.parse(request.body)
 				const { passive, ...rest } = patch

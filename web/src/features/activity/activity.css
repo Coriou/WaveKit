@@ -585,20 +585,6 @@
 		flex-wrap: wrap;
 		gap: 8px;
 	}
-	/* a kept recording's ids and raw numbers: expert, collapsed */
-	.wka-expert summary {
-		cursor: pointer;
-		font-size: var(--wk-fs-md);
-		color: var(--wk-text-2);
-	}
-	.wka-expert[open] {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-	}
-	.wka-expert code {
-		overflow-wrap: anywhere;
-	}
 	.wka-fields {
 		margin: 0;
 		display: grid;
@@ -617,12 +603,6 @@
 		font-size: var(--wk-fs-md);
 		font-variant-numeric: tabular-nums;
 		overflow-wrap: anywhere;
-	}
-	/* a time's same instant in UTC, under it */
-	.wka-field-hint {
-		display: block;
-		font-size: var(--wk-fs-xs);
-		color: var(--wk-text-3);
 	}
 	.wka-related {
 		display: flex;

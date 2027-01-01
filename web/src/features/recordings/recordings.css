@@ -25,6 +25,25 @@
 		color: var(--wk-text-3);
 		font-variant-numeric: tabular-nums;
 	}
+	/* a phone's header has room for the controls, not their figures: the Frequencies screen shows the total */
+	@media (max-width: 479px) {
+		.wkr-count,
+		.wkr-kept-n {
+			display: none;
+		}
+	}
+	/* the narrowest phones: Frequencies is its icon, so the header's close button stays in view */
+	.wkr-freq-icon {
+		display: none;
+	}
+	@media (max-width: 389px) {
+		.wkr-freq-icon {
+			display: block;
+		}
+		.wkr-freq-word {
+			display: none;
+		}
+	}
 	/* a count still loading keeps its last value, dimmed */
 	.wkr-count[data-dim] {
 		opacity: 0.5;

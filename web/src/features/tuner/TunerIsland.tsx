@@ -282,9 +282,11 @@ function TunerHead({ ctx, entry }: { ctx: IslandContext; entry: EntryStore }) {
 						className="wk-shell-mode"
 					>
 						<b>{mode?.label ?? "—"}</b>
-						{status && mode?.bw
-							? ` ${formatWidth(status.config.bandwidth)}`
-							: ""}
+						{status && mode?.bw && (
+							<span className="wk-shell-bw">
+								{` ${formatWidth(status.config.bandwidth)}`}
+							</span>
+						)}
 						<Icon
 							name="chevron-down"
 							size={16}

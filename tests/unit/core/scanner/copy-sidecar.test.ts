@@ -543,6 +543,44 @@ describe("copy mark: outside the operation folder, removed with the operation, s
 		},
 	)
 
+	it("rechecks a malformed mark replaced before the sweep and keeps the new copy", async () => {
+		let target = ""
+		let replacement: Buffer | null = null
+		const h = await harness({
+			unlink,
+			checkpoint: async () => undefined,
+			readOpen: async (path, flags) => {
+				const handle = await open(path, flags)
+				if (path === target && replacement) {
+					const bytes = replacement
+					replacement = null
+					const close = handle.close.bind(handle)
+					handle.close = async () => {
+						await close()
+						await writeFile(path + ".new", bytes)
+						await rename(path + ".new", path)
+					}
+				}
+				return handle
+			},
+		})
+		const root = await keptOp(h)
+		const copy = await keptOp(h, "o2")
+		const id = copy.op.operationId
+		await mkdir(copiesDir(h), { recursive: true })
+		target = copyPath(h, id)
+		await writeFile(target, "{")
+		const bytes = copyFactsBytes(
+			id,
+			record(root.key, root.op.operationId),
+			NOW,
+		)!
+		replacement = bytes
+		const next = await h.restart()
+		expect(next.copyOf(id)?.of.key).toBe(root.key)
+		expect(await readFile(target)).toEqual(bytes)
+	})
+
 	it("recovery loads valid marks into the index (copies-loaded), removes orphans, malformed marks and stale temps, leaves foreign names", async () => {
 		const h = await harness()
 		const root = await keptOp(h)

@@ -11,6 +11,10 @@ import {
 import { setTab } from "../features/scanner/drawer/state.ts"
 import { openDiscovery, scannerUi } from "../features/scanner/ui-store.ts"
 import {
+	leaveTransmission,
+	transmissionNav,
+} from "../features/transmission/nav.ts"
+import {
 	SETTINGS_REGISTRY,
 	focusSetting,
 } from "../features/settings/registry.ts"
@@ -20,6 +24,14 @@ import { shellStore } from "./store.ts"
 
 interface LaunchQueue {
 	setConsumer(consumer: (params: { targetURL?: string }) => void): void
+}
+
+/** The event whose Transmission view Activity shows, null for none (or one opened by its file alone). */
+function shownTransmissionEvent(): string | null {
+	const tx = transmissionNav.get()
+	return tx?.origin.host === "activity" && "event" in tx.ref
+		? tx.ref.event
+		: null
 }
 
 /** What is on screen, as a link. */
@@ -33,7 +45,7 @@ export function currentLink(services: AppServices): LinkState {
 			chip: a.chip,
 			range: a.range,
 			audio: a.audio,
-			openId: a.openId,
+			openId: shownTransmissionEvent() ?? a.openId,
 			...(activityLayout.get().layout === "cards"
 				? { layout: "cards" as const }
 				: {}),
@@ -45,7 +57,16 @@ export function currentLink(services: AppServices): LinkState {
 
 /** Opens what a link names. */
 export function applyLink(services: AppServices, link: LinkState): void {
-	if (link.activity) services.activity.restore(link.activity)
+	if (link.activity) {
+		const shown = shownTransmissionEvent()
+		const same = shown !== null && shown === link.activity.openId
+		// a transmission's view open over Activity gives way to what the link names, unless that is it
+		if (!same && transmissionNav.get()?.origin.host === "activity")
+			leaveTransmission()
+		services.activity.restore(
+			same ? { ...link.activity, openId: null } : link.activity,
+		)
+	}
 	// a link names Cards only; one without it keeps this browser's layout
 	if (link.activity?.layout === "cards") setActivityLayout("cards")
 	if (link.discoveryId) {
@@ -128,6 +149,7 @@ export function followDeepLinks(services: AppServices): () => void {
 	const offs = [
 		shellStore.subscribe(schedule),
 		services.activity.subscribe(schedule),
+		transmissionNav.subscribe(schedule),
 		scannerUi.subscribe(schedule),
 		activityLayout.subscribe(schedule),
 	]

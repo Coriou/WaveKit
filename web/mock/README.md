@@ -216,8 +216,13 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
   an unsaved channel (`FM voice`, `Continues…`), and files on a saved frequency (its saved name). Three
   more hold no speech, on made-up channels: a pager burst and a data burst (`Digital signal`) and one nothing was
   recognised in (`FM transmission`). The two `Digital signal` rows use the `other` category and stay out of Voice.
-  `node scripts/ui-check.mjs --flow=naming` reads them. Not mocked: the `recordings` WebSocket
-  notice.
+  `node scripts/ui-check.mjs --flow=naming` reads them. `recordings:changed` is sent on the `recordings`
+  channel when the catalogue changes, with its `revision`. `sort`, `groupBy=frequency` and `groupHz` answer as
+  the core: one group per channel (here the nearest 6.25 kHz) with its name, counts and latest recording, the
+  recordings without a frequency under `null` (`groupHz=unknown`), and the same refusals.
+- Many recordings: `WAVEKIT_MOCK_MANY_RECORDINGS=1` (`manyRecordings` in `buildMockServer()`,
+  `recordings-many.ts`) serves 4,000 seeded recordings on 500 channels with invented names (two of them very
+  long, some channels without one), 180 of them without a frequency, and adds a call every 15 s.
 - Recording links, as the core: every dsd-fme call recording has its `call_end` Activity row and
   every scanner analog recording a `recording-change` row (seeded ones within the 45 min history,
   each new call as it lands), linked by the summary's `recording: { id, durationMs }` (the item's
@@ -284,6 +289,13 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
 - Overload hint: `WAVEKIT_MOCK_OVERLOAD_HINT=1` (`overloadHint` in `buildMockServer()`, or
   `server.scanner.overloadHint(percent | null)`) adds the scanner engine's `overloadHint` at the
   tuner's manual gain (absent in AGC, as on the core).
+- Gain advice: `WAVEKIT_MOCK_GAIN_ADVICE=1` (`gainAdvice` in `buildMockServer()`) starts the tuner with a
+  `too-high` `gainAdvice`; `POST /__mock/gain-advice` (`{ "state": "too-high" | "none" }`, or
+  `server.receiver.gainAdvice(state)`) raises or ends it. Any tuning write resets it to `none`. Without
+  either, the tuner state has no `gainAdvice`, as an older core's.
+- Missing scanner history: `WAVEKIT_MOCK_HISTORY_RECOVERY=1` (`historyRecovery` in `buildMockServer()`)
+  starts with a `historyRecovery` id in the scanner status, until `PATCH /api/scanner/settings` accepts that
+  id (`{ "acceptRecoveredHistory" }`, 409 for another).
 - Activity records: `GET /api/activity/:eventId` returns the message's full decoded JSON as
   `decodedData` (`MockMessage.data`), so the message card can humanise what the core's fields leave
   out (rtl_433 extras, APRS weather, an unknown `Generic-Remote` model). Entity keys follow the

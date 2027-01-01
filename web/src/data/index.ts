@@ -25,6 +25,7 @@ import { DigitalVoiceStore } from "./digital-voice-store.ts"
 import { recordingReadiness } from "./recording-readiness.ts"
 import { PreferencesStore } from "./preferences-store.ts"
 import { ReceiverStore } from "./receiver-store.ts"
+import { RecordingChannelsStore } from "./recording-channels-store.ts"
 import { RecordingsStore } from "./recordings-store.ts"
 import { SavedFrequenciesStore } from "./saved-frequencies-store.ts"
 import { ScanPresetsStore } from "./scan-presets-store.ts"
@@ -129,6 +130,8 @@ export interface DataLayer {
 	spectrumLimits: SpectrumLimitsStore
 	/** Recording inventory, Keep and delete (protected core); loads on first refresh() (the Recordings drawer). */
 	recordings: RecordingsStore
+	/** The recordings by frequency, one line per channel; read while the Frequencies pane is open. */
+	recordingChannels: RecordingChannelsStore
 	/** Operator preferences, derived from the saved-frequencies operator-data read. */
 	preferences: PreferencesStore
 	/** Aircraft, vessels, APRS and mesh current state; each attaches on demand (the Map view). */
@@ -367,6 +370,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 		onState: state => tuner.receive(state),
 	})
 	const savedFrequencies = new SavedFrequenciesStore(api, events)
+	const recordings = new RecordingsStore(api, events)
 	const layer: DataLayer = {
 		api,
 		events,
@@ -394,7 +398,10 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 		decoderSettings: new DecoderSettingsStore(api),
 		system: new SystemStore(api),
 		spectrumLimits: new SpectrumLimitsStore(api),
-		recordings: new RecordingsStore(api, events),
+		recordings,
+		recordingChannels: new RecordingChannelsStore(api, events, () =>
+			recordings.takesCopies(),
+		),
 		preferences: new PreferencesStore(api, savedFrequencies),
 		fleets: createFleets(api, events),
 		coverage: new CoverageStore(api),
@@ -437,6 +444,7 @@ export function createDataLayer(options: DataLayerOptions = {}): DataLayer {
 			layer.decoderSettings.dispose()
 			layer.preferences.dispose()
 			layer.recordings.dispose()
+			layer.recordingChannels.dispose()
 			events.disconnect()
 		},
 	}
@@ -638,6 +646,17 @@ export type {
 } from "./decoder-settings-store.ts"
 export { SpectrumLimitsStore } from "./spectrum-limits-store.ts"
 export { SystemStore } from "./system-store.ts"
+export {
+	CHANNELS_WINDOW_MAX,
+	RecordingChannelsStore,
+	channelKey,
+	channelsUnsupported,
+} from "./recording-channels-store.ts"
+export type {
+	ChannelsMeta,
+	ChannelsQuery,
+	ChannelsState,
+} from "./recording-channels-store.ts"
 export {
 	RECORDING_DELETE_GRACE_MS,
 	RECORDINGS_WINDOW_MAX,

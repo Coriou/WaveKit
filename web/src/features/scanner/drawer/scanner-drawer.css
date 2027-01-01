@@ -67,6 +67,47 @@
 		font-size: var(--wk-fs-sm);
 		color: var(--wk-text-2);
 	}
+	/* part of the history is missing (HistoryNotice.tsx): a calm box whose size does not change with its step */
+	.wks-history {
+		flex: none;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		margin: 0 14px 12px;
+		padding: 12px;
+		border-radius: var(--wk-r-3);
+		background: rgba(var(--wk-ink-rgb), 0.05);
+		font-size: var(--wk-fs-sm);
+		line-height: 1.5;
+		color: var(--wk-text-2);
+	}
+	.wks-history-title {
+		margin: 0;
+		font-family: var(--wk-font-ui);
+		font-size: var(--wk-fs-md);
+		font-weight: 600;
+		color: var(--wk-text);
+	}
+	.wks-history-texts {
+		display: grid;
+	}
+	.wks-history-texts > p {
+		grid-area: 1 / 1;
+		margin: 0;
+		visibility: hidden;
+	}
+	.wks-history-texts > p[data-shown] {
+		visibility: visible;
+	}
+	.wks-history-quiet {
+		margin: 0;
+		color: var(--wk-text-3);
+	}
+	.wks-history-act {
+		display: flex;
+		gap: 8px;
+		padding-top: 4px;
+	}
 	.wks-watch {
 		display: flex;
 		align-items: center;

@@ -117,6 +117,25 @@
 	.wk-shell-mode b {
 		color: var(--wk-text);
 	}
+	/* narrow phones: the ten digits keep their size, the room comes from around them */
+	@media (max-width: 389px) {
+		.wk-shell-tuner-head {
+			gap: 8px;
+			padding: 0 4px 0 12px;
+		}
+		.wk-shell-tuner-head > .wk-shell-vsep {
+			display: none;
+		}
+		.wk-shell-tuner-head > .wk-shell-mode {
+			padding: 0 6px;
+		}
+	}
+	/* under 360px the bandwidth is read in the panel, one tap away */
+	@media (max-width: 359px) {
+		.wk-shell-bw {
+			display: none;
+		}
+	}
 	.wk-shell-tuner-head .wk-btn[aria-expanded="true"] {
 		background: rgba(var(--wk-accent-rgb), 0.1);
 	}

@@ -50,6 +50,23 @@ export const tunerStateSchema = z.object({
 		})
 		.optional()
 		.catch(undefined),
+	// Absent on older cores; malformed advice only hides the hint.
+	gainAdvice: z
+		.discriminatedUnion("state", [
+			z.object({ state: z.literal("none") }),
+			z.object({
+				state: z.literal("too-high"),
+				since: z.string(),
+				durationMs: z.number(),
+				sampledComponents: z.number(),
+				lowRailPercent: z.number(),
+				highRailPercent: z.number(),
+				shoulderPercent: z.number(),
+				centerPercent: z.number(),
+			}),
+		])
+		.optional()
+		.catch(undefined),
 })
 
 const rangeSchema = z.object({ min: int, max: int })

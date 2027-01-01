@@ -7,27 +7,12 @@
 		display: flex;
 		flex-direction: column;
 	}
-	.wkac-head {
-		flex: none;
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		height: 61px;
-		box-sizing: border-box;
-		padding: 15px 10px 10px 18px;
-	}
 	.wkac-count {
 		flex: none;
 		font-size: var(--wk-fs-xs);
 		color: var(--wk-text-3);
 		font-variant-numeric: tabular-nums;
 	}
-	.wkac-hide {
-		flex: none;
-		font-size: var(--wk-fs-md);
-		font-weight: 400;
-	}
-
 	/* empty: how to pin, and what you hear most */
 	.wkac-empty {
 		flex: 1;

@@ -79,6 +79,7 @@ import {
 	suggest,
 	timeLabel,
 } from "./model.ts"
+import { channelsPane, setChannelsOpen } from "./pane.ts"
 import type { RecFilter } from "./ui-store.ts"
 import {
 	addToken,
@@ -248,6 +249,7 @@ function HeaderActions({ usable }: { usable: boolean }) {
 		s => s.tokens.length > 0 || s.text.trim() !== "",
 	)
 	const showCopies = useStore(recordingsUi, s => s.showCopies)
+	const byFrequency = useStore(channelsPane, s => s.open)
 	if (!usable) return null
 	const count = headerCount(meta, filter, searching, !showCopies)
 	const kept = meta?.counts?.kept ?? null
@@ -257,6 +259,21 @@ function HeaderActions({ usable }: { usable: boolean }) {
 				{count ?? ""}
 			</span>
 			<span className="wkr-head-gap" />
+			<button
+				type="button"
+				className="wk-chip"
+				aria-label="Frequencies"
+				aria-pressed={byFrequency}
+				title={
+					byFrequency
+						? "Hide the frequencies"
+						: "Show the recordings by frequency, beside the list"
+				}
+				onClick={() => setChannelsOpen(!byFrequency)}
+			>
+				<Icon name="columns" size={16} className="wkr-freq-icon" />
+				<span className="wkr-freq-word">Frequencies</span>
+			</button>
 			<Seg<RecFilter>
 				label="Show"
 				value={filter}
@@ -265,7 +282,14 @@ function HeaderActions({ usable }: { usable: boolean }) {
 					{ value: "all", label: "All" },
 					{
 						value: "kept",
-						label: `Kept${kept !== null && kept > 0 ? ` ${countText(kept)}` : ""}`,
+						label: (
+							<>
+								Kept
+								{kept !== null && kept > 0 && (
+									<span className="wkr-kept-n">{` ${countText(kept)}`}</span>
+								)}
+							</>
+						),
 					},
 				]}
 			/>

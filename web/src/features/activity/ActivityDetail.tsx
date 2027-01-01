@@ -2,14 +2,13 @@
 // position, the stored JSON), what it probably is (a hypothesis from its stack: "Likely a paging-network idle
 // beacon …"), who earlier rows of its stack said it is when this decode does not (a separate "Latest known" block,
 // identity only), where, when and how strong it was heard, links to tune it and to its Scanner discovery, and the
-// rows folded with it (or, opened by a link, earlier events from the same sender). A transmission's event (a kept
-// recording, a live analog transmission, a call with audio) also offers Details, the door to its Transmission
-// view; a kept recording's ids and raw numbers sit in a collapsed expert section, never in its card.
+// rows folded with it (or, opened by a link, earlier events from the same sender). A transmission (a kept recording, a
+// live analog transmission, a call with audio) has one page, the Transmission view: a link to its event goes there
+// as soon as the event says what it is.
 import type {
 	ActivityRecord,
 	ActivitySummary,
 	Discovery,
-	JsonValue,
 } from "@wavekit/api-types"
 import { useEffect, useMemo, useRef, useState } from "react"
 
@@ -27,11 +26,9 @@ import { Label } from "../../ui/Label.tsx"
 import { clockText, dateText, useDisplay } from "../display.ts"
 import { formatMHz } from "../format.ts"
 import { summaryOfRecord } from "../messages/card.ts"
-import { JsonView } from "../messages/JsonView.tsx"
 import { MessageCard } from "../messages/MessageCard.tsx"
 import { openDiscovery } from "../scanner/ui-store.ts"
-import { isTransmissionRow, openTransmission } from "../transmission/nav.ts"
-import { recordingChangeDetails, utcText } from "../transmission/words.ts"
+import { openActivityRow, openTransmission } from "../transmission/nav.ts"
 import { ActivityRow, FoldedRow } from "./ActivityList.tsx"
 import { RecordingBlock } from "./ActivityPlayback.tsx"
 import type { ActivityStack, KnownIdentity } from "./fold.ts"
@@ -45,6 +42,7 @@ import {
 import { fieldText, rowView } from "./rows.ts"
 import { pagerDetailItem } from "./pager-detail.ts"
 import { noteRecordStart } from "./row-time.ts"
+import { transmissionRowOf } from "./transmission-link.ts"
 import {
 	aircraftKey,
 	useAircraftFleet,
@@ -134,11 +132,28 @@ export function ActivityDetail({
 		const abort = new AbortController()
 		setState("loading")
 		setRecord(null)
-		fetchActivityRecord(data.api, eventId, abort.signal).then(
-			r => {
+		const load = async () => {
+			const r = await fetchActivityRecord(data.api, eventId, abort.signal)
+			const row =
+				r && listed === null
+					? await transmissionRowOf(data.api, r, abort.signal)
+					: null
+			return { r, row }
+		}
+		load().then(
+			({ r, row }) => {
 				if (abort.signal.aborted) return
 				noteRecordStart(r)
 				noteRecordingRecord(r)
+				if (row) {
+					openTransmission(
+						{ event: eventId },
+						{ host: "activity", label: "Activity" },
+						row,
+					)
+					activity.open(null)
+					return
+				}
 				setRecord(r)
 				setState(r === null ? "gone" : "ready")
 			},
@@ -149,7 +164,7 @@ export function ActivityDetail({
 			},
 		)
 		return () => abort.abort()
-	}, [data.api, eventId])
+	}, [data.api, activity, eventId, listed])
 
 	// opened by its id (a link): the row is rebuilt from the stored record
 	const item = useMemo(
@@ -248,9 +263,6 @@ export function ActivityDetail({
 	const alsoHeard = stack ? otherChannels(stack.channelsHz, hz) : []
 	const provenance =
 		record?.kind === "decoder-reception" ? record.payload.provenance : null
-	const transmission = item !== null && isTransmissionRow(item)
-	// a kept recording's receiver id is expert data (its Details), not a Heard row
-	const keptFile = item?.kind === "recording-change"
 
 	const detailItem = item
 		? withoutUnknownType(pagerDetailItem(item, record))
@@ -289,24 +301,8 @@ export function ActivityDetail({
 				)}
 				{stack && <WhatItIs stack={stack} />}
 				{stack && item && <LatestKnown known={knownFor(stack, item)} />}
-				{((entityKey !== null && v) || discovery !== null || transmission) && (
+				{((entityKey !== null && v) || discovery !== null) && (
 					<div className="wka-detail-actions">
-						{transmission && item && (
-							<Button
-								variant="tonal"
-								size="sm"
-								title="Everything known about this transmission"
-								onClick={() =>
-									openTransmission(
-										{ event: item.eventId },
-										{ host: "activity", label: "Activity" },
-										item,
-									)
-								}
-							>
-								Details
-							</Button>
-						)}
 						{entityKey !== null && v && (
 							<Button
 								variant="tonal"
@@ -399,7 +395,7 @@ export function ActivityDetail({
 							<dd>{item.decoderId}</dd>
 						</div>
 					)}
-					{item?.sourceId && !keptFile && (
+					{item?.sourceId && (
 						<div className="wka-field">
 							<dt>Receiver</dt>
 							<dd>{item.sourceId}</dd>
@@ -427,10 +423,6 @@ export function ActivityDetail({
 						)}
 				</dl>
 
-				{record?.kind === "recording-change" && (
-					<KeptRecordingDetails record={record} />
-				)}
-
 				{stack && stack.members.length > 1 ? (
 					<>
 						<Label>
@@ -445,7 +437,7 @@ export function ActivityDetail({
 									measure={noop}
 									cursor={false}
 									current={m.eventId === eventId}
-									onOpen={() => activity.open(m)}
+									onOpen={() => openActivityRow(m, activity)}
 								/>
 							))}
 						</div>
@@ -469,7 +461,7 @@ export function ActivityDetail({
 										cursor={false}
 										current={false}
 										fresh={false}
-										onOpen={() => activity.open(r)}
+										onOpen={() => openActivityRow(r, activity)}
 									/>
 								))}
 							</div>
@@ -482,43 +474,6 @@ export function ActivityDetail({
 }
 
 const noop = () => undefined
-
-/** A kept recording's ids and raw numbers, collapsed: what the card no longer prints. */
-function KeptRecordingDetails({
-	record,
-}: {
-	record: Extract<ActivityRecord, { kind: "recording-change" }>
-}) {
-	useDisplay() // the times follow Settings › Display
-	const rows = recordingChangeDetails(record.payload)
-	return (
-		<details className="wka-expert">
-			<summary>Ids and raw values</summary>
-			<dl className="wka-fields">
-				{rows.map(r => (
-					<div key={r.term} className="wka-field">
-						<dt>{r.term}</dt>
-						<dd>
-							{r.code ? (
-								<code>{r.value}</code>
-							) : r.iso !== null ? (
-								<time dateTime={r.iso} title={utcText(r.iso)}>
-									{r.value}
-								</time>
-							) : (
-								<span>{r.value}</span>
-							)}
-							{r.hint !== null && (
-								<span className="wka-field-hint">{r.hint}</span>
-							)}
-						</dd>
-					</div>
-				))}
-			</dl>
-			<JsonView data={record.payload as unknown as JsonValue} maxHeight={220} />
-		</details>
-	)
-}
 
 /**
  * Who earlier rows of the stack said it is, when this decode does not (an aircraft's callsign on a

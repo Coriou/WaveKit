@@ -20,6 +20,45 @@
 		flex: 1;
 		min-width: 0;
 	}
+	/* an attached pane's header: title, count, the pane's own controls, Hide (ui/PaneHead.tsx) */
+	.wk-pane-head {
+		flex: none;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 61px;
+		box-sizing: border-box;
+		padding: 15px 10px 10px 18px;
+	}
+	.wk-pane-head[data-mode="screen"] {
+		padding-left: 8px;
+	}
+	.wk-pane-head > .wk-h2 {
+		flex: none;
+	}
+	.wk-pane-back {
+		flex: none;
+		padding: 0 10px 0 4px;
+		gap: 2px;
+		font-size: var(--wk-fs-md);
+	}
+	.wk-pane-count {
+		flex: none;
+		font-size: var(--wk-fs-xs);
+		color: var(--wk-text-3);
+		font-variant-numeric: tabular-nums;
+	}
+	.wk-pane-count[data-dim] {
+		opacity: 0.5;
+	}
+	.wk-pane-gap {
+		flex: 1;
+	}
+	.wk-pane-hide {
+		flex: none;
+		font-size: var(--wk-fs-md);
+		font-weight: 400;
+	}
 	.wk-panel-progress {
 		flex: none;
 		display: block;

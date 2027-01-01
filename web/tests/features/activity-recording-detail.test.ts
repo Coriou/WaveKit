@@ -1,8 +1,6 @@
 // The Activity detail of a transmission's event speaks in words: a kept recording's card shows its channel on the
 // raster in MHz, local times and durations in seconds, never its raw ids, Hz with decimals or ISO times (those sit
-// in the collapsed expert section); a live analog transmission's codes are sentences; the detail offers Details,
-// the door to the Transmission view.
-import { readFileSync } from "node:fs"
+// in the Transmission view's Technical details); a live analog transmission's codes are sentences.
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it } from "vitest"
@@ -16,10 +14,7 @@ import {
 	summaryOfRecord,
 } from "../../src/features/messages/card.ts"
 import { PlayerDock } from "../../src/features/playback/PlayerDock.tsx"
-import {
-	recordingChangeDetails,
-	recordingChangeText,
-} from "../../src/features/transmission/words.ts"
+import { recordingChangeText } from "../../src/features/transmission/words.ts"
 import { playerCompactForced } from "../../src/shell/layout/stores.ts"
 
 const KEPT: Extract<ActivityRecord, { kind: "recording-change" }> = {
@@ -83,7 +78,7 @@ describe("a kept recording's event in words", () => {
 		expect(v.fields.find(f => f.label === "Duration")?.value).toBe("8 s")
 		const shown = JSON.stringify(v.fields)
 		for (const raw of RAW) expect(shown).not.toContain(raw)
-		// the JSON toggle moves to the expert section
+		// its JSON is in the Transmission view's Technical details
 		expect(v.raw).toBeNull()
 		expect(rawOf(KEPT)).toBeNull()
 	})
@@ -101,41 +96,6 @@ describe("a kept recording's event in words", () => {
 			{ key: "channel", label: "Channel", value: "145.5625 MHz" },
 			{ key: "duration", label: "Duration", value: "8 s" },
 		])
-	})
-
-	it("keeps every id and raw number for the expert section, the measured centre in MHz", () => {
-		const d = recordingChangeDetails(KEPT.payload)
-		const by = Object.fromEntries(d.map(r => [r.term, r.value]))
-		expect(by).toMatchObject({
-			Recording: "scan:d_A~analog-1.wav",
-			Discovery: "d_A",
-			"Owner discovery": "d_B",
-			Observation: "o_A",
-			Receiver: "rx-1",
-			Measured: "145.562753 MHz (+253 Hz)",
-			Duration: "8 s",
-			Change: "Kept: the file was saved",
-			"Channel frequency": "145.5625 MHz",
-		})
-		// the important facts first, the ids last
-		expect(d.map(r => r.term).slice(0, 3)).toEqual([
-			"Change",
-			"Channel frequency",
-			"Measured",
-		])
-		expect(d.at(-1)?.term).toBe("Observation")
-		expect(d.find(r => r.term === "Change")?.code).toBe(false)
-		expect(d.some(r => r.term === "Channel Hz")).toBe(false)
-		const started = d.find(r => r.term === "Transmission started")
-		expect(started?.iso).toBe("2026-11-23T17:30:21.000Z")
-		expect(started?.code).toBe(false)
-		expect(started?.value).not.toContain("T17")
-		expect(`${started?.value ?? ""} ${started?.hint ?? ""}`).toContain(
-			"17:30:21",
-		)
-		expect(d.some(r => r.term.includes("ms") || r.term.includes("(UTC)"))).toBe(
-			false,
-		)
 	})
 
 	it("a change code WaveKit has no sentence for reads in plain words", () => {
@@ -172,19 +132,6 @@ describe("a kept recording's event in words", () => {
 			label: "Ended",
 			value: "The transmission ended",
 		})
-	})
-
-	it("the detail offers Details, the door to the Transmission view, and a collapsed expert section", () => {
-		const detail = readFileSync(
-			new URL(
-				"../../src/features/activity/ActivityDetail.tsx",
-				import.meta.url,
-			),
-			"utf8",
-		)
-		expect(detail).toContain("isTransmissionRow(item)")
-		expect(detail).toContain('{ host: "activity", label: "Activity" }')
-		expect(detail).toContain('<details className="wka-expert">')
 	})
 })
 

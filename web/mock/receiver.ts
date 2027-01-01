@@ -28,6 +28,7 @@ import type {
 	ReceiverCapabilities,
 	ReceiverControlEvidence,
 	TunerControlMode,
+	TunerGainAdvice,
 	TunerDirectSampling,
 	TunerGainMode,
 	TunerRelayStatus,
@@ -61,7 +62,24 @@ export interface ReceiverMockControls {
 	 * TunerController.applyOperatorBandGain does. Scanner hops in the mock never apply band gains.
 	 */
 	operatorRetuned(hz: number): void
+	/** Raises or ends the core's gain advice; a tuning write ends it too, as on the core. */
+	gainAdvice(state: TunerGainAdvice["state"]): TunerState
 }
+
+/** A synthetic "gain may be too high" advice, seen for four minutes. */
+export const mockGainTooHigh = (): Extract<
+	TunerGainAdvice,
+	{ state: "too-high" }
+> => ({
+	state: "too-high",
+	since: new Date(Date.now() - 60_000).toISOString(),
+	durationMs: 240_000,
+	sampledComponents: 15_728_640,
+	lowRailPercent: 2.4,
+	highRailPercent: 2.1,
+	shoulderPercent: 1.3,
+	centerPercent: 18.6,
+})
 
 /** R820T on rtl_tcp: tuner type 5 in the header, 29 gains (RTL_TUNER_GAIN_TABLES[5]). */
 const TUNER_TYPE = 5
@@ -224,6 +242,8 @@ export function registerReceiverMock(
 	/** One rtl_tcp command written: the core's bookkeeping and events (sendCommand). */
 	const sent = (command: string, value: number, apply: () => void) => {
 		apply()
+		// any tuning write starts the core's observation over
+		if (tuner.gainAdvice) tuner.gainAdvice = { state: "none" }
 		tuner.commandCount += 1
 		tuner.lastCommandAt = new Date().toISOString()
 		delete tuner.lastError
@@ -756,6 +776,11 @@ export function registerReceiverMock(
 
 	return {
 		operatorRetuned,
+		gainAdvice(state) {
+			tuner.gainAdvice = state === "none" ? { state } : mockGainTooHigh()
+			stateChanged()
+			return { ...tuner }
+		},
 		relayClient(active, remote = "192.168.1.23:51544") {
 			if (active) {
 				relay.clients = 1

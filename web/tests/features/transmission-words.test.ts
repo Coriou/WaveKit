@@ -277,7 +277,7 @@ describe("formatting", () => {
 
 	it("states one rounded number with what it is relative to", () => {
 		expect(signalText(24.4)).toBe("Strong, 24 dB over the noise")
-		expect(signalText(12)).toBe("Clear, 12 dB over the noise")
+		expect(signalText(12)).toBe("Medium, 12 dB over the noise")
 		expect(signalText(4.6)).toBe("Weak, 5 dB over the noise")
 		expect(signalText(null)).toBeNull()
 	})
@@ -361,7 +361,7 @@ describe("What we know", () => {
 			said(dto({ tone, signal: { snrDb, peakDbfs: null, flags: [] } }))[1]
 		expect(at(24.2)).toEqual(["Signal", "Strong", "24 dB over the noise", 3])
 		expect(at(19.9)).toEqual(["Signal", "Strong", "20 dB over the noise", 3])
-		expect(at(12)).toEqual(["Signal", "Clear", "12 dB over the noise", 2])
+		expect(at(12)).toEqual(["Signal", "Medium", "12 dB over the noise", 2])
 		expect(at(4)).toEqual(["Signal", "Weak", "4 dB over the noise", 1])
 	})
 

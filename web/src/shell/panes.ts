@@ -7,6 +7,7 @@ import { lazy, type ComponentType } from "react"
 import type { PaneContentProps } from "./drawers/types.ts"
 import type { DrawerId } from "./store.ts"
 import { activityPane, setActivityPaneOpen } from "../features/activity/pane.ts"
+import { channelsPane, setChannelsOpen } from "../features/recordings/pane.ts"
 import { closePlan, scannerUi } from "../features/scanner/ui-store.ts"
 
 export interface DrawerPane {
@@ -42,6 +43,15 @@ export const DRAWER_PANES: Readonly<Partial<Record<DrawerId, DrawerPane>>> = {
 		subscribe: listener => activityPane.subscribe(() => listener()),
 		hide: () => setActivityPaneOpen(false),
 		Content: lazy(() => import("./drawers/ActivityColumnsPane.tsx")),
+	},
+	recordings: {
+		label: "Recordings by frequency",
+		pushIn: true,
+		task: false,
+		wanted: () => channelsPane.get().open,
+		subscribe: listener => channelsPane.subscribe(() => listener()),
+		hide: () => setChannelsOpen(false),
+		Content: lazy(() => import("./drawers/RecordingChannelsPane.tsx")),
 	},
 }
 

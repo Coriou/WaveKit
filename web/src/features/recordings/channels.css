@@ -1,0 +1,154 @@
+/* The Frequencies pane (docs/web/DESIGN.md, "Recordings by frequency"): layout glue over wk-row. One grid for every
+   line, so frequencies, kinds, times and numbers stand in columns without rules or column heads. */
+@layer wk-app {
+	.wkrf-pane {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		flex-direction: column;
+	}
+	.wkrf-pane[data-mode="screen"] {
+		position: relative;
+		inset: auto;
+	}
+	.wkrf-order {
+		flex: none;
+		display: flex;
+		padding: 0 14px 10px;
+	}
+	.wkrf-list,
+	.wkrf-wrap {
+		position: relative;
+		flex: 1;
+		min-height: 0;
+		display: flex;
+		flex-direction: column;
+	}
+	.wkrf-top {
+		flex: none;
+		padding: 0 8px 4px;
+	}
+	.wkrf-scroll {
+		flex: 1;
+		min-height: 0;
+		overflow: hidden auto;
+		overscroll-behavior: contain;
+		overflow-anchor: none;
+		padding: 0 8px 10px;
+	}
+	.wkrf-row {
+		display: grid;
+		grid-template-columns: 84px minmax(0, 3fr) minmax(104px, 2fr) 72px 56px;
+		align-items: center;
+		gap: 12px;
+		width: 100%;
+		height: 40px;
+		padding: 0 12px 0 10px;
+		border: 0;
+		font: inherit;
+		font-size: var(--wk-fs-md);
+		cursor: pointer;
+	}
+	.wkrf-row:focus-visible {
+		outline: none;
+		box-shadow: inset 0 0 0 1.5px var(--wk-focus);
+	}
+	.wkrf-scroll .wkrf-row {
+		position: absolute;
+		inset: 0 0 auto;
+	}
+	.wkrf-wrap[hidden] {
+		display: none;
+	}
+	.wkrf-mhz {
+		font-weight: 700;
+		font-variant-numeric: tabular-nums;
+	}
+	.wkrf-all {
+		grid-column: 1 / 3;
+		font-weight: 700;
+	}
+	.wkrf-top .wkrf-count {
+		grid-column: 5;
+	}
+	.wkrf-name {
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+		color: var(--wk-text-2);
+	}
+	.wkrf-kind,
+	.wkrf-heard {
+		font-size: var(--wk-fs-xs);
+		color: var(--wk-text-3);
+		white-space: nowrap;
+	}
+	.wkrf-heard,
+	.wkrf-count {
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* a screen of the drawer: two lines, the same facts */
+	.wkrf-pane[data-mode="screen"] .wkrf-row {
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		grid-template-areas: "mhz name count" "kind kind heard";
+		row-gap: 0;
+		align-content: center;
+		height: 56px;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-mhz {
+		grid-area: mhz;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-name {
+		grid-area: name;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-all {
+		grid-area: 1 / 1 / 2 / 3;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-kind {
+		grid-area: kind;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-heard {
+		grid-area: heard;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-count {
+		grid-area: count;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-top .wkrf-row {
+		height: 44px;
+		grid-template-areas: "mhz name count";
+	}
+
+	/* loading: the lines to come, one bar each where the text will stand */
+	.wkrf-loading {
+		padding: 0 8px;
+	}
+	.wkrf-loading .wk-skel-caption {
+		padding-inline: 10px;
+	}
+	.wkrf-loading .wk-skel-row {
+		min-height: 38px;
+		padding: 0 12px 0 10px;
+	}
+	.wkrf-loading .wk-skel-tile,
+	.wkrf-loading .wk-skel-lines span + span {
+		display: none;
+	}
+	.wkrf-pane[data-mode="screen"] .wkrf-loading .wk-skel-row {
+		min-height: 54px;
+	}
+
+	.wkrf-empty {
+		flex: 1;
+		min-height: 0;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		padding: 24px;
+		text-align: center;
+	}
+}

@@ -6,7 +6,13 @@ import {
 import { SCANNER_RECORDER_ERRORS } from "@wavekit/api-types"
 import type { RecordingTone } from "@wavekit/api-types"
 import { randomUUID } from "node:crypto"
-import { constants, linkSync, lstatSync, type Stats } from "node:fs"
+import {
+	constants,
+	linkSync,
+	lstatSync,
+	type BigIntStats,
+	type Stats,
+} from "node:fs"
 import {
 	link,
 	lstat,
@@ -569,6 +575,46 @@ const IntentSchema = z
 			})
 	})
 type Intent = z.infer<typeof IntentSchema>
+
+/** A descriptor's identity at the read, kept only until this batch's ordered decision. */
+interface ReadStamp {
+	path: string
+	info: BigIntStats
+}
+type RecordingRead = {
+	stamps: ReadStamp[]
+	marker: AnalogReceipt | null
+	valid: boolean | null
+}
+
+/** Discard a speculative read on replacement, in-place change or a new symlink anywhere in the path. */
+async function stillCurrent(stamps: readonly ReadStamp[]): Promise<boolean> {
+	const checks = await Promise.all(
+		stamps.map(async ({ path, info }) => {
+			const [canonical, current] = await Promise.allSettled([
+				realpath(path),
+				lstat(path, { bigint: true }),
+			])
+			if (
+				canonical.status !== "fulfilled" ||
+				canonical.value !== path ||
+				current.status !== "fulfilled"
+			)
+				return false
+			const now = current.value
+			return (
+				now.isFile() &&
+				now.dev === info.dev &&
+				now.ino === info.ino &&
+				now.size === info.size &&
+				now.ctimeNs === info.ctimeNs &&
+				now.mtimeNs === info.mtimeNs
+			)
+		}),
+	)
+	return checks.every(Boolean)
+}
+
 export interface AnalogInput {
 	discoveryId: string
 	observationId: string
@@ -750,7 +796,11 @@ export interface AnalogHandle {
 	 * quarantine configured, deletes it as any other cancel does. A privacy veto can still
 	 * withdraw the noise file until the operation settles.
 	 */
-	cancel(cut?: AnalogCut, noise?: NoiseQuarantineFacts, veto?: AbortSignal): void
+	cancel(
+		cut?: AnalogCut,
+		noise?: NoiseQuarantineFacts,
+		veto?: AbortSignal,
+	): void
 	/**
 	 * Set once `ready` resolved: what the admission left short (AnalogRoomShort), null when it
 	 * left room for the next recording (or was refused). Absent on handles that never admit.
@@ -975,10 +1025,10 @@ function addOperation(inventory: Inventory, scan: OperationScan): void {
 	}
 }
 /**
- * Operation ids a full scan reads at once: 8 = twice libuv's default thread pool of 4, enough
- * to keep every pool thread busy (each id is a chain of dependent lstat/open/read calls), small
- * enough that MAX_RECOVERY_OPERATIONS ids never queue more than 8 chains.
+ * Startup runs at most 16 independent read chains, each with at most one descriptor.
+ * A full scan with the recorder live keeps its lower limit of eight.
  */
+const RECOVERY_CONCURRENCY = 16
 const SCAN_CONCURRENCY = 8
 /**
  * Operation ids an audit reads at once while no analog operation is active: 4, libuv's default
@@ -1210,6 +1260,7 @@ export class AnalogOperations {
 	/** Artifacts the last retention pass kept because their owner is unknown (table full). */
 	unknownHeldRetained = 0
 	private recovery: Promise<AnalogReconciliation[]> | null = null
+	private stopping: Promise<void> | null = null
 	/** Folders held in `.set-aside/` at the last scan (ANALOG_SET_ASIDE_MAX evictable, see there). */
 	private setAsideHeld = 0
 	private lastSetAsideReason: AnalogSetAsideReason | null = null
@@ -1922,7 +1973,9 @@ export class AnalogOperations {
 					// Moved: the part is gone, as an unlink leaves it. Not moved: deleted below.
 					if (
 						!op.noiseRecall?.veto.aborted &&
-						(await quarantine(path, ids, noise, op.noiseRecall).catch(() => false))
+						(await quarantine(path, ids, noise, op.noiseRecall).catch(
+							() => false,
+						))
 					)
 						return
 				}
@@ -2548,7 +2601,8 @@ export class AnalogOperations {
 			if (nativeCode(cause) !== "ENOENT") throw cause
 		}
 	}
-	private safeTargetSync(path: string): void {
+	/** Returns true for an existing regular file, false only for an absent leaf. */
+	private safeTargetSync(path: string): boolean {
 		const absolute = resolve(path)
 		if (!absolute.startsWith(this.root + sep))
 			throw coded("recovery-incomplete", "Path leaves storage root")
@@ -2563,8 +2617,10 @@ export class AnalogOperations {
 			const info = lstatSync(path)
 			if (info.isSymbolicLink() || !info.isFile())
 				throw coded("recovery-incomplete", "Unsafe marker target")
+			return true
 		} catch (cause) {
 			if (nativeCode(cause) !== "ENOENT") throw cause
+			return false
 		}
 	}
 	private async closeRead(handle: FileHandle): Promise<void> {
@@ -2576,16 +2632,30 @@ export class AnalogOperations {
 			throw cause
 		}
 	}
-	private async readJson(path: string): Promise<unknown> {
+	private async openRead(path: string): Promise<FileHandle> {
 		if (this.unconfirmedReads.size)
 			throw coded("cleanup-failed", "Read descriptor closure unconfirmed")
 		await this.safeTarget(path)
-		const handle = await (this.io.readOpen?.(
-			path,
-			constants.O_RDONLY | constants.O_NOFOLLOW,
-		) ?? open(path, constants.O_RDONLY | constants.O_NOFOLLOW))
+		// A sibling may have failed to close while the ancestor checks were running.
+		if (this.unconfirmedReads.size)
+			throw coded("cleanup-failed", "Read descriptor closure unconfirmed")
+		const flags = constants.O_RDONLY | constants.O_NOFOLLOW
+		return this.io.readOpen?.(path, flags) ?? open(path, flags)
+	}
+	private async readInfo(
+		handle: FileHandle,
+		path: string,
+		stamps?: ReadStamp[],
+	) {
+		if (!stamps) return handle.stat()
+		const info = await handle.stat({ bigint: true })
+		stamps.push({ path, info })
+		return { size: Number(info.size), isFile: () => info.isFile() }
+	}
+	private async readJson(path: string, stamps?: ReadStamp[]): Promise<unknown> {
+		const handle = await this.openRead(path)
 		try {
-			const info = await handle.stat()
+			const info = await this.readInfo(handle, path, stamps)
 			if (!info.isFile() || info.size > MAX_OPERATION_METADATA_BYTES)
 				throw coded("recovery-incomplete", "Invalid metadata size")
 			const bytes = Buffer.alloc(info.size)
@@ -2609,15 +2679,12 @@ export class AnalogOperations {
 	private async mediaValid(
 		intent: Intent,
 		receipt: AnalogReceipt,
+		stamps?: ReadStamp[],
 	): Promise<boolean> {
-		if (this.unconfirmedReads.size)
-			throw coded("cleanup-failed", "Read descriptor closure unconfirmed")
-		await this.safeTarget(this.finalPath(intent))
 		const path = this.finalPath(intent)
-		const flags = constants.O_RDONLY | constants.O_NOFOLLOW
-		const handle = await (this.io.readOpen?.(path, flags) ?? open(path, flags))
+		const handle = await this.openRead(path)
 		try {
-			const info = await handle.stat()
+			const info = await this.readInfo(handle, path, stamps)
 			const header = Buffer.alloc(44)
 			let offset = 0
 			while (offset < 44) {
@@ -3180,12 +3247,12 @@ export class AnalogOperations {
 		return { cls, ageMs: Number.isFinite(at) ? at : Number.POSITIVE_INFINITY }
 	}
 	/**
-	 * The full scan: every operation id listed, SCAN_CONCURRENCY at once (reads only), then the
+	 * The full scan: every operation id listed, bounded concurrent reads, then the
 	 * set-aside moves, under the lock. Replaces the inventory; the only path that can clear an
 	 * unknown one. Startup recovery runs it, so does any refresh while the inventory is unknown
 	 * and an audit that met crash residue; steady-state work refreshes single ids instead.
 	 */
-	private async scanInventory(): Promise<void> {
+	private async scanInventory(startup = false): Promise<void> {
 		this.scanEpoch++
 		this.residuePending = false
 		if (this.unconfirmedReads.size) {
@@ -3198,16 +3265,23 @@ export class AnalogOperations {
 			if (listing.invalid) next.unknown = true
 			const scans = await mapLimited(
 				[...listing.ids],
-				SCAN_CONCURRENCY,
-				([id, has]) => this.scanOperation(id, has),
+				startup ? RECOVERY_CONCURRENCY : SCAN_CONCURRENCY,
+				async ([id, has]) => {
+					if ((startup && this.stopped) || this.unconfirmedReads.size)
+						return null
+					return this.scanOperation(id, has)
+				},
 			)
+			if (startup && this.stopped) return
 			const residue: OperationScan["residue"] = []
 			for (const scan of scans) {
+				if (!scan) continue
 				addOperation(next, scan)
 				residue.push(...scan.residue)
 			}
 			this.pruneSearches(listing.ids)
-			if (residue.length || listing.setAsidePresent)
+			if (this.unconfirmedReads.size) next.unknown = true
+			else if (residue.length || listing.setAsidePresent)
 				await this.tendSetAside(
 					join(this.root, ".analog-operations"),
 					residue,
@@ -3359,8 +3433,11 @@ export class AnalogOperations {
 	}
 
 	recover(): Promise<AnalogReconciliation[]> {
+		// A restart cannot lift the stop flag underneath a batch that is still draining.
+		if (this.stopping) return this.stopping.then(() => this.recover())
 		if (this.stopped && this.active.size === 0) {
 			this.stopped = false
+			this.initialized = false
 			this.recovery = null
 		}
 		this.recovery ??= this.exclusive(async () => {
@@ -3379,8 +3456,9 @@ export class AnalogOperations {
 					},
 				]
 			}
-			await this.scanInventory()
+			await this.scanInventory(true)
 			const results: AnalogReconciliation[] = []
+			if (this.stopped) return results
 			if (this.inventory.unknown) {
 				this.initialized = true
 				for (const intent of this.inventory.intents.values())
@@ -3402,12 +3480,19 @@ export class AnalogOperations {
 			// The ids reconciliation changed on disk (cleanups, receipt.tmp unlinks): only they
 			// are read again, not every operation.
 			const changed = new Set<string>()
-			for (const intent of this.inventory.intents.values()) {
+			const reads = this.recoveryReads(
+				[...this.inventory.intents.values()],
+				intent => this.prefetchRecording(intent),
+			)
+			for await (const [intent, read] of reads) {
 				if (this.active.has(intent.operationId)) continue
-				results.push(await this.reconcile(intent, changed))
+				results.push(await this.reconcile(intent, changed, read))
 			}
+			if (this.stopped || this.unconfirmedReads.size) return results
 			await this.refresh(changed)
+			if (this.stopped || this.unconfirmedReads.size) return results
 			await this.loadCopies()
+			if (this.stopped || this.unconfirmedReads.size) return results
 			this.initialized = true
 			this.notify({ kind: "copies-loaded" })
 			return results
@@ -3436,9 +3521,75 @@ export class AnalogOperations {
 		if (this.closureUncertain(operationId))
 			throw coded("cleanup-failed", "Descriptor closure remains unconfirmed")
 	}
+	/**
+	 * Drain a bounded batch before the first decision, even if a read throws. No
+	 * descriptor is still closing during an unlink, and a failed close fences the
+	 * whole pending batch. Nothing from a batch survives its ordered replay.
+	 */
+	private async *recoveryReads<T, R>(
+		items: readonly T[],
+		read: (item: T) => Promise<R>,
+	): AsyncGenerator<[T, R]> {
+		for (
+			let i = 0;
+			i < items.length && !this.stopped;
+			i += RECOVERY_CONCURRENCY
+		) {
+			const batch = items.slice(i, i + RECOVERY_CONCURRENCY)
+			const reads = await Promise.allSettled(batch.map(read))
+			for (const [index, item] of batch.entries()) {
+				if (this.stopped) return
+				const result = reads[index]!
+				if (result.status === "rejected") throw result.reason
+				yield [item, result.value]
+			}
+		}
+	}
+	private async readMarker(
+		intent: Intent,
+		stamps?: ReadStamp[],
+	): Promise<AnalogReceipt> {
+		return freeze(
+			AnalogReceiptSchema.parse(
+				await this.readJson(
+					join(this.opDir(intent.operationId), "receipt.json"),
+					stamps,
+				),
+			),
+		)
+	}
+	/** Only read ahead. A missing marker can authorize cleanup, so establish absence in turn. */
+	private async prefetchRecording(
+		intent: Intent,
+	): Promise<RecordingRead | undefined> {
+		const id = intent.operationId
+		if (
+			this.active.has(id) ||
+			this.closureUncertain(id) ||
+			this.inventory.cleanup.has(id)
+		)
+			return
+		const stamps: ReadStamp[] = []
+		let marker: AnalogReceipt | null = null
+		try {
+			marker = await this.readMarker(intent, stamps)
+			if (!this.matches(intent, marker) || this.stopped)
+				return { marker, valid: null, stamps }
+			const valid = await this.mediaValid(intent, marker, stamps)
+			return { marker, valid, stamps }
+		} catch (cause) {
+			// A failed open or stat leaves no identity for that file. Retry in order:
+			// the receipt alone cannot establish that an inaccessible WAV is unchanged.
+			const expectedStamps = marker === null ? 1 : 2
+			if (nativeCode(cause) === "ENOENT" || stamps.length < expectedStamps)
+				return
+			return { marker, valid: null, stamps }
+		}
+	}
 	private async reconcile(
 		intent: Intent,
 		changed?: Set<string>,
+		read?: RecordingRead,
 	): Promise<AnalogReconciliation> {
 		const result = (
 			status: AnalogReconciliation["status"],
@@ -3476,15 +3627,12 @@ export class AnalogOperations {
 				return result("quarantined", "cleanup-failed", "cleanup-failed")
 			}
 		}
+		if (read && !(await stillCurrent(read.stamps))) read = undefined
+		if (read?.marker === null)
+			return result("quarantined", "recovery-incomplete", "receipt-unreadable")
 		let marker: AnalogReceipt
 		try {
-			marker = freeze(
-				AnalogReceiptSchema.parse(
-					await this.readJson(
-						join(this.opDir(intent.operationId), "receipt.json"),
-					),
-				),
-			)
+			marker = read?.marker ?? (await this.readMarker(intent))
 		} catch (cause) {
 			if (nativeCode(cause) !== "ENOENT")
 				return result(
@@ -3515,11 +3663,23 @@ export class AnalogOperations {
 						"recovery-incomplete",
 						"authority-unhealthy",
 					)
-				await this.cleanupOwned(intent, true, true)
+				await this.cleanupOwned(intent, true, "unfinalized")
 				return { ...result("cleaned", null), residueBytes: 0 }
 			} catch (cause) {
-				if (cause instanceof ScannerApiError) this.context.keptSkipped?.(1)
-				return result("quarantined", "cleanup-failed", "cleanup-failed")
+				if (!(cause instanceof ReceiptRestored)) {
+					if (cause instanceof ScannerApiError) this.context.keptSkipped?.(1)
+					return result("quarantined", "cleanup-failed", "cleanup-failed")
+				}
+				// Resume normal validation once, without retrying deletion if it vanishes again.
+				try {
+					marker = await this.readMarker(intent)
+				} catch {
+					return result(
+						"quarantined",
+						"recovery-incomplete",
+						"receipt-unreadable",
+					)
+				}
 			}
 		}
 		try {
@@ -3527,7 +3687,9 @@ export class AnalogOperations {
 				return result("quarantined", "recovery-incomplete", "not-finalized")
 			if (!this.matches(intent, marker))
 				return result("quarantined", "recovery-incomplete", "receipt-mismatch")
-			if (!(await this.mediaValid(intent, marker)))
+			if (read?.valid === null)
+				return result("quarantined", "recovery-incomplete", "recovery-error")
+			if (!(read?.valid ?? (await this.mediaValid(intent, marker))))
 				return result("quarantined", "recovery-incomplete", "media-invalid")
 			const prepared = this.context.adapter.buildCommitPlan(
 				intent.operationId,
@@ -3589,6 +3751,7 @@ export class AnalogOperations {
 		return Promise.all(operations.map(op => op.settled))
 	}
 	stop(): Promise<void> {
+		if (this.stopping) return this.stopping
 		this.stopped = true
 		const operations = [...this.active.values()]
 		for (const op of operations) {
@@ -3599,7 +3762,15 @@ export class AnalogOperations {
 			op.writer?.cancel()
 			void this.finishOperation(op, "shutdown")
 		}
-		return Promise.all(operations.map(op => op.settled)).then(() => undefined)
+		this.stopping = Promise.all([
+			this.recovery?.catch(() => undefined),
+			...operations.map(op => op.settled),
+		])
+			.then(() => undefined)
+			.finally(() => {
+				this.stopping = null
+			})
+		return this.stopping
 	}
 	async hasCleanup(id: string): Promise<boolean> {
 		return this.exclusive(async () => {
@@ -3834,6 +4005,17 @@ export class AnalogOperations {
 				throw coded("cleanup-failed", "Owned recording cleanup pending")
 		})
 	}
+	/** A missing receipt is the authority for recovery cleanup, unlike an explicit delete. */
+	private requireAbsentReceipt(intent: Intent): void {
+		const path = join(this.opDir(intent.operationId), "receipt.json")
+		try {
+			if (!this.safeTargetSync(path)) return
+		} catch (cause) {
+			// A missing ancestor must not look like ENOENT from the media unlink.
+			throw coded("cleanup-failed", "Cannot establish receipt absence", cause)
+		}
+		throw new ReceiptRestored()
+	}
 	private async validateCleanupMarker(intent: Intent): Promise<void> {
 		try {
 			const marker = AnalogReceiptSchema.parse(
@@ -3862,7 +4044,7 @@ export class AnalogOperations {
 	private async cleanupOwned(
 		intent: Intent,
 		ownedIntent: boolean,
-		ownedMedia: boolean,
+		ownedMedia: boolean | "unfinalized",
 		stillOwned: () => boolean = () =>
 			this.heldElsewhere(intent, [intent.discoveryId]) === undefined,
 		mediaRemoved?: () => void,
@@ -3907,11 +4089,12 @@ export class AnalogOperations {
 	private async removeOwnedFiles(
 		intent: Intent,
 		ownedIntent: boolean,
-		ownedMedia: boolean,
+		ownedMedia: boolean | "unfinalized",
 		ownedNow: () => boolean,
 		mediaRemoved?: () => void,
 	): Promise<void> {
-		if (ownedIntent) await this.validateCleanupMarker(intent)
+		if (ownedMedia === "unfinalized") this.requireAbsentReceipt(intent)
+		else if (ownedIntent) await this.validateCleanupMarker(intent)
 		const remove = async (path: string): Promise<void> => {
 			this.requireCleanupClosure(intent.operationId)
 			if (!this.context.adapter.authorityHealthy())
@@ -3929,6 +4112,10 @@ export class AnalogOperations {
 					(this.heldUnknown(intent.discoveryId) || !ownedNow())
 				)
 					throw heldRefusal()
+				// Last check after all ownership callbacks, with no await before unlink.
+				// Another process can still restore between the two filesystem calls.
+				if (path === final && ownedMedia === "unfinalized")
+					this.requireAbsentReceipt(intent)
 				await this.io.unlink(path)
 			} catch (cause) {
 				if (nativeCode(cause) !== "ENOENT") throw cause
@@ -3949,6 +4136,11 @@ export class AnalogOperations {
 			RECORDING_FACTS_TEMP,
 			RECORDING_FACTS_FILE,
 		]) {
+			// Recovery never owns a receipt that appeared after the WAV unlink.
+			if (name === "receipt.json" && ownedMedia === "unfinalized") {
+				this.requireAbsentReceipt(intent)
+				continue
+			}
 			try {
 				await remove(join(dir, name))
 			} catch (cause) {
@@ -4027,15 +4219,34 @@ export class AnalogOperations {
 			return
 		}
 		let removed = false
-		for (const name of names) {
+		const reads = this.recoveryReads(names, async name => {
+			const mark = copyMarkIdOf(name)
+			// The inventory already excludes held operations. Only listed ids have
+			// a mark to read. Recheck the hold in turn before touching the index.
+			if (!mark || mark.temp || !this.inventory.intents.has(mark.operationId))
+				return
+			const stamps: ReadStamp[] = []
+			const facts = await this.readCopyMark(
+				join(dir, name),
+				mark.operationId,
+				stamps,
+			)
+			return { facts, stamps }
+		})
+		for await (const [name, read] of reads) {
+			if (this.unconfirmedReads.size) break
 			const mark = copyMarkIdOf(name)
 			if (mark === null || this.context.heldOperation?.(mark.operationId))
 				continue
 			const path = join(dir, name)
-			if (!mark.temp && this.inventory.intents.has(mark.operationId)) {
-				let facts = await this.readCopyMark(path, mark.operationId)
-				if (facts === "unreadable")
+			if (read) {
+				let facts = read.facts
+				if (facts !== "unreadable" && !(await stillCurrent(read.stamps))) {
 					facts = await this.readCopyMark(path, mark.operationId)
+				}
+				if (facts === "unreadable" && !this.unconfirmedReads.size)
+					facts = await this.readCopyMark(path, mark.operationId)
+				if (this.unconfirmedReads.size || this.stopped) break
 				if (facts === "unreadable") continue
 				if (facts !== null) {
 					this.copyIndex.set(mark.operationId, facts)
@@ -4064,15 +4275,12 @@ export class AnalogOperations {
 	private async readCopyMark(
 		path: string,
 		operationId: string,
+		stamps?: ReadStamp[],
 	): Promise<CopyFacts | null | "unreadable"> {
 		try {
-			await this.safeTarget(path)
-			const handle = await (this.io.readOpen?.(
-				path,
-				constants.O_RDONLY | constants.O_NOFOLLOW,
-			) ?? open(path, constants.O_RDONLY | constants.O_NOFOLLOW))
+			const handle = await this.openRead(path)
 			try {
-				const info = await handle.stat()
+				const info = await this.readInfo(handle, path, stamps)
 				if (!info.isFile() || info.size > COPY_FACTS_MAX_BYTES) return null
 				const bytes = Buffer.alloc(info.size)
 				let offset = 0
@@ -4095,7 +4303,7 @@ export class AnalogOperations {
 					return null
 				}
 			} finally {
-				await handle.close()
+				await this.closeRead(handle)
 			}
 		} catch {
 			return "unreadable"
@@ -4518,6 +4726,16 @@ export class AnalogOperations {
 				}
 			})
 		})
+	}
+}
+
+/** Stop missing-receipt cleanup and check the newly appeared recording in order. */
+class ReceiptRestored extends WaveKitError {
+	constructor() {
+		super(
+			"Recording receipt appeared during recovery",
+			"SCANNER_ANALOG_RECOVERY_AMBIGUOUS",
+		)
 	}
 }
 

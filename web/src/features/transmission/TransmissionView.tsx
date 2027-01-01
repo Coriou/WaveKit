@@ -884,8 +884,9 @@ function ChannelDoors({ t }: { t: TransmissionDto }) {
 	const summary = t.channelSummary
 	const line = summary
 		? [
-				summary.timesHeard !== null
-					? `Heard ${summary.timesHeard} times${summary.since ? ` since ${startText(summary.since).split(",")[0] ?? ""}` : ""}`
+				// the count behind it is the scanner's own checks, not transmissions: only its first date speaks
+				summary.since
+					? `First heard ${startText(summary.since).split(",")[0] ?? ""}`
 					: null,
 				summary.usualCtcssHz !== null
 					? `usually ${ctcssText(summary.usualCtcssHz)}`

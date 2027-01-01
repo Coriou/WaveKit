@@ -62,6 +62,8 @@ export interface RecordingsQuery {
 	source?: string
 	minHz?: number
 	maxHz?: number
+	/** One channel of the frequency list (its `frequencyHz`), or the recordings that tell no frequency. */
+	groupHz?: number | "unknown"
 	/** Text, 1 to RECORDINGS_QUERY_TEXT_MAX characters (longer text is cut there). */
 	q?: string
 }
@@ -166,6 +168,7 @@ export function recordingsParams(
 	if (q.source !== undefined) p["source"] = q.source
 	if (q.minHz !== undefined) p["minHz"] = Math.round(q.minHz)
 	if (q.maxHz !== undefined) p["maxHz"] = Math.round(q.maxHz)
+	if (q.groupHz !== undefined) p["groupHz"] = q.groupHz
 	const text = q.q?.trim().slice(0, RECORDINGS_QUERY_TEXT_MAX)
 	if (text) p["q"] = text
 	return p
@@ -196,6 +199,48 @@ const withSet = (set: ReadonlySet<string>, id: string, on: boolean) => {
 	if (on) next.add(id)
 	else next.delete(id)
 	return next
+}
+
+/**
+ * Follows the catalogue's `recordings` channel: a notice of another revision than `revision()`, or a reconnect,
+ * runs `notify`; in a hidden tab once it shows again. Returns the detach.
+ */
+export function followRecordings(
+	events: EventsClient,
+	revision: () => number | null | undefined,
+	notify: () => void,
+): () => void {
+	let hiddenChange = false
+	const changed = (now: number | null) => {
+		if (now !== null && now === revision()) return
+		if (
+			typeof document !== "undefined" &&
+			document.visibilityState === "hidden"
+		) {
+			hiddenChange = true
+			return
+		}
+		notify()
+	}
+	const onVisible = () => {
+		if (document.visibilityState !== "visible" || !hiddenChange) return
+		hiddenChange = false
+		notify()
+	}
+	const offs = [
+		events.subscribe(["recordings"]),
+		events.on("recordings:changed", data =>
+			changed(typeof data?.revision === "number" ? data.revision : null),
+		),
+		events.onReconnected(() => changed(null)),
+	]
+	if (typeof document !== "undefined") {
+		document.addEventListener("visibilitychange", onVisible)
+		offs.push(() => document.removeEventListener("visibilitychange", onVisible))
+	}
+	return () => {
+		for (const off of offs) off()
+	}
 }
 
 export class RecordingsStore extends PagedFeed<
@@ -263,6 +308,11 @@ export class RecordingsStore extends PagedFeed<
 			this.detachLive = null
 			this.stop()
 		}
+	}
+
+	/** The core takes `copies=false` (copiesKnown): the frequency list asks it the same way. */
+	takesCopies(): boolean {
+		return this.copiesKnown
 	}
 
 	/** The search changed. Never rejects. */
@@ -504,41 +554,12 @@ export class RecordingsStore extends PagedFeed<
 
 	/** The `recordings` channel while attached; a notice or a reconnect re-reads the head. */
 	private follow(): void {
-		const events = this.events
-		if (events === null) return
-		let hiddenChange = false
-		const changed = (revision: number | null) => {
-			if (revision !== null && revision === this.get().meta?.revision) return
-			if (
-				typeof document !== "undefined" &&
-				document.visibilityState === "hidden"
-			) {
-				hiddenChange = true
-				return
-			}
-			void this.notify()
-		}
-		const onVisible = () => {
-			if (document.visibilityState !== "visible" || !hiddenChange) return
-			hiddenChange = false
-			void this.notify()
-		}
-		const offs = [
-			events.subscribe(["recordings"]),
-			events.on("recordings:changed", data =>
-				changed(typeof data?.revision === "number" ? data.revision : null),
-			),
-			events.onReconnected(() => changed(null)),
-		]
-		if (typeof document !== "undefined") {
-			document.addEventListener("visibilitychange", onVisible)
-			offs.push(() =>
-				document.removeEventListener("visibilitychange", onVisible),
-			)
-		}
-		this.detachLive = () => {
-			for (const off of offs) off()
-		}
+		if (this.events === null) return
+		this.detachLive = followRecordings(
+			this.events,
+			() => this.get().meta?.revision,
+			() => void this.notify(),
+		)
 	}
 
 	private mark(which: keyof RecordingMarks, id: string, on: boolean): void {

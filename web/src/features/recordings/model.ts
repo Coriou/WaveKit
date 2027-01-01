@@ -329,7 +329,17 @@ export function headerCount(
 
 // ---- search
 
-export type RecTokenKind = "talkgroup" | "radio" | "frequency" | "kind" | "text"
+export type RecTokenKind =
+	| "talkgroup"
+	| "radio"
+	| "frequency"
+	| "kind"
+	| "text"
+	/** A channel chosen in the Frequencies pane (its Hz, or UNKNOWN_CHANNEL). */
+	| "channel"
+
+/** The channel of the recordings that tell no frequency, as the core's `groupHz` names it. */
+export const UNKNOWN_CHANNEL = "unknown"
 
 export interface RecToken {
 	kind: RecTokenKind
@@ -401,7 +411,11 @@ export function recordingsQuery(ui: {
 		if (t.kind === "talkgroup") q.talkgroup = t.value
 		else if (t.kind === "radio") q.source = t.value
 		else if (t.kind === "kind") q.kind = t.value as RecordingInventoryKind
-		else if (t.kind === "frequency") {
+		else if (t.kind === "channel") {
+			const hz = Number(t.value)
+			if (t.value === UNKNOWN_CHANNEL) q.groupHz = UNKNOWN_CHANNEL
+			else if (Number.isFinite(hz)) q.groupHz = hz
+		} else if (t.kind === "frequency") {
 			const hz = Number(t.value)
 			if (Number.isFinite(hz)) {
 				q.minHz = hz - FREQ_SPAN_HZ

@@ -30,18 +30,24 @@ const render = (services: AppServices) =>
 		),
 	)
 
-async function loaded(): Promise<{
+async function loaded(options: { gainAdvice?: boolean } = {}): Promise<{
 	services: AppServices
 	close: () => Promise<void>
 	relayClient: (active: boolean) => void
 }> {
-	const server = await buildMockServer({ port: 0 })
+	const server = await buildMockServer({ port: 0, ...options })
 	await server.app.ready()
 	const services = createServices({
 		fetch: async (input, init) => {
 			const res = await server.app.inject({
 				method: (init?.method ?? "GET") as "GET" | "POST",
 				url: input,
+				...(typeof init?.body === "string"
+					? {
+							payload: init.body,
+							headers: { "content-type": "application/json" },
+						}
+					: {}),
 			})
 			return new Response(res.body, { status: res.statusCode })
 		},
@@ -103,6 +109,27 @@ describe("Receiver island panel", () => {
 		)
 		expect(html).toContain("Take control")
 		expect(html).toMatch(/<input type="range"[^>]*disabled=""/)
+		await close()
+	})
+
+	it("puts one closed gain hint in the quiet line's place while the core advises it", async () => {
+		const { services, close } = await loaded({ gainAdvice: true })
+		const html = render(services)
+		expect(html).toContain("Gain may be too high")
+		expect(html).toContain('aria-label="Put this hint aside"')
+		expect(html).not.toContain("own gain table")
+		expect(html).not.toContain("Try one step lower")
+		await close()
+	})
+
+	it("steps the gain down only through the gain command, which ends the advice", async () => {
+		const { services, close } = await loaded({ gainAdvice: true })
+		const ok = await services.data.receiver.setManualGain("rtl-0", 280)
+		expect(ok).toBe(true)
+		const state = services.data.tuner.state("rtl-0") as TunerState
+		expect(state.gain).toBe(280)
+		expect(state.gainAdvice).toEqual({ state: "none" })
+		expect(render(services)).not.toContain("Gain may be too high")
 		await close()
 	})
 })

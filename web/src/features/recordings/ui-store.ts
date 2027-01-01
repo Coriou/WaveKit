@@ -44,9 +44,22 @@ export function setText(text: string): void {
 	recordingsUi.update(s => ({ ...s, text }))
 }
 
-/** Adds a chip; it replaces the chip of its kind (one value per core filter). */
-export function addToken(t: RecToken): void {
-	recordingsUi.update(s => ({ ...s, tokens: withToken(s.tokens, t), text: "" }))
+/** Adds a chip; it replaces the chip of its kind (one value per core filter). Typed text became it, unless `keepText`. */
+export function addToken(t: RecToken, keepText = false): void {
+	recordingsUi.update(s => ({
+		...s,
+		tokens: withToken(s.tokens, t),
+		text: keepText ? s.text : "",
+	}))
+}
+
+/** Every frequency again: the chosen channel's chip goes, the rest of the search stays. */
+export function dropChannel(): void {
+	recordingsUi.update(s =>
+		s.tokens.some(t => t.kind === "channel")
+			? { ...s, tokens: s.tokens.filter(t => t.kind !== "channel") }
+			: s,
+	)
 }
 
 export function removeToken(index: number): void {

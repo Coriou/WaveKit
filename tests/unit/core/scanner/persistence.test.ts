@@ -659,6 +659,9 @@ describe("ScannerPersistence properties", () => {
 							}
 						})
 						await Promise.all(writes)
+						// A write past the cap queues a prune of its own. A real restart never reads the directory
+						// while it runs: wait for it, with loose caps.
+						await p.pruneJournal({ maxBytes: 1e9, maxAgeDays: 1_000 })
 						const files = await journalFiles(dir)
 						const newest = files.at(-1)
 						if (torn && newest !== undefined)

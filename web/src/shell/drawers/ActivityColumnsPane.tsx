@@ -31,6 +31,7 @@ import {
 import { Button } from "../../ui/Button.tsx"
 import { Icon } from "../../ui/Icon.tsx"
 import { IconButton } from "../../ui/IconButton.tsx"
+import { PaneHead } from "../../ui/PaneHead.tsx"
 import { openActivityRow } from "../../features/transmission/nav.ts"
 import { showAppToast } from "../toast.ts"
 import type { PaneContentProps } from "./types.ts"
@@ -50,23 +51,12 @@ export default function ActivityColumnsPane({ onHide }: PaneContentProps) {
 
 	return (
 		<section className="wkac-pane" aria-label="Activity columns">
-			<header className="wkac-head">
-				<h2 className="wk-h2">Columns</h2>
-				{n > 0 && (
-					<span className="wkac-count">
-						{n} of {MAX_COLUMNS}
-					</span>
-				)}
-				<span className="wkf-gap" />
-				<Button
-					variant="ghost"
-					className="wkac-hide"
-					title="Hide the columns. Columns in the Activity header brings them back."
-					onClick={onHide}
-				>
-					Hide
-				</Button>
-			</header>
+			<PaneHead
+				title="Columns"
+				count={n > 0 ? `${n} of ${MAX_COLUMNS}` : null}
+				hideTitle="Hide the columns. Columns in the Activity header brings them back."
+				onHide={onHide}
+			/>
 			{n === 0 ? <EmptyPane /> : <Columns columns={columns} />}
 		</section>
 	)
