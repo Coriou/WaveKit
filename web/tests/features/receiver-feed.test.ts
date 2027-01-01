@@ -769,7 +769,8 @@ describe("receiver feed: the island", () => {
 		const feeds = feedControllerFor(data)
 		const row = data.sources.byId("rtl-0")
 		if (!row) throw new Error("no source")
-		const since = "2027-01-01T00:00:00.000Z"
+		// later than the mock's own feed, which starts at the current time
+		const since = new Date(Date.now() + 60_000).toISOString()
 		const push = (state: SourceFeedState, connected: boolean) =>
 			data.sources.set({
 				...data.sources.get(),
