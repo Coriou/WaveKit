@@ -1319,6 +1319,14 @@ Condensed + Noto Sans, Tabler-based icons).
   *Clear* promised a voice one can understand, and the number only measures strength. The channel's
   door says **First heard 12 Nov** instead of *Heard 349522 times*: the count was the scanner's
   checks, not transmissions.
+- **Recordings without a clear voice fold (2027-01-01).** The core says which recordings have no
+  clear voice, and keeps no more and no fewer for it. Neighbours become one line, `12 without a clear voice`, half a
+  row high, only a chevron, no colour, its times in the rows' time column. *Why not a filter or a section:* the
+  list stays one list in time order and nothing is hidden without saying so, in place, one click away.
+  The words say what was not found, never what the sound is: the core can be wrong. One alone keeps its
+  row, only softer. What is selected, linked or playing is always drawn, and while the pointer or
+  the focus is in the list a drawn row never folds. They never stack with each other: the number on the
+  line, the rows it opens and Next are one list (`web/src/ui/quiet-folds.ts`, shared by both lists).
 
 ## Open questions and next topics
 

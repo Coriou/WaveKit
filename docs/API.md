@@ -7442,7 +7442,10 @@ A default recording page looks like this.
   recording admission's measured numbers and codes: `frequencyHz`, `reason`,
   `strength`, `branch`, `levelFrames`, `spreadDb`, `p10Dbfs`, `periodicShare`,
   `burstFrames`, `loudPitchShare`, `topSpreadDb`, `loudLevelDbfs`; null when the
-  recorder passed none), plus `tone` (since 2026-11-23): the sub-audible tone the
+  recorder passed none), optionally `noClearVoice` (since 2027-01-01; boolean: no clear
+  voice was measured in the file; absent when not measured, for a digital signal and on older files.
+  Absent also once a decoder named what the file holds. It describes the file for lists and never
+  decides what is kept: a weak, distant voice can read true), plus `tone` (since 2026-11-23): the sub-audible tone the
   file was sent with, as the recorder's own CTCSS detector and DCS decoder
   measured it over the file's activity (both hear the same audio, low-passed at
   300 Hz): `{ "kind": "dcs", "code": "023", "polarity": "normal" }` when its DCS
@@ -8328,7 +8331,9 @@ A `recording-change` record's `payload`: `change` (`"finalized"`),
 `sourceId`, `frequencyHz` (the recorded centre, as measured or demodulated;
 null when unknown), `observationStartedAt` (the observation's start: a long
 transmission rolls over into several files, so a later file starts after it),
-`durationMs` (audio length), `finalizedAt` (when kept) and, since 2026-11-16,
+`durationMs` (audio length), `finalizedAt` (when kept), since 2027-01-01 `noClearVoice`
+(as in the recording's `facts`, absent once a decoder named what the file holds; when it is true the
+event's summary has a `noClearVoice` field) and, since 2026-11-16,
 `channel` (`{ discoveryId, frequencyHz }`: the discovery owning the file when
 it was kept, through merges, and that discovery's frequency). The protocol
 stays `analog`. Confirmed POCSAG and FLEX recordings use category `paging`,

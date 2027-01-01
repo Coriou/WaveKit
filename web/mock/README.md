@@ -223,6 +223,9 @@ Start it with `pnpm --filter @wavekit/web mock`, then `pnpm --filter @wavekit/we
 - Many recordings: `WAVEKIT_MOCK_MANY_RECORDINGS=1` (`manyRecordings` in `buildMockServer()`,
   `recordings-many.ts`) serves 4,000 seeded recordings on 500 channels with invented names (two of them very
   long, some channels without one), 180 of them without a frequency, and adds a call every 15 s.
+- Recordings without a clear voice: `WAVEKIT_MOCK_NO_CLEAR_VOICE=1` (`noClearVoice` in
+  `buildMockServer()`) adds runs of short scanner recordings whose facts say `noClearVoice`, to see them
+  fold in Activity and Recordings. With many recordings, about four in ten say it.
 - Recording links, as the core: every dsd-fme call recording has its `call_end` Activity row and
   every scanner analog recording a `recording-change` row (seeded ones within the 45 min history,
   each new call as it lands), linked by the summary's `recording: { id, durationMs }` (the item's

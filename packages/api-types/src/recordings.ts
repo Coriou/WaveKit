@@ -295,6 +295,12 @@ export interface RecordingFacts {
 	 * broken-up tone, older files written before the look).
 	 */
 	tone?: RecordingTone | null | undefined
+	/**
+	 * No clear voice was found in the file, as measured at its finish: true, or false when one may
+	 * be there. Absent: not measured (older files, a digital signal): show it normally. Only
+	 * describes the file, and a weak, distant voice can read true.
+	 */
+	noClearVoice?: boolean | undefined
 	/** The transmission open at the file's first sample; absent on files kept before it. */
 	txId?: string | undefined
 	/** The other transmissions open while the file was (at most 7); absent when none. */

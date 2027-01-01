@@ -701,6 +701,7 @@ export interface AnalogCommitExtra {
 	readonly signal?: AnalogSignalSpan
 	readonly content?: RecordingAudioContent
 	readonly possibleSpeech?: boolean
+	readonly noClearVoice?: boolean
 }
 /** First to last accepted detection in the available input of this segment. */
 export interface AnalogSignalSpan {
@@ -715,6 +716,12 @@ export interface AnalogFinishFacts {
 	readonly content?: RecordingAudioContent
 	/** Even weak or joined speech vetoes a data title at commit. */
 	readonly possibleSpeech?: boolean
+	/**
+	 * The file has no clear voice (recording-verdict.ts noClearVoice); absent when not measured.
+	 * Written to the facts sidecar and sent to Activity. A description for the lists only: no
+	 * keep, discard, quarantine or eviction decision may read it.
+	 */
+	readonly noClearVoice?: boolean
 	/** For Activity only. Neither receipt nor recording retention depends on it. */
 	readonly signal?: AnalogSignalSpan
 	/**
@@ -1097,6 +1104,7 @@ interface Operation {
 	signalSamples?: AnalogCommitExtra["signalSamples"]
 	content?: RecordingAudioContent
 	possibleSpeech?: boolean
+	noClearVoice?: boolean
 	/** The first finish's AnalogFinishFacts.admission as given (validated when the sidecar is written). */
 	admission: unknown
 	/** The first finish's AnalogFinishFacts.tone as given; undefined: none (validated on write). */
@@ -1506,6 +1514,8 @@ export class AnalogOperations {
 					if (facts.signalSamples) op.signalSamples = { ...facts.signalSamples }
 					if (facts.content) op.content = facts.content
 					if (facts.possibleSpeech) op.possibleSpeech = true
+					if (typeof facts.noClearVoice === "boolean")
+						op.noClearVoice = facts.noClearVoice
 					op.admission = facts.admission ?? null
 					op.tone = facts.tone
 					op.txIds = analogTxIdsOf(op.txIds[0], facts.txIds)
@@ -2248,6 +2258,9 @@ export class AnalogOperations {
 						...(op.signalSamples ? { signalSamples: op.signalSamples } : {}),
 						...(op.content ? { content: op.content } : {}),
 						...(op.possibleSpeech ? { possibleSpeech: true } : {}),
+						...(op.noClearVoice === undefined
+							? {}
+							: { noClearVoice: op.noClearVoice }),
 					})
 				} catch {
 					/* immutable commit survives listeners */
@@ -2409,6 +2422,7 @@ export class AnalogOperations {
 				cutActive: receipt.cutActive ?? null,
 				admission: op.admission,
 				tone: op.tone,
+				noClearVoice: op.noClearVoice,
 				txIds: op.txIds,
 			})
 			if (bytes === null) return

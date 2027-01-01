@@ -16,7 +16,11 @@ import type {
 	ActivitySearchPage,
 	ActivitySummary,
 } from "@wavekit/api-types"
-import { ACTIVITY_RENAME_MAX, recordingCategory } from "@wavekit/api-types"
+import {
+	ACTIVITY_RENAME_MAX,
+	noClearVoiceOf,
+	recordingCategory,
+} from "@wavekit/api-types"
 import { z } from "zod/v4"
 
 import type { ApiClient, QueryValue } from "./api-client.ts"
@@ -731,7 +735,10 @@ export class ActivityFeed extends Store<ActivityFeedState> {
 		const { content } = record.payload
 		const category = recordingCategory(content)
 		if (!content || category === "voice") return
-		const fields = row.fields.filter(f => f.key !== "content")
+		const quiet = noClearVoiceOf(record.payload.noClearVoice, content) === true
+		const fields = row.fields.filter(
+			f => f.key !== "content" && (quiet || f.key !== "noClearVoice"),
+		)
 		fields.push({ key: "content", label: "Content", value: content })
 		const title = recordingName(null, { content })
 		const named = { ...row, category, title, fields }

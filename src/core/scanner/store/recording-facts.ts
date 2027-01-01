@@ -430,6 +430,8 @@ export const RecordingFactsSchema = z
 		admission: NoiseQuarantineFactsSchema.nullable(),
 		/** The tone heard over the file; null: both detectors analysed enough and heard none; absent: not determined. */
 		tone: RecordingToneSchema.nullable().optional(),
+		/** No clear voice in the file (recording-verdict.ts noClearVoice); absent: not measured. Display only. */
+		noClearVoice: z.boolean().optional(),
 		/** The transmission open at the file's first sample; absent on files kept before it. */
 		txId: z.string().regex(TX_ID).optional(),
 		/** The other transmissions open while the file was (at most 7); absent when none. */
@@ -464,6 +466,7 @@ export interface RecordingFactsInput {
 	admission: unknown
 	/** The recorder's tone fact (toneFactOf); undefined: none, the member is left out. */
 	tone?: unknown
+	noClearVoice?: boolean | undefined
 	/** The file's transmissions, start id first; empty or absent: no transmission members. */
 	txIds?: readonly string[]
 }
@@ -510,6 +513,9 @@ export function recordingFactsBytes(input: RecordingFactsInput): Buffer | null {
 		},
 		admission: admission.success ? admission.data : null,
 		...(tone?.success === true ? { tone: tone.data } : {}),
+		...(input.noClearVoice === undefined
+			? {}
+			: { noClearVoice: input.noClearVoice }),
 		...txMembersOf(input.txIds),
 	})
 	if (!parsed.success) return null

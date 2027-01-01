@@ -26,7 +26,6 @@ import {
 } from "../../src/features/activity/fold.ts"
 import type { FoldFamily } from "../../src/features/activity/fold.ts"
 import {
-	endIsNear,
 	channelsText,
 	foldedText,
 	heldText,
@@ -42,6 +41,7 @@ import {
 } from "../../src/features/activity/ActivityDetail.tsx"
 import { displayStore } from "../../src/features/display.ts"
 import { stackEntries } from "../../src/features/activity/rows.ts"
+import { endIsNear } from "../../src/ui/virtual-rows.ts"
 import { MAX_ITEMS, mergeNewest } from "../../src/data/activity-feed.ts"
 
 /** The one list these tests fold (an ActivityFeed's identity and capacity). */

@@ -553,6 +553,8 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   one, says what failed with **Try again**, and the list tries again on its own after 2, 4, 8, 16
   then every 30 s.
   Repeats fold into one row per thing going on (see [Activity folding](#activity-folding)).
+  Neighbouring recordings without a clear voice fold into one quiet line
+  (see [Recordings without a clear voice](#recordings-without-a-clear-voice)).
   The count beside the list title (`2,350`) is the number of events the core counts for the
   search, the same unit and digit grouping as the category filters (not the folded rows on screen); past the core's counting cap
   (50,000 events) it reads `50,000+`, at least that many. A pinned column shown in its
@@ -625,7 +627,9 @@ the core (`Branch congested` in its log), the holes stay until the load comes do
   rows kept and marked with their time. While the core is still indexing its recordings after a
   start, the list says so and fills in. Closing and opening the drawer again on the same search
   keeps the scroll position. The list is one Tab stop: the row under the cursor; the arrows move
-  it and focus follows; Space and Enter on a button inside a row press that button. The footer
+  it and focus follows; Space and Enter on a button inside a row press that button.
+  Neighbouring recordings without a clear voice fold into one quiet line
+  (see [Recordings without a clear voice](#recordings-without-a-clear-voice)). The footer
   says in words what each recording area holds and what happens at its limit, for example
   `Scanner folder: 214 MB. Auto-clean keeps scanner recordings under 537 MB. IQ captures: 96.0 MB of
 640 MB (new captures are refused at the limit). Kept items are never removed (12). 41.2 GB free
@@ -1016,6 +1020,34 @@ heard…` after a second). An empty list says which case it is: **Nothing heard 
 signals** (opens the Scanner) when nothing narrows it, **Nothing matches yet** with **Clear
 filters** and, for a time range, **Any time** when a search or range does, and **Nothing was heard
 in this range** for a range that has ended.
+
+### Recordings without a clear voice
+
+The core says of some scanner recordings that it found no clear voice in them: a click, a short
+carrier, a data burst. They are recordings like any other and play like them. In Activity and in Recordings, two or
+more of them next to each other show as one quiet line, such as `12 without a clear voice`, with the
+time they span. Click the line, or press Enter on it, and they open right there, in order; do it again
+and they fold back. In Activity, → opens the line and ← closes it. One alone is not folded: its row is
+only drawn more softly. A recording the core says nothing about (a digital call, or a file from an
+older core) shows as before.
+
+- A recording you have selected, linked to or are playing is always shown, just under its line.
+  Closing the line leaves it there.
+- The line always gives the whole number, also while it is open. Counts, filters, search,
+  **Frequencies** and **Next** use every recording, folded or not. In Recordings a line never spans
+  two days. Activity never stacks two of them on one row, so the number is what opens and what
+  **Next** plays.
+- While the pointer or the keyboard is in the list, a row you can see is not folded away, whatever
+  arrives beside it; it folds when they leave. Opening or closing a line always works.
+- Once a decoder names what a recording holds, such as a pager message, it is a row like the others
+  again.
+- Folding only changes what is drawn from the pages already loaded. A run goes on into the next page,
+  so the number on the last line can grow as you scroll. When folded lines leave the list short of the
+  view, it loads the next page by itself: at most 10 pages in Activity, then **Load older**; page by
+  page in Recordings, up to its usual limit. If a page fails, Recordings
+  waits for **Try again**; in Activity, scrolling on or **Load older** asks again.
+- Lines you opened stay open until the page reloads in Recordings, and until you change the search or
+  the layout in Activity. The expanded **Cards** view of Activity does not fold them.
 
 An event's detail shows the event exactly as it was stored. Who rows of its stack heard before it
 said it is (never a later row; the same rule as the list row), when this decode does not say it (a title, callsign, flight, registration or name), is a

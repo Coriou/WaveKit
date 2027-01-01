@@ -16,6 +16,7 @@ import type { Dir } from "node:fs"
 import * as path from "node:path"
 import type { Readable } from "node:stream"
 import {
+	noClearVoiceOf,
 	RECORDING_DSD_KEY,
 	RECORDING_INVENTORY_ID,
 	RECORDINGS_HEADER_READ_BYTES,
@@ -2165,6 +2166,14 @@ export function createRecordingInventory(
 				const measured = options.recordingMeasurements?.(item.key ?? item.id)
 				if (measured?.content) item.content = measured.content
 				if (measured?.signal) item.signal = { ...measured.signal }
+				// Named by a decoder since the file ended: the fact no longer holds.
+				if (
+					item.facts?.noClearVoice !== undefined &&
+					noClearVoiceOf(item.facts.noClearVoice, item.content) === undefined
+				) {
+					item.facts = { ...item.facts }
+					delete item.facts.noClearVoice
+				}
 			}
 			if (kept !== undefined) item.kept = kept
 			if (eventIdOf !== undefined) {

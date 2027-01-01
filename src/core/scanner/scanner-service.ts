@@ -1088,6 +1088,8 @@ export interface ScannerRecordingKept {
 	/** Detected span of this part, excluding pre-roll and hang. */
 	signal?: { startedAt: string; durationMs: number }
 	content: RecordingContent
+	/** No clear voice in the file (recording-verdict.ts noClearVoice); absent when not measured. */
+	noClearVoice?: boolean
 }
 
 export class ScannerService extends EventEmitter {
@@ -5970,6 +5972,9 @@ export class ScannerService extends EventEmitter {
 				extra,
 				this.recordingReplays.get(m.observationId),
 			),
+			...(extra?.noClearVoice === undefined
+				? {}
+				: { noClearVoice: extra.noClearVoice }),
 		}
 		if (
 			kept.content === "unknown" &&

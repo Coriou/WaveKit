@@ -32,6 +32,25 @@ export const FEED_RETRY_MS: readonly number[] = Object.freeze([
 	2000, 4000, 8000, 16_000, 30_000,
 ])
 
+/**
+ * Whether a list whose end is near may ask for the next page by itself. Never after a page failed: that
+ * waits for Try again.
+ */
+export function asksForMore(
+	s: Pick<
+		PagedFeedState<unknown, unknown, unknown>,
+		"status" | "nextCursor" | "loadingMore" | "capped" | "pageError"
+	>,
+): boolean {
+	return (
+		s.status === "ready" &&
+		s.nextCursor !== null &&
+		!s.loadingMore &&
+		!s.capped &&
+		s.pageError === null
+	)
+}
+
 export type FeedStatus = "idle" | "loading" | "ready" | "error"
 
 export interface FeedPage<T, M> {

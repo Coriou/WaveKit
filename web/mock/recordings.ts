@@ -82,12 +82,35 @@ interface Seed {
 	 * member left out), or `false` for a file with no facts at all (an older file). Default: facts without a tone.
 	 */
 	tone?: RecordingTone | null | "absent" | false
+	/** Scanner analog recordings: the core found no clear voice in the file (facts `noClearVoice`). */
+	noClearVoice?: boolean
 	/**
 	 * Scanner analog recordings: a copy (a ghost: the same audio heard again on another frequency) of the seed
 	 * with the same `agoMin` at this frequency (MHz), with the copy's own evidence.
 	 */
 	copyOf?: { mhz: number; evidence: string[] }
 }
+
+/**
+ * A busy channel's files without a clear voice (WAVEKIT_MOCK_NO_CLEAR_VOICE=1), made up: two runs, one file on
+ * its own, and a run the evening before.
+ */
+const NO_CLEAR_VOICE: readonly Seed[] = [
+	...[
+		4, 4.4, 4.9, 5.2, 5.6, 12.3, 12.6, 13, 13.2, 13.5, 13.7, 22, 33, 33.4, 34,
+		34.5, 35, 35.3, 36, 36.4, 37, 37.6, 38, 38.5, 1500, 1502, 1503, 1505, 1509,
+		1511, 1514,
+	].map((agoMin, i) => ({
+		kind: "scanner-analog" as const,
+		agoMin,
+		durationS: 4 + ((i * 7) % 11),
+		mhz: i % 3 === 0 ? 149.5125 : 149.525,
+		content: "unknown" as const,
+		speech: "not-heard" as const,
+		keptBy: "prior-none",
+		noClearVoice: true,
+	})),
+]
 
 const SEEDS: readonly Seed[] = [
 	// The digital-voice call recorder's files (synthetic ids and callsigns): a P25 call, and a
@@ -485,9 +508,9 @@ function factsOf(
 	hz: number,
 	at: Date,
 	modifiedAt: string,
-): RecordingFacts {
+): RecordingFacts & { noClearVoice?: boolean } {
 	const durationMs = s.durationS * 1000
-	const facts: RecordingFacts = {
+	const facts: RecordingFacts & { noClearVoice?: boolean } = {
 		version: 1,
 		operationId: `00000000-0000-4000-8000-${pad(n, 12)}`,
 		discoveryId,
@@ -517,6 +540,7 @@ function factsOf(
 	}
 	if (s.tone !== undefined && s.tone !== "absent" && s.tone !== false)
 		facts.tone = s.tone
+	if (s.noClearVoice !== undefined) facts.noClearVoice = s.noClearVoice
 	return facts
 }
 
@@ -645,12 +669,14 @@ export interface RecordingsState {
 
 export function createRecordingsState(
 	now: () => number = Date.now,
-	options: { many?: boolean } = {},
+	options: { many?: boolean; noClearVoice?: boolean } = {},
 ): RecordingsState {
 	const started = now()
 	const recs = new Map<string, Rec>()
 	const made: { s: Seed; r: Rec }[] = []
-	for (const s of SEEDS) {
+	const seeds =
+		options.noClearVoice === true ? [...SEEDS, ...NO_CLEAR_VOICE] : SEEDS
+	for (const s of seeds) {
 		const r = makeRec(s, new Date(started - s.agoMin * 60_000))
 		recs.set(r.item.id, r)
 		made.push({ s, r })
@@ -675,13 +701,19 @@ export function createRecordingsState(
 		}
 	}
 	const many = options.many === true ? manyRecordings() : null
-	for (const m of many?.recordings ?? []) {
+	for (const [i, m] of (many?.recordings ?? []).entries()) {
+		// with both options about four files in ten have no clear voice, in runs and alone
+		const unclear =
+			options.noClearVoice === true && m.content === "speech" && i % 9 < 5
 		const r = makeRec(
-			{ ...m, tone: false },
+			unclear
+				? { ...m, content: "unknown", speech: "not-heard", noClearVoice: true }
+				: { ...m, tone: false },
 			new Date(started - m.agoMin * 60_000),
 		)
 		r.unlinked = true
-		if (m.content !== undefined) r.item = { ...r.item, content: m.content }
+		if (m.content !== undefined)
+			r.item = { ...r.item, content: unclear ? "unknown" : m.content }
 		recs.set(r.item.id, r)
 	}
 	return {

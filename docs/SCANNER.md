@@ -159,6 +159,9 @@ its measured frequency.
   A 2,800 Hz tone between stretches of hiss can also get this label.
   This check only labels files that pass admission. A protocol name
   requires a confirmed decode.
+- A kept file also says whether a clear voice was found in it. This only folds
+  neighbouring rows in the [lists](WEB-APP.md); a weak, distant voice can be
+  folded too, and no file is discarded because of it.
 - The [digital voice service](DIGITAL-VOICE.md#call-recordings) records calls
   it can verify as clear. WaveKit does not decrypt calls. The scanner's own
   [probe files](engineering/scanner-rules.md#digital-voice-recordings) are unavailable for playback.

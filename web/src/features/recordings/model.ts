@@ -2,6 +2,7 @@
 // (Recordings board). Only fields the core derives are used: nothing here guesses a frequency, a
 // protocol or a name the core did not give. The search runs on the core (GET /api/recordings
 // filters): each chip is one query key, so a chip replaces the one of its kind.
+import { noClearVoiceOf } from "@wavekit/api-types"
 import type {
 	RecordingInventoryItem,
 	RecordingInventoryKind,
@@ -11,6 +12,7 @@ import type {
 
 import { recordingName } from "../../data/recording-names.ts"
 import type { RecordingsQuery } from "../../data/recordings-store.ts"
+import type { QuietEntry, QuietLine } from "../../ui/quiet-folds.ts"
 import { parseFrequency } from "../activity/search.ts"
 import {
 	clockText,
@@ -274,25 +276,62 @@ export interface RecRowEntry {
 	item: RecordingInventoryItem
 	/** Position among the rows, from 1 (aria-posinset). */
 	position: number
+	/** Without a clear voice: drawn softly. */
+	quiet?: boolean
 }
-export type RecEntry = { type: "day"; key: string; label: string } | RecRowEntry
+export type RecEntry =
+	| { type: "day"; key: string; label: string }
+	| { type: "quiet"; key: string; line: QuietLine<RecordingInventoryItem> }
+	| RecRowEntry
 
+/** The core measured no clear voice in it (and no decoder named what it holds). */
+export function isQuietRecording(r: RecordingInventoryItem): boolean {
+	return noClearVoiceOf(r.facts?.noClearVoice, r.content) === true
+}
+
+/** Two rows are under the same day label. */
+export function sameDay(
+	a: RecordingInventoryItem,
+	b: RecordingInventoryItem,
+): boolean {
+	return startOfDay(recordedAt(a)) === startOfDay(recordedAt(b))
+}
+
+/** With `folded` (the items through ui/quiet-folds.ts) a run without a clear voice is one line. */
 export function dayEntries(
 	items: readonly RecordingInventoryItem[],
 	now: Date,
+	folded?: readonly QuietEntry<RecordingInventoryItem>[],
 ): RecEntry[] {
 	const out: RecEntry[] = []
 	let day: number | null = null
-	let position = 0
-	for (const it of items) {
+	const shown: Iterable<QuietEntry<RecordingInventoryItem>> =
+		folded ??
+		items.map((item, index) => ({
+			type: "item" as const,
+			item,
+			index,
+			quiet: false,
+			line: null,
+		}))
+	for (const e of shown) {
+		const it = items[e.index]
+		if (it === undefined) continue
 		const d = recordedAt(it)
 		const key = startOfDay(d)
 		if (key !== day) {
 			day = key
 			out.push({ type: "day", key: `day:${key}`, label: dayLabel(d, now) })
 		}
-		position += 1
-		out.push({ type: "row", key: it.id, item: it, position })
+		if (e.type === "line") out.push({ type: "quiet", key: e.key, line: e })
+		else
+			out.push({
+				type: "row",
+				key: it.id,
+				item: it,
+				position: e.index + 1,
+				...(e.quiet ? { quiet: true } : {}),
+			})
 	}
 	return out
 }

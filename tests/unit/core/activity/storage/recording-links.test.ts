@@ -417,6 +417,47 @@ describe("recording links in the store", () => {
 		await q.close()
 	})
 
+	it("a kept recording's row says it has no clear voice only when measured and not named by a decoder", async () => {
+		const store = await openStore()
+		const cases = [
+			[{ noClearVoice: true, content: "unknown" as const }, true],
+			[{ noClearVoice: true }, true],
+			[{ noClearVoice: true, content: "pocsag" as const }, false],
+			[{ noClearVoice: false, content: "speech" as const }, false],
+			[{}, false],
+		] as const
+		for (const [i, [facts]] of cases.entries())
+			store.admitRecording?.({
+				payload: {
+					change: "finalized",
+					recordingId: SCAN_KEY.replace(/.\.wav$/, `${i}.wav`),
+					recordingKind: "scanner-analog",
+					discoveryId: "d_01JTESTDISCOVERY",
+					observationId: "o_01JTESTOBSERVATION",
+					sourceId: "source-1",
+					frequencyHz: 446_006_250,
+					observationStartedAt: "2026-10-12T00:00:00.000Z",
+					durationMs: 3500,
+					finalizedAt: `2026-10-12T00:00:3${i}.000Z`,
+					...facts,
+				},
+				receivedAt: `2026-10-12T00:00:3${i}.100Z`,
+			})
+		const q = service(store)
+		const { items } = await q.search({ query: { hasRecording: true } })
+		const shown = new Map(
+			items.map(item => [
+				item.recording!.id,
+				item.fields.find(f => f.key === "noClearVoice")?.value,
+			]),
+		)
+		for (const [i, [, expected]] of cases.entries())
+			expect(shown.get(SCAN_KEY.replace(/.\.wav$/, `${i}.wav`))).toBe(
+				expected ? true : undefined,
+			)
+		await q.close()
+	})
+
 	it("backfills a store written before links; the stored path is served as a file name", async () => {
 		const stateDir = await tempDir()
 		const first = await openStore({ stateDir })

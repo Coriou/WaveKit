@@ -301,6 +301,29 @@ describe("late recording names", () => {
 		])
 	})
 
+	it("a decoder's name clears the no-clear-voice fact; a data burst keeps it", async () => {
+		vi.useFakeTimers()
+		const quiet = (seq: number) => ({
+			...recording(seq),
+			fields: [
+				{ key: "content", label: "Content", value: "unknown" },
+				{ key: "noClearVoice", label: "No clear voice", value: true },
+			],
+		})
+		const { feed, rename } = setup(url => {
+			const named = url.endsWith("/evt_2") ? detail(2) : detail(1, "data-burst")
+			return url.includes("/evt_")
+				? { ...named, payload: { ...named.payload, noClearVoice: true } }
+				: page([quiet(2), quiet(1)], null, 2)
+		})
+		await feed.setQuery({})
+		rename("evt_2", "evt_1")
+		await vi.advanceTimersByTimeAsync(1)
+		const keys = feed.get().items.map(i => i.fields.map(f => f.key).sort())
+		expect(feed.get().items.map(i => i.category)).toEqual(["paging", "other"])
+		expect(keys).toEqual([["content"], ["content", "noClearVoice"]])
+	})
+
 	it("follows a held row through release without inserting or moving it", async () => {
 		vi.useFakeTimers()
 		const read = Promise.withResolvers<unknown>()

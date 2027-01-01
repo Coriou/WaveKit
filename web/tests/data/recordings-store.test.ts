@@ -9,6 +9,7 @@ import {
 	FEED_BUSY_MS,
 	FEED_RETRY_MS,
 	FEED_STALL_MS,
+	asksForMore,
 	countNew,
 	mergeHead,
 } from "../../src/data/paged-feed.ts"
@@ -20,6 +21,7 @@ import {
 import type { RecordingsState } from "../../src/data/recordings-store.ts"
 import { ListFoot } from "../../src/features/recordings/RecordingsDrawer.tsx"
 import { panelView } from "../../src/ui/panel-state.ts"
+import { endIsNear } from "../../src/ui/virtual-rows.ts"
 import { json, scripted } from "./fake-fetch.ts"
 
 const item = (
@@ -207,6 +209,37 @@ describe("RecordingsStore: pages and filters", () => {
 			store.dispose()
 		},
 	)
+
+	it("a list that stays short asks for a failed page once, and again only from Try again", async () => {
+		let fails = true
+		const { api, calls } = scripted(call => {
+			if (!call.url.includes("cursor=")) return json(200, page([item(A)], "c1"))
+			return fails
+				? json(500, { message: "page failed" })
+				: json(200, page([item(B)], "c2"))
+		})
+		const store = new RecordingsStore(api)
+		await store.show({})
+		/** What the drawer does after each change: every row is in one folded line, so no height is added. */
+		const settle = async () => {
+			const bottom = { contentPx: 600, scrollTop: 0, viewportPx: 600 }
+			for (let i = 0; i < 3; i++)
+				if (asksForMore(store.get()) && endIsNear(bottom))
+					await store.loadMore()
+		}
+		const pages = () => calls.filter(c => c.url.includes("cursor=")).length
+		await settle()
+		expect(pages()).toBe(1)
+		fails = false
+		await settle()
+		expect(pages()).toBe(1)
+		await store.loadMore()
+		expect(store.get()).toMatchObject({ nextCursor: "c2", pageError: null })
+		// a page that added no height is followed by the next one
+		await settle()
+		expect(pages()).toBe(5)
+		store.dispose()
+	})
 
 	it("drops a paging failure once new recordings fill the window", async () => {
 		let head = [rec(2), rec(1)]

@@ -639,6 +639,8 @@ the row (`activityEventId`, from the store's in-memory link index). Producers:
   **Digital signal**. **Data** is reserved for `decoded-data`. A confirmed
   POCSAG, FLEX or APRS decode gives the protocol name. Neither payloads nor identifiers
   enter the recording title. This classification has no role in retention.
+  The optional `noClearVoice` fact travels the same way, from the facts sidecar to
+  the Activity row and the listing. It is for display only.
   The writer puts the stored content and signal span in the same bounded link
   index at commit and on reload. The catalogue reads both from memory. Pruning
   the row or dropping the link removes those measurements from the listing.

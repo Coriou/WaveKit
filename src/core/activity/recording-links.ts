@@ -26,6 +26,7 @@ import {
 	isRecordingSignal,
 } from "./storage/row.js"
 import {
+	noClearVoiceOf,
 	RECORDINGS_IN_PROGRESS_MS,
 	type RecordingMeasurements,
 } from "@wavekit/api-types"
@@ -87,6 +88,8 @@ export interface RecordingKeptEvent {
 	startedAt?: string | null
 	signal?: { startedAt: string; durationMs: number }
 	content?: RecordingChangePayload["content"]
+	/** No clear voice in the file (display only); malformed: dropped. */
+	noClearVoice?: boolean
 }
 
 export interface RecordingLinkWiringOptions {
@@ -148,6 +151,11 @@ export function recordingChangeOf(
 		kept.channel === undefined || kept.channel === null
 			? null
 			: activityChannelOf(kept.channel)
+	const content = isRecordingContent(kept.content) ? kept.content : undefined
+	const noClearVoice =
+		typeof kept.noClearVoice === "boolean"
+			? noClearVoiceOf(kept.noClearVoice, content)
+			: undefined
 	return {
 		change: "finalized",
 		recordingId: key,
@@ -167,7 +175,8 @@ export function recordingChangeOf(
 		durationMs: duration,
 		finalizedAt: new Date(kept.at).toISOString(),
 		...(isRecordingSignal(kept.signal) ? { signal: { ...kept.signal } } : {}),
-		...(isRecordingContent(kept.content) ? { content: kept.content } : {}),
+		...(content === undefined ? {} : { content }),
+		...(noClearVoice === undefined ? {} : { noClearVoice }),
 		...(channel === null ? {} : { channel }),
 		...txMembersOf(kept),
 	}

@@ -23,6 +23,8 @@ import {
 	transmissionTitle,
 } from "../naming.ts"
 import { formatDuration } from "../recordings/model.ts"
+import { QUIET_LINE_PX } from "../../ui/quiet-folds.ts"
+import type { QuietEntry, QuietLine } from "../../ui/quiet-folds.ts"
 import type { ActivityStack } from "./fold.ts"
 import { MESSAGE_KEYS } from "./fold.ts"
 
@@ -492,15 +494,27 @@ export interface MemberEntry {
 	first: boolean
 }
 
+interface StackEntry {
+	type: "stack"
+	key: string
+	stack: ActivityStack
+	expanded: boolean
+	/** A recording without a clear voice: drawn softly. */
+	quiet?: boolean
+	/** The open quiet line it is listed under. */
+	line?: string | null
+}
+
 export type ListEntry =
 	| { type: "group"; key: string; label: string }
 	| { type: "row"; key: string; item: ActivitySummary }
-	| { type: "stack"; key: string; stack: ActivityStack; expanded: boolean }
+	| StackEntry
 	| MemberEntry
+	| { type: "quiet"; key: string; line: QuietLine<ActivityStack> }
 
-/** The event a row-like entry opens, or null for a group header. */
+/** The event a row-like entry opens, or null for a group header and a quiet line. */
 export function entryEventId(entry: ListEntry): string | null {
-	if (entry.type === "group") return null
+	if (entry.type === "group" || entry.type === "quiet") return null
 	return entry.type === "stack"
 		? entry.stack.latest.eventId
 		: entry.item.eventId
@@ -558,12 +572,14 @@ function groupBucket(t: number, now: number): string {
 /**
  * Stacks under group headers by their latest decode, newest first; an expanded stack is followed by its
  * folded earlier rows (newest first), each keyed by its event so expanding never remounts the stack. A
- * group's label is worked out once per group (by its minute), not once per stack.
+ * group's label is worked out once per group (by its minute), not once per stack. With `folded` (the stacks
+ * through ui/quiet-folds.ts) a run without a clear voice is one line, under the header of its newest stack.
  */
 export function stackEntries(
 	stacks: readonly ActivityStack[],
 	now: number,
 	expanded: ReadonlySet<string>,
+	folded?: readonly QuietEntry<ActivityStack>[],
 ): ListEntry[] {
 	const out: ListEntry[] = []
 	const labelAt = groupLabels(now)
@@ -573,19 +589,40 @@ export function stackEntries(
 	)
 	let lastBucket: string | null = null
 	let last = ""
-	for (const [i, stack] of stacks.entries()) {
-		const time = times[i] as number
+	const shown: Iterable<QuietEntry<ActivityStack>> =
+		folded ??
+		stacks.map((item, index) => ({
+			type: "item" as const,
+			item,
+			index,
+			quiet: false,
+			line: null,
+		}))
+	for (const e of shown) {
+		const time = times[e.index] as number
 		const bucket = groupBucket(time, now)
 		if (bucket !== lastBucket) {
 			lastBucket = bucket
 			const label = labelAt(time)
 			if (label !== last) {
-				out.push({ type: "group", key: `g:${stack.key}`, label })
+				const at = e.type === "line" ? e.key : e.item.key
+				out.push({ type: "group", key: `g:${at}`, label })
 				last = label
 			}
 		}
+		if (e.type === "line") {
+			out.push({ type: "quiet", key: e.key, line: e })
+			continue
+		}
+		const stack = e.item
 		const open = expanded.has(stack.key) && stack.members.length > 1
-		out.push({ type: "stack", key: stack.key, stack, expanded: open })
+		out.push({
+			type: "stack",
+			key: stack.key,
+			stack,
+			expanded: open,
+			...(e.quiet ? { quiet: true, line: e.line } : {}),
+		})
 		if (open)
 			stack.members.forEach((m, i) => {
 				if (i > 0)
@@ -623,6 +660,7 @@ const cardGuess = new WeakMap<ActivityStack, number>()
 /** A first height guess per entry, refined by measurement. */
 export function estimateHeight(entry: ListEntry): number {
 	if (entry.type === "group") return 28
+	if (entry.type === "quiet") return QUIET_LINE_PX
 	if (entry.type === "member") return 30
 	if (entry.type === "row") return rowHeight(entry.item, false)
 	let h = rowGuess.get(entry.stack)
@@ -647,6 +685,7 @@ function rowHeight(item: ActivitySummary, channels: boolean): number {
 /** A first height guess for an event shown as its message card (Cards layout), refined by measurement. */
 export function estimateCardHeight(entry: ListEntry): number {
 	if (entry.type === "group") return 28
+	if (entry.type === "quiet") return QUIET_LINE_PX
 	if (entry.type === "member") return 30
 	if (entry.type === "row") return cardHeight(entry.item)
 	let h = cardGuess.get(entry.stack)

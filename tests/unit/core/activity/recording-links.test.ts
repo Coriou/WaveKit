@@ -275,6 +275,22 @@ describe("kept scanner recordings", () => {
 		)
 	})
 
+	it("carries the no-clear-voice fact, absent when not measured or malformed", () => {
+		for (const noClearVoice of [true, false])
+			expect(recordingChangeOf(kept({ noClearVoice }))?.noClearVoice).toBe(
+				noClearVoice,
+			)
+		for (const event of [
+			kept(),
+			{ ...kept(), noClearVoice: "yes" } as unknown as RecordingKeptEvent,
+		])
+			expect(recordingChangeOf(event)).not.toHaveProperty("noClearVoice")
+		// named by a decoder: nothing says it lacks a voice
+		expect(
+			recordingChangeOf(kept({ noClearVoice: true, content: "pocsag" })),
+		).not.toHaveProperty("noClearVoice")
+	})
+
 	it("unknown values read as null, never guessed", () => {
 		expect(
 			recordingChangeOf(

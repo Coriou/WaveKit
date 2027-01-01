@@ -209,6 +209,7 @@ async function keptOp(
 	h: Harness,
 	withAdmission = true,
 	tx?: { start?: string; txIds?: readonly string[] },
+	noClearVoice?: boolean,
 ) {
 	const op = h.evidence.beginAnalog({
 		discoveryId: h.discoveryId,
@@ -224,6 +225,7 @@ async function keptOp(
 		startedAt: new Date(NOW - 5_000).toISOString(),
 		...(withAdmission ? { admission } : {}),
 		...(tx?.txIds !== undefined ? { txIds: tx.txIds } : {}),
+		...(noClearVoice !== undefined ? { noClearVoice } : {}),
 	})
 	expect(receipt.outcome).toBe("finalized")
 	// Settled for the catalogue (it skips files still being written).
@@ -292,6 +294,53 @@ describe("kept analog file: facts sidecar round-trip", () => {
 		expect(next.analogQuarantine()).toEqual([])
 		await next.stopAnalog()
 	})
+
+	it.each([true, false, undefined])(
+		"no clear voice (%s): commit event, sidecar and catalogue item carry it, also after a restart",
+		async fact => {
+			const h = await harness()
+			const { op } = await keptOp(h, true, undefined, fact)
+			expect(h.commits.map(c => c.noClearVoice)).toEqual([fact])
+			await h.evidence.stopAnalog()
+			const next = h.evidenceOf()
+			expect((await next.recoverAnalog()).map(r => r.status)).toEqual([
+				"available",
+			])
+			const raw = JSON.parse(
+				await readFile(factsPath(h, op.operationId), "utf8"),
+			) as object
+			expect("noClearVoice" in raw).toBe(fact !== undefined)
+			expect(RecordingFactsSchema.parse(raw).noClearVoice).toBe(fact)
+			const page = await h.inventory.list({ limit: "200" })
+			expect(page.items[0]?.facts?.noClearVoice).toBe(fact)
+			await next.stopAnalog()
+		},
+	)
+
+	it.each([
+		["pocsag", undefined],
+		["unknown", true],
+	] as const)(
+		"no clear voice with the content measured since as %s: the catalogue reads %s, the file is untouched",
+		async (content, expected) => {
+			const h = await harness()
+			const { op } = await keptOp(h, true, undefined, true)
+			const named = createRecordingInventory({
+				dsdFmeDirs: () => [],
+				scannerRecordingsDir: () => join(h.root, "recordings"),
+				recordingMeasurements: () => ({ content }),
+				logger,
+			})
+			closers.push(() => named.close?.())
+			const { items } = await named.list({ limit: "200" })
+			expect(items[0]).toMatchObject({ content, facts: { version: 1 } })
+			expect(items[0]?.facts?.noClearVoice).toBe(expected)
+			const raw = JSON.parse(
+				await readFile(factsPath(h, op.operationId), "utf8"),
+			) as object
+			expect(raw).toMatchObject({ noClearVoice: true })
+		},
+	)
 
 	it("admission numbers absent: the sidecar is still written, admission null", async () => {
 		const h = await harness()

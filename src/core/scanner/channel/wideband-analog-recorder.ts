@@ -150,6 +150,7 @@ import {
 	LATE_VERDICT_GRACE_MS,
 	noiseFacts,
 	noiseLog,
+	noClearVoice,
 	voiceLikeQuieting,
 	notVoiceDecode,
 	noteJoinedVoice,
@@ -6331,6 +6332,11 @@ export class WidebandAnalogRecorder {
 			else if (label?.observationId && decodedSince(label, airStart))
 				file.spans?.delete(label.observationId)
 			const signal = this.signalOf(file, s.fs)
+			const unclear = noClearVoice(
+				speech,
+				admission.quieting,
+				decodedOwn || audio.digital,
+			)
 			file.finishAsked = true
 			// A late bar can overlap a still-cancellable finish after disposal.
 			s.privacy.recalls.set(file, () => {
@@ -6347,6 +6353,7 @@ export class WidebandAnalogRecorder {
 					content: path?.reason === "joined-decode" ? "unknown" : audio.content,
 					...(path === null ? {} : { keptBy: path.reason }),
 					speechHeard: audio.speechHeard,
+					...(unclear === undefined ? {} : { noClearVoice: unclear }),
 					...(startedAt === null ? {} : { startedAt }),
 					...(path !== null && speech !== null
 						? {

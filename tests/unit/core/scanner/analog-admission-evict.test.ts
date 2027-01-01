@@ -218,12 +218,16 @@ async function harness(opts: HarnessOptions = {}) {
 	const record = async (
 		cls: AnalogEvictClass,
 		on?: { discoveryId: string; observationId: string },
+		extra: AnalogFinishFacts = {},
 	): Promise<Stored> => {
 		const before = ops.managedBytes ?? 0
 		const op = begin(on)
 		await op.ready
 		await op.push(new Int16Array(SAMPLES))
-		const receipt = await op.finish("completed", FACTS[cls])
+		const receipt = await op.finish("completed", {
+			...FACTS[cls],
+			...extra,
+		})
 		expect(receipt.outcome).toBe("finalized")
 		const artifact = receipt.artifact!
 		return {
@@ -474,6 +478,46 @@ describe("an admission short of bytes removes removable files itself", () => {
 				if (!order.includes(f)) expect(h.present(f)).toBe(true)
 		}
 	})
+
+	// The order only: the fact makes the facts file about 20 bytes longer, and a file's size counts as its
+	// own. The cap is set from the store's size each time, so this says nothing about when eviction starts.
+	it("a full store evicts in the same order with and without the no-clear-voice fact", async () => {
+		const orderOf = async (facts: readonly (boolean | undefined)[]) => {
+			const h = await harness()
+			const files: Stored[] = []
+			for (const [i, cls] of ([2, 1, 0, 2, 1, 0] as const).entries()) {
+				const fact = facts[i]
+				files.push(
+					await h.record(
+						cls,
+						undefined,
+						fact === undefined ? {} : { noClearVoice: fact },
+					),
+				)
+			}
+			await h.retain()
+			const order: number[] = []
+			while (order.length < files.length) {
+				h.shortBy(1)
+				const result = await h.admit()
+				expect(result.admitted).toBe(true)
+				if (result.admitted) await result.release()
+				const gone = files.flatMap((f, i) =>
+					h.present(f) || order.includes(i) ? [] : [i],
+				)
+				expect(gone).toHaveLength(1)
+				order.push(...gone)
+			}
+			return order
+		}
+		const none = await orderOf([])
+		expect(none).toEqual([2, 5, 1, 4, 0, 3])
+		// The fact on the files that go last, then on the ones that go first.
+		expect(await orderOf([true, true, false, true, true, false])).toEqual(none)
+		expect(await orderOf([false, false, true, false, false, true])).toEqual(
+			none,
+		)
+	}, 20_000)
 
 	it("a need of exactly 8 files admits; one byte more evicts 8, refuses `insufficient`; the next admission evicts the 9th", async () => {
 		const h = await harness()

@@ -22,6 +22,15 @@ import type { VirtualWindow } from "./virtual.ts"
 /** Distance from the end (px) at which the next page is asked for. */
 export const NEAR_END_PX = 600
 
+/** Whether the content ends within NEAR_END_PX of the view's end, where it is scrolled to. */
+export function endIsNear(s: {
+	contentPx: number
+	scrollTop: number
+	viewportPx: number
+}): boolean {
+	return s.contentPx < s.scrollTop + s.viewportPx + NEAR_END_PX
+}
+
 /** Prefix sums of entry heights, updated one entry at a time (a Fenwick tree). */
 export class OffsetTree {
 	readonly size: number

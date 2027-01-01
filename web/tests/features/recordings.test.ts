@@ -351,7 +351,13 @@ describe("recordings list entries and counts", () => {
 			now,
 		)
 		expect(
-			e.map(x => (x.type === "day" ? x.label : `${x.item.id}#${x.position}`)),
+			e.map(x =>
+				x.type === "row"
+					? `${x.item.id}#${x.position}`
+					: x.type === "day"
+						? x.label
+						: x.key,
+			),
 		).toEqual(["Today", "a#1", "b#2", "Yesterday", "c#3"])
 	})
 

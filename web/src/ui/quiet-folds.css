@@ -1,0 +1,63 @@
+/* The quiet line of recordings without a clear voice (ui/QuietFoldLine.tsx). Kit tokens only. */
+@layer wk-app {
+	.wk-quiet-fold {
+		padding-bottom: 2px;
+	}
+	.wk-quiet-fold-btn {
+		box-sizing: border-box;
+		width: 100%;
+		height: 30px;
+		/* the time range ends where the rows' times do, left of the play disc's column */
+		padding: 0 60px 0 10px;
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		border: 0;
+		border-radius: var(--wk-r-4);
+		background: none;
+		color: var(--wk-text-3);
+		font: inherit;
+		font-size: var(--wk-fs-xs);
+		font-variant-numeric: tabular-nums;
+		text-align: left;
+		cursor: pointer;
+	}
+	.wk-quiet-fold-btn > svg {
+		flex: none;
+		/* under the rows' type tiles */
+		width: 32px;
+	}
+	.wkr-list .wk-quiet-fold-btn {
+		padding-right: 58px;
+	}
+	.wk-quiet-fold-btn:hover {
+		background: rgba(var(--wk-accent-rgb), 0.04);
+		color: var(--wk-text-2);
+	}
+	.wk-quiet-fold-btn:focus-visible,
+	.wk-quiet-fold-btn[data-kb-cursor] {
+		outline: none;
+		box-shadow: inset 0 0 0 1.5px var(--wk-focus);
+	}
+	.wk-quiet-fold-text {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.wk-quiet-fold-span {
+		flex: none;
+	}
+	/* a recording without a clear voice, alone or opened: a row like the others, said softly */
+	.wka-row[data-quiet] .wka-title,
+	.wkr-row[data-quiet] .wkr-title {
+		font-weight: 500;
+		color: var(--wk-text-3);
+	}
+	.wka-row[data-quiet] .wk-tile,
+	.wkr-row[data-quiet] .wk-tile {
+		background: none;
+		color: var(--wk-text-3);
+	}
+}

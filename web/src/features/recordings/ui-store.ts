@@ -20,7 +20,10 @@ export interface RecordingsUiState {
 	 */
 	showCopies: boolean
 	openId: string | null
+	/** The row under the keyboard cursor, or a quiet line (ui/quiet-folds.ts). */
 	cursorId: string | null
+	/** Rows of the opened quiet lines, by id: a line is open while one of its rows is here. */
+	quietOpen: ReadonlySet<string>
 }
 
 export const recordingsUi = new Store<RecordingsUiState>({
@@ -30,6 +33,7 @@ export const recordingsUi = new Store<RecordingsUiState>({
 	showCopies: true,
 	openId: null,
 	cursorId: null,
+	quietOpen: new Set(),
 })
 
 export function setFilter(filter: RecFilter): void {
@@ -83,6 +87,10 @@ export const revealRequest = new Store<{ id: string; n: number } | null>(null)
 
 export function requestReveal(id: string): void {
 	revealRequest.set({ id, n: (revealRequest.get()?.n ?? 0) + 1 })
+}
+
+export function setQuietOpen(quietOpen: ReadonlySet<string>): void {
+	recordingsUi.update(s => ({ ...s, quietOpen }))
 }
 
 export function setCursor(id: string | null): void {

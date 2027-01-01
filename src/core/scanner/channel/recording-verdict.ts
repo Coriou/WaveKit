@@ -1233,6 +1233,22 @@ export function recordedAudio(
 	}
 }
 
+/**
+ * Whether a kept file has no clear voice: no 300 ms stretch where a carrier quiets the static,
+ * under 10% pitch in the quieted parts (voiceLikeQuieting) and under 5% pitch overall.
+ * Undefined, never false, when it was not measured or the file is a digital signal. A weak, distant
+ * voice can read true: this only describes the file for the lists. It must never feed a keep,
+ * discard, quarantine or store eviction decision.
+ */
+export function noClearVoice(
+	c: SpeechContent | null,
+	quieting: NonNullable<FinishInput["admission"]>["quieting"],
+	digital: boolean,
+): boolean | undefined {
+	if (c === null || !quieting || digital) return undefined
+	return !voiceLikeQuieting(quieting) && c.periodicShare < 0.05
+}
+
 /** finishVerdict's input (see there). */
 export interface FinishInput {
 	readonly prior: VoicePrior | null

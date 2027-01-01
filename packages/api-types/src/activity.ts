@@ -236,6 +236,26 @@ export type RecordingContent =
 	| "flex"
 	| "aprs"
 
+/**
+ * A recording's `noClearVoice` fact as it stands now: absent once a decoder named what the file holds
+ * (a page or a data message is not missing a voice), else as measured. Every surface reads it here.
+ */
+export function noClearVoiceOf(
+	measured: boolean | undefined,
+	content: RecordingContent | undefined,
+): boolean | undefined {
+	switch (content) {
+		case undefined:
+		case "unknown":
+		case "speech":
+		case "data-burst":
+		case "pager-burst":
+			return measured
+		default:
+			return undefined
+	}
+}
+
 /** Only a confirmed protocol puts a recording in that protocol's category. */
 export function recordingCategory(
 	content: RecordingContent | undefined,
@@ -287,6 +307,8 @@ export interface RecordingChangePayload {
 	signal?: { startedAt: string; durationMs: number }
 	/** Evidence for this file, absent on older records. */
 	content?: RecordingContent
+	/** No clear voice in this file (RecordingFacts.noClearVoice); absent when not measured. */
+	noClearVoice?: boolean
 	/** The transmission open at the file's first sample; absent on records stored before it. */
 	txId?: string
 	/** The other transmissions open while the file was (1 to 7, never `txId`); absent when none. */

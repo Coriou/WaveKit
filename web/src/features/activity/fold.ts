@@ -125,6 +125,14 @@ export function isLinkTraffic(s: ActivitySummary): boolean {
 	return typeof kind === "string" && LINK_KINDS.has(kind)
 }
 
+/** A recording the core found no clear voice in. */
+export function isQuietRow(s: ActivitySummary): boolean {
+	return (
+		s.recording !== undefined &&
+		s.fields.some(f => f.key === "noClearVoice" && f.value === true)
+	)
+}
+
 export function familyOf(s: ActivitySummary): FoldFamily {
 	if (s.kind === "ingestion-gap") return "notice"
 	if (isLinkTraffic(s)) return "link"
@@ -209,7 +217,8 @@ export function foldKey(s: ActivitySummary): string {
 
 function computeKey(s: ActivitySummary): string {
 	const family = familyOf(s)
-	if (family === "notice") return `notice|${s.eventId}`
+	// a recording without a clear voice is never stacked: its quiet line lists every one (ui/quiet-folds.ts)
+	if (family === "notice" || isQuietRow(s)) return `${family}|${s.eventId}`
 	const rule = FAMILY_RULES[family]
 	// link upkeep folds per protocol and channel, never per aircraft or per text
 	if (family === "link")

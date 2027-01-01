@@ -137,7 +137,11 @@ describe("a row's channel", () => {
 		store.onLinks?.(events => {
 			for (const e of events) if (e.renamed) renamed.push(e.eventId)
 		})
-		const payload = kept(undefined, { content: "unknown", signal })
+		const payload = kept(undefined, {
+			content: "unknown",
+			signal,
+			noClearVoice: true,
+		})
 		store.admitRecording?.({ payload, receivedAt: "2026-10-12T00:00:30.100Z" })
 		store.link?.({
 			type: "name-recording",
@@ -163,9 +167,13 @@ describe("a row's channel", () => {
 			query: { categories: ["aprs"], text: "APRS" },
 		})
 		expect(result.items).toMatchObject([{ eventId: id, title: "APRS" }])
-		expect(await q.detail(id)).toMatchObject({
-			payload: { content: "aprs", signal },
-		})
+		// the name clears the no-clear-voice fact in the row and in the event
+		expect(result.items[0]?.fields.map(f => f.key)).not.toContain(
+			"noClearVoice",
+		)
+		const detail = await q.detail(id)
+		expect(detail).toMatchObject({ payload: { content: "aprs", signal } })
+		expect(detail?.payload).not.toHaveProperty("noClearVoice")
 		reopened.link?.({ type: "unlink", recordingIds: [SCAN_KEY] })
 		reopened.link?.({
 			type: "name-recording",

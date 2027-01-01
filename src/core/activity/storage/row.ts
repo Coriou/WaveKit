@@ -2,6 +2,7 @@ import {
 	DCS_CODE_SET,
 	DCS_STANDARD_CODES,
 	LIVE_AUDIO_NOISE_QUIETING_DB,
+	noClearVoiceOf,
 	recordingCategory,
 } from "@wavekit/api-types"
 import { isCtcssToneHz } from "../../audio-tones/ctcss.js"
@@ -499,6 +500,7 @@ const RECORDING_CHANGE_OPTIONAL_KEYS = [
 	"startedAt",
 	"signal",
 	"content",
+	"noClearVoice",
 ] as const
 
 type RecordingContent = NonNullable<RecordingChangePayload["content"]>
@@ -530,8 +532,11 @@ export function applyRecordingName(
 		const content = plain(fields.find(f => plain(f)?.["key"] === "content"))?.[
 			"value"
 		]
-		if (isRecordingContent(content) && recordingCategory(content) !== "voice")
+		if (isRecordingContent(content) && recordingCategory(content) !== "voice") {
 			payload.content = content
+			if (noClearVoiceOf(payload.noClearVoice, content) === undefined)
+				delete payload.noClearVoice
+		}
 	} catch {
 		// An unreadable summary cannot improve on the original evidence.
 	}
@@ -585,6 +590,11 @@ export function isRecordingChange(
 	if (body["signal"] !== undefined && !isRecordingSignal(body["signal"]))
 		return false
 	if (body["content"] !== undefined && !isRecordingContent(body["content"]))
+		return false
+	if (
+		body["noClearVoice"] !== undefined &&
+		typeof body["noClearVoice"] !== "boolean"
+	)
 		return false
 	const short = (v: unknown): boolean =>
 		typeof v === "string" && v.length > 0 && v.length <= 128
@@ -671,6 +681,9 @@ function recordingChangeRow(
 				: []),
 			...(payload.content
 				? [{ key: "content", label: "Content", value: payload.content }]
+				: []),
+			...(noClearVoiceOf(payload.noClearVoice, payload.content) === true
+				? [{ key: "noClearVoice", label: "No clear voice", value: true }]
 				: []),
 		],
 		recording: link,

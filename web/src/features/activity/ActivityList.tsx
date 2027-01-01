@@ -7,7 +7,8 @@
 // are ordered by their latest decode: at the top of the list a stack that hears again moves to the top;
 // while the list is scrolled away from the top (or paused) arrivals are held and announced by the "N new"
 // pill (counted in stacks), so nothing moves under the pointer. In the Cards layout each stack is its
-// decoded message card (Messages board, feed variant), windowed the same way.
+// decoded message card (Messages board, feed variant), windowed the same way. Neighbouring recordings without
+// a clear voice are one quiet line at their place (ui/quiet-folds.ts), opened where it is by a press, Enter or →.
 import type { ActivitySummary } from "@wavekit/api-types"
 import { WaveKitIcon } from "@wavekit/brand/react"
 import {
@@ -32,7 +33,7 @@ import { useNow } from "../hooks.ts"
 import { MessageCard } from "../messages/MessageCard.tsx"
 import { OlderFoot } from "./OlderFoot.tsx"
 import type { ActivityStack } from "./fold.ts"
-import { foldedOf, heldStacks, spanText } from "./fold.ts"
+import { foldedOf, heldStacks, isQuietRow, spanText } from "./fold.ts"
 import { activityLayout } from "./layout.ts"
 import {
 	entryEventId,
@@ -44,7 +45,11 @@ import {
 	timeText,
 } from "./rows.ts"
 import type { ListEntry } from "./rows.ts"
-import { NEAR_END_PX, useVirtualRows } from "../../ui/virtual-rows.ts"
+import {
+	endIsNear,
+	NEAR_END_PX,
+	useVirtualRows,
+} from "../../ui/virtual-rows.ts"
 import {
 	aircraftKey,
 	useAircraftFleet,
@@ -52,6 +57,8 @@ import {
 } from "./row-aircraft.ts"
 import { formatMHz } from "../format.ts"
 import { Icon } from "../../ui/Icon.tsx"
+import { QuietFoldLine } from "../../ui/QuietFoldLine.tsx"
+import { quietSpan, useQuietFolds } from "../../ui/quiet-folds.ts"
 import type { QueueRef } from "../playback/service.ts"
 import { ActivityDisc, DiscSlot } from "./ActivityPlayback.tsx"
 import { activityListKey, activityQueue } from "./playback.ts"
@@ -122,9 +129,31 @@ export function ActivityList({
 	useEffect(() => {
 		playback.setQueue("activity", queue.ids, queue.titles, queueList)
 	}, [playback, queue, queueList])
+	// recordings without a clear voice fold where they are; the open, playing and cursor rows stay rows
+	const playingId = useStore(playback, s => s.id)
+	const quietRules = useMemo(
+		() => ({
+			keyOf: (st: ActivityStack) => st.key,
+			isQuiet: (st: ActivityStack) => isQuietRow(st.latest),
+			shown: (st: ActivityStack) =>
+				st.key === cursor ||
+				st.members.some(
+					m =>
+						m.eventId === openId ||
+						(playingId !== null && m.recording?.id === playingId) ||
+						cursor === `m:${m.eventId}`,
+				),
+		}),
+		[cursor, openId, playingId],
+	)
+	const [quietOpen, setQuietOpen] = useState<ReadonlySet<string>>(
+		() => new Set(),
+	)
+	const quiet = useQuietFolds(stacks, quietRules, quietOpen, setQuietOpen)
+	const setLine = quiet.setOpen
 	const entries = useMemo(
-		() => stackEntries(stacks, now, expanded),
-		[stacks, now, display, expanded], // group labels follow the time setting
+		() => stackEntries(stacks, now, expanded, quiet.entries),
+		[stacks, now, display, expanded, quiet.entries], // group labels follow the time setting
 	)
 	const keys = useMemo(() => entries.map(e => e.key), [entries])
 	// the cursor row stays mounted wherever the scroll is: aria-activedescendant always points at a row
@@ -156,6 +185,15 @@ export function ActivityList({
 		},
 	})
 	const { scroller, measure, win, viewport, reveal } = virtual
+	// a clicked line is the cursor, and the list keeps the focus: one place for the keys to act on
+	const toggleLine = useCallback(
+		(key: string) => {
+			setCursor(key)
+			setLine(key, null)
+			scroller.current?.focus({ preventScroll: true })
+		},
+		[setLine, scroller],
+	)
 	const toTopOf = virtual.toTop
 	const shownLayout = useRef(cards)
 	useEffect(() => {
@@ -188,6 +226,7 @@ export function ActivityList({
 		if (shownSearch.current !== search) toTopOf()
 		shownSearch.current = search
 		setExpanded(new Set())
+		setQuietOpen(new Set())
 		feed.setHolding(false)
 	}, [search, feed, toTopOf])
 
@@ -260,8 +299,14 @@ export function ActivityList({
 			const act = stackAction(entry, e.key === "ArrowRight" ? 1 : -1)
 			if (act !== null) {
 				e.preventDefault()
-				setOpen(act.stackKey, act.open)
-				if (act.cursor !== null) setCursor(act.cursor)
+				if (act.line === true) setLine(act.stackKey, act.open)
+				else setOpen(act.stackKey, act.open)
+				if (act.cursor !== null) {
+					// its line or stack can be far above: the cursor never acts out of sight
+					setCursor(act.cursor)
+					const to = rowIndex.get(act.cursor)
+					if (to !== undefined) reveal(to)
+				}
 				return
 			}
 			if (column === undefined) return
@@ -285,6 +330,7 @@ export function ActivityList({
 		const at = cursor === null ? -1 : rows.findIndex(r => r.key === cursor)
 		if (e.key === "Enter") {
 			const row = rows[at]
+			if (row?.type === "quiet") setLine(row.key, null)
 			const id = row ? entryEventId(row) : null
 			if (id !== null) open(id)
 			return
@@ -333,6 +379,19 @@ export function ActivityList({
 			>
 				{e.label}
 			</div>
+		) : e.type === "quiet" ? (
+			<QuietFoldLine
+				key={e.key}
+				entryKey={e.key}
+				id={entryDomId(e.key)}
+				count={e.line.items.length}
+				tabStop={false}
+				span={lineSpan(e.line.items)}
+				open={e.line.open}
+				onToggle={toggleLine}
+				measure={measure}
+				cursor={cursor === e.key}
+			/>
 		) : e.type === "member" ? (
 			<FoldedRow
 				key={e.key}
@@ -388,6 +447,7 @@ export function ActivityList({
 				cursor={cursor === e.key}
 				current={openId === e.stack.latest.eventId}
 				fresh={fresh.has(e.key)}
+				quiet={e.quiet === true}
 				onOpen={open}
 				queue={readQueue}
 			/>
@@ -422,6 +482,7 @@ export function ActivityList({
 				data-act-col={column}
 				onScroll={onScroll}
 				onKeyDown={onKeyDown}
+				{...quiet.hold}
 			>
 				<div style={{ height: win.total, position: "relative" }}>
 					<div
@@ -457,13 +518,12 @@ export function ActivityList({
 	)
 }
 
-/** Whether the list ends within MORE_PX of the view's end, where it is scrolled to. */
-export function endIsNear(s: {
-	contentPx: number
-	scrollTop: number
-	viewportPx: number
-}): boolean {
-	return s.contentPx < s.scrollTop + s.viewportPx + MORE_PX
+/** A quiet line's time range. */
+function lineSpan(stacks: readonly ActivityStack[]): string {
+	return quietSpan(
+		stacks.map(st => st.lastMs),
+		clockText,
+	)
 }
 
 /** The list's honest count: what is loaded, and how it folded ("312 events in 41 rows, loaded so far."). */
@@ -487,17 +547,38 @@ export function heldText(stacks: number, decodes: number): string {
 export function stackAction(
 	entry: ListEntry | undefined,
 	by: -1 | 1,
-): { stackKey: string; open: boolean; cursor: string | null } | null {
+): {
+	stackKey: string
+	open: boolean
+	cursor: string | null
+	line?: boolean
+} | null {
+	if (entry?.type === "quiet")
+		return entry.line.open === by > 0
+			? null
+			: { stackKey: entry.key, open: by > 0, cursor: null, line: true }
 	if (entry?.type === "member")
 		return by < 0
 			? { stackKey: entry.stackKey, open: false, cursor: entry.stackKey }
 			: null
-	if (entry?.type !== "stack" || entry.stack.members.length < 2) return null
+	if (entry?.type !== "stack") return null
+	if (entry.stack.members.length < 2) return closeLine(entry, by)
 	if (by > 0 && !entry.expanded)
 		return { stackKey: entry.key, open: true, cursor: null }
 	if (by < 0 && entry.expanded)
 		return { stackKey: entry.key, open: false, cursor: null }
-	return null
+	return closeLine(entry, by)
+}
+
+/** ← on a row under an open quiet line closes the line and stands on it. */
+function closeLine(
+	entry: Extract<ListEntry, { type: "stack" }>,
+	by: -1 | 1,
+): { stackKey: string; open: boolean; cursor: string; line: true } | null {
+	const key = entry.line ?? null
+	return by > 0 || key === null
+		? null
+		: { stackKey: key, open: false, cursor: key, line: true }
 }
 
 /** A stack toggle's aria-controls: the folded rows' id only while they are shown (the element exists). */
@@ -548,6 +629,8 @@ interface RowProps {
 	cursor: boolean
 	current: boolean
 	fresh: boolean
+	/** A recording without a clear voice: drawn softly. */
+	quiet?: boolean
 	onOpen: (eventId: string) => void
 	/** The list entry's key (a stack's fold key and start); the event id for a lone row. */
 	entryKey?: string
@@ -609,6 +692,7 @@ export const ActivityRow = memo(function ActivityRow({
 	cursor,
 	current,
 	fresh,
+	quiet = false,
 	onOpen,
 	entryKey,
 	stack,
@@ -641,6 +725,7 @@ export const ActivityRow = memo(function ActivityRow({
 				type="button"
 				className="wk-row wka-row"
 				data-notice={v.notice || undefined}
+				data-quiet={quiet || undefined}
 				data-kb-cursor={cursor || undefined}
 				data-fresh={fresh || undefined}
 				aria-current={current || undefined}

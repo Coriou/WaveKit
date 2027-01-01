@@ -11,11 +11,12 @@ import "./recordings.css"
 // from it ("N new"). Copies (the same audio heard again on another frequency) are listed with a "copy" chip that
 // opens their original; the footer's Hide copies leaves them out. Names, notes, trim, transcripts, IQ captures and Opus downloads wait for the core
 // (CORE-GAPS "Recordings").
-import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode, KeyboardEvent as ReactKeyboardEvent } from "react"
 import type { RecordingInventoryItem } from "@wavekit/api-types"
 
 import { useReadOnly, useServices } from "../../app/context.ts"
+import { asksForMore } from "../../data/paged-feed.ts"
 import type { RecordingsStore } from "../../data/recordings-store.ts"
 import {
 	RECORDINGS_WINDOW_MAX,
@@ -37,8 +38,15 @@ import {
 } from "../../ui/Panel.tsx"
 import { panelView } from "../../ui/panel-state.ts"
 import type { PanelNoticeKind } from "../../ui/panel-state.ts"
+import { QuietFoldLine } from "../../ui/QuietFoldLine.tsx"
+import {
+	isQuietLine,
+	QUIET_LINE_PX,
+	quietSpan,
+	useQuietFolds,
+} from "../../ui/quiet-folds.ts"
 import { Seg } from "../../ui/Seg.tsx"
-import { useVirtualRows } from "../../ui/virtual-rows.ts"
+import { endIsNear, useVirtualRows } from "../../ui/virtual-rows.ts"
 import { token as activityToken } from "../activity/search.ts"
 import {
 	backFromTransmission,
@@ -70,15 +78,18 @@ import {
 	formatBytes,
 	headerCount,
 	isCopy,
+	isQuietRecording,
 	recordedAt,
 	recordingIcon,
 	recordingMeta,
 	recordingTitle,
 	recordingsQuery,
+	sameDay,
 	storageLine,
 	suggest,
 	timeLabel,
 } from "./model.ts"
+import type { RecEntry } from "./model.ts"
 import { channelsPane, setChannelsOpen } from "./pane.ts"
 import type { RecFilter } from "./ui-store.ts"
 import {
@@ -89,6 +100,7 @@ import {
 	removeToken,
 	setCursor,
 	setFilter,
+	setQuietOpen,
 	setShowCopies,
 	revealRequest,
 	setText,
@@ -493,8 +505,6 @@ function List({
 	const retryAt = useStore(recordings, s => s.retryAt)
 	const meta = useStore(recordings, s => s.meta)
 	const capped = useStore(recordings, s => s.capped)
-	const more = useStore(recordings, s => s.nextCursor !== null)
-	const loadingMore = useStore(recordings, s => s.loadingMore)
 	const heldNew = useStore(recordings, s => s.heldNew)
 	const answered = useStore(recordings, s => s.answered)
 	const retrying = useStore(recordings, s => s.retrying)
@@ -529,25 +539,58 @@ function List({
 		return () => clearInterval(t)
 	}, [])
 	const display = useDisplay()
+	const [focusedId, setFocusedId] = useState<string | null>(null)
+	// recordings without a clear voice fold where they are, day by day; the open, playing, focused and cursor
+	// rows stay rows
+	const playingId = useStore(player, s => s.id)
+	const quietRules = useMemo(
+		() => ({
+			keyOf: (r: RecordingInventoryItem) => r.id,
+			isQuiet: isQuietRecording,
+			together: sameDay,
+			shown: (r: RecordingInventoryItem) =>
+				r.id === openId ||
+				r.id === cursorId ||
+				r.id === focusedId ||
+				(playingId !== null && playbackIdOf(r) === playingId),
+		}),
+		[openId, cursorId, focusedId, playingId, display], // the days follow the time setting
+	)
+	const quietOpen = useStore(recordingsUi, s => s.quietOpen)
+	const quiet = useQuietFolds(visible, quietRules, quietOpen, setQuietOpen)
+	const setLine = quiet.setOpen
+	const toggleLine = useCallback(
+		(key: string) => {
+			setCursor(key)
+			setLine(key, null)
+		},
+		[setLine],
+	)
 	const entries = useMemo(
-		() => dayEntries(visible, now),
-		[visible, now, display], // day groups follow the time setting
+		() => dayEntries(visible, now, quiet.entries),
+		[visible, now, display, quiet.entries], // day groups follow the time setting
+	)
+	// the rows as drawn: what the arrows walk (with the quiet lines) and where Delete lands
+	const stops = useMemo(
+		() => entries.flatMap(e => (e.type === "day" ? [] : [idOf(e)])),
+		[entries],
+	)
+	const shownRows = useMemo(
+		() => entries.flatMap(e => (e.type === "row" ? [e.item] : [])),
+		[entries],
 	)
 	const keys = useMemo(() => entries.map(e => e.key), [entries])
 	const rowIndex = useMemo(() => {
 		const m = new Map<string, number>()
 		entries.forEach((e, i) => {
-			if (e.type === "row") m.set(e.item.id, i)
+			if (e.type !== "day") m.set(idOf(e), i)
 		})
 		return m
 	}, [entries])
 	// roving focus: the cursor row (else the first) is the list's one tab stop; it and the focused row stay
 	// mounted wherever the scroll is, so focus never falls to the page
 	const tabId =
-		cursorId !== null && rowIndex.has(cursorId)
-			? cursorId
-			: (visible[0]?.id ?? null)
-	const [focusedId, setFocusedId] = useState<string | null>(null)
+		cursorId !== null && rowIndex.has(cursorId) ? cursorId : (stops[0] ?? null)
 	const keep = useMemo(() => {
 		const out: number[] = []
 		for (const id of [tabId, focusedId]) {
@@ -565,10 +608,13 @@ function List({
 			const e = entries[i]
 			if (!e) return 0
 			if (e.type === "day") return DAY_PX
+			if (e.type === "quiet") return QUIET_LINE_PX
 			return e.item.id === openId ? OPEN_PX : ROW_PX
 		},
 		onScroll: el => recordings.setHolding(el.scrollTop > HOLD_PX || playing),
-		onNearEnd: () => void recordings.loadMore(),
+		onNearEnd: () => {
+			if (asksForMore(recordings.get())) void recordings.loadMore()
+		},
 	})
 	const { scroller, measure, win, viewport } = virtual
 	// something playing holds arrivals too: its row does not move under the ear
@@ -583,7 +629,9 @@ function List({
 		if (shownKey.current === searchKey) return
 		shownKey.current = searchKey
 		toTopOf()
-	}, [searchKey, toTopOf])
+		// the old list's scroll held arrivals; a short new list may never scroll to release them
+		recordings.setHolding(playing)
+	}, [searchKey, toTopOf, recordings, playing])
 	// a keyboard move focuses the row it lands on (mounted: it is the tab stop, kept)
 	const focusNext = useRef<string | null>(null)
 	useEffect(() => {
@@ -592,17 +640,19 @@ function List({
 		focusNext.current = null
 		document.getElementById(rowDomId(id))?.focus({ preventScroll: true })
 	})
-	// a list shorter than the viewport asks for the next page by itself
+	// after each page, from where the view is now: a page that only folded into the last line moved nothing
+	const askMore = useStore(recordings, asksForMore)
 	useEffect(() => {
 		if (
-			status === "ready" &&
-			more &&
-			!loadingMore &&
-			!capped &&
-			win.total < viewport + 600
+			askMore &&
+			endIsNear({
+				contentPx: win.total,
+				scrollTop: scroller.current?.scrollTop ?? 0,
+				viewportPx: viewport,
+			})
 		)
 			void recordings.loadMore()
-	}, [status, more, loadingMore, capped, win.total, viewport, recordings])
+	}, [askMore, items, win.total, viewport, recordings, scroller])
 
 	const reveal = (id: string) => {
 		const i = rowIndex.get(id)
@@ -616,17 +666,20 @@ function List({
 	useEffect(() => {
 		if (asked === null || asked.n === served.current) return
 		const i = rowIndex.get(asked.id)
-		if (i === undefined) return
+		if (i === undefined) {
+			// under a closed quiet line: as the cursor row it is drawn, then served
+			if (visible.some(r => r.id === asked.id)) setCursor(asked.id)
+			return
+		}
 		served.current = asked.n
 		revealRow(i)
-	}, [asked, rowIndex, revealRow])
+	}, [asked, rowIndex, revealRow, visible])
 
 	const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
 		const target = e.target as HTMLElement
 		// a row's ⋯ menu owns its keys: arrows, Delete, Backspace or S there never act on the list
 		if (target.closest("[role=menu]") !== null) return
-		const i = visible.findIndex(r => r.id === cursorId)
-		const cur = visible[i]
+		const cur = visible.find(r => r.id === cursorId)
 		const p = player.get()
 		const action = listKeyAction(
 			{
@@ -648,17 +701,18 @@ function List({
 		if (action === null) return
 		switch (action.type) {
 			case "move": {
+				const at = cursorId === null ? -1 : stops.indexOf(cursorId)
 				const n =
-					visible[
-						Math.max(0, Math.min(visible.length - 1, i < 0 ? 0 : i + action.by))
+					stops[
+						Math.max(0, Math.min(stops.length - 1, at < 0 ? 0 : at + action.by))
 					]
-				if (!n) return
+				if (n === undefined) return
 				e.preventDefault()
 				setKb(true)
-				focusNext.current = n.id
-				if (openId !== null) openRow(n.id)
-				else setCursor(n.id)
-				reveal(n.id)
+				focusNext.current = n
+				if (openId !== null && !isQuietLine(n)) openRow(n)
+				else setCursor(n)
+				reveal(n)
 				return
 			}
 			case "play":
@@ -688,7 +742,7 @@ function List({
 				return
 			case "delete":
 				e.preventDefault()
-				if (cur) actions.remove(cur, visible)
+				if (cur) actions.remove(cur, shownRows)
 				return
 		}
 	}
@@ -815,6 +869,7 @@ function List({
 						aria-busy={view.progress || undefined}
 						onScroll={virtual.onScroll}
 						onKeyDown={onKeyDown}
+						{...quiet.hold}
 						onPointerDown={() => setKb(false)}
 						onFocus={e => {
 							const row = (e.target as HTMLElement).closest<HTMLElement>(
@@ -844,6 +899,15 @@ function List({
 										>
 											{e.label}
 										</div>
+									) : e.type === "quiet" ? (
+										<Line
+											key={e.key}
+											entry={e}
+											measure={measure}
+											tabStop={tabId === e.key}
+											cursor={kb && cursorId === e.key}
+											onToggle={toggleLine}
+										/>
 									) : (
 										<Row
 											key={e.key}
@@ -852,19 +916,36 @@ function List({
 											item={e.item}
 											setSize={total ?? visible.length}
 											position={e.position}
+											quiet={e.quiet === true}
 											open={openId === e.item.id}
 											tabStop={tabId === e.item.id}
 											cursor={kb && cursorId === e.item.id}
 											readOnly={readOnly}
 											actions={actions}
-											list={visible}
+											list={shownRows}
 										/>
 									),
 								)}
 							</div>
 							{virtual.kept.map(k => {
 								const e = entries[k.index]
-								if (e?.type !== "row") return null
+								if (e === undefined || e.type === "day") return null
+								if (e.type === "quiet")
+									return (
+										<div
+											key={`kept:${e.key}`}
+											className="wkr-kept-row"
+											style={{ top: k.top }}
+										>
+											<Line
+												entry={e}
+												measure={measure}
+												tabStop={tabId === e.key}
+												cursor={kb && cursorId === e.key}
+												onToggle={toggleLine}
+											/>
+										</div>
+									)
 								return (
 									<div
 										key={`kept:${e.key}`}
@@ -877,12 +958,13 @@ function List({
 											item={e.item}
 											setSize={total ?? visible.length}
 											position={e.position}
+											quiet={e.quiet === true}
 											open={openId === e.item.id}
 											tabStop={tabId === e.item.id}
 											cursor={kb && cursorId === e.item.id}
 											readOnly={readOnly}
 											actions={actions}
-											list={visible}
+											list={shownRows}
 										/>
 									</div>
 								)
@@ -926,6 +1008,37 @@ export function ListFoot({ recordings }: { recordings: RecordingsStore }) {
 			</p>
 		)
 	return null
+}
+
+/** What the cursor and the focus name an entry by. */
+const idOf = (e: Exclude<RecEntry, { type: "day" }>): string =>
+	e.type === "row" ? e.item.id : e.key
+
+/** A run of recordings without a clear voice, as its one line. */
+function Line({
+	entry,
+	...rest
+}: {
+	entry: Extract<RecEntry, { type: "quiet" }>
+	measure: (el: HTMLElement | null) => void
+	tabStop: boolean
+	cursor: boolean
+	onToggle: (key: string) => void
+}) {
+	const { items, open } = entry.line
+	return (
+		<QuietFoldLine
+			{...rest}
+			entryKey={entry.key}
+			id={rowDomId(entry.key)}
+			count={items.length}
+			span={quietSpan(
+				items.map(r => recordedAt(r).getTime()),
+				ms => timeLabel(new Date(ms)),
+			)}
+			open={open}
+		/>
+	)
 }
 
 const rowDomId = (id: string) => `wkr-${id.replace(/[^A-Za-z0-9_-]/g, "_")}`
@@ -1033,6 +1146,8 @@ interface RowProps {
 	setSize: number
 	/** aria-posinset, from 1. */
 	position: number
+	/** Without a clear voice: drawn softly. */
+	quiet: boolean
 	/** The list's one tab stop (roving focus). */
 	tabStop: boolean
 	item: RecordingInventoryItem
@@ -1048,6 +1163,7 @@ const Row = memo(function Row({
 	measure,
 	setSize,
 	position,
+	quiet,
 	tabStop,
 	item: r,
 	open,
@@ -1088,6 +1204,7 @@ const Row = memo(function Row({
 				<button
 					type="button"
 					className="wk-row wkr-row"
+					data-quiet={quiet || undefined}
 					aria-expanded={open}
 					onClick={toggleOpen}
 				>

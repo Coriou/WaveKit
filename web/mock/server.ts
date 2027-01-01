@@ -16,6 +16,7 @@ import type { WebSocket } from "ws"
 import {
 	LIVE_AUDIO_NOISE_QUIETING_DB,
 	LIVE_AUDIO_NOISE_SQUELCH_MODULATIONS,
+	noClearVoiceOf,
 	recordingCategory,
 } from "@wavekit/api-types"
 import {
@@ -240,6 +241,8 @@ export interface MockServerOptions {
 	 * and a new one every 15 s. Default: the 30-odd seeded recordings.
 	 */
 	manyRecordings?: boolean
+	/** Adds runs of recordings without a clear voice (WAVEKIT_MOCK_NO_CLEAR_VOICE=1): ./recordings.ts NO_CLEAR_VOICE. */
+	noClearVoice?: boolean
 	/**
 	 * The Activity store is not open yet: Activity reads answer the core's 503 and
 	 * `GET /api/activity/status` reports `opening` (WAVEKIT_MOCK_ACTIVITY_STORE=opening) or
@@ -1424,6 +1427,7 @@ export async function buildMockServer(
 	// Recordings (./recordings.ts) are seeded before the history so their Activity rows are in it.
 	const recordingsState = createRecordingsState(Date.now, {
 		many: options.manyRecordings === true,
+		noClearVoice: options.noClearVoice === true,
 	})
 	/**
 	 * A recording's Activity row, as the core writes it: a dsd-fme call's `call_end` row (YSF), a
@@ -1549,6 +1553,9 @@ export async function buildMockServer(
 					: []),
 				...(content
 					? [{ key: "content", label: "Content", value: content }]
+					: []),
+				...(noClearVoiceOf(item.facts?.noClearVoice, content) === true
+					? [{ key: "noClearVoice", label: "No clear voice", value: true }]
 					: []),
 			],
 			recording,
@@ -3612,6 +3619,9 @@ async function main(): Promise<void> {
 			: {}),
 		...(env["WAVEKIT_MOCK_SECOND_SOURCE"] === "1"
 			? { secondSource: true }
+			: {}),
+		...(env["WAVEKIT_MOCK_NO_CLEAR_VOICE"] === "1"
+			? { noClearVoice: true }
 			: {}),
 		...(env["WAVEKIT_MOCK_MANY_RECORDINGS"] === "1"
 			? { manyRecordings: true }
